@@ -3130,7 +3130,36 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   const bin = join(machine?.musterExtension ?? env.musterRoot, "bin");
   if (machine || environment.PATH !== undefined) environment.PATH = [bin, environment.PATH ?? (yield* must("printenv", ["PATH"], { cwd: old.cwd })).trim()].join(":");
   const launchDir = remote ? (yield* git(old.cwd, "rev-parse", "--path-format=absolute", "--git-path", "muster-launch")).trim() : join(env.home, ".pi/agent");
-  yield* must("mkdir", ["-p", launchDir], { cwd: old.cwd });
+  const syncDirectoryScript = `
+function syncDirectory(path, allowForeign = false) {
+  let fd;
+  try { fd = fs.openSync(path, 'r'); }
+  catch (error) {
+    // An owned parent may contain an entry we just created, so it must sync.
+    if (allowForeign && (error.code === 'EACCES' || error.code === 'EPERM') && fs.statSync(path).uid !== process.getuid()) return;
+    throw error;
+  }
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+`;
+  // A previous attempt may have created the whole chain without syncing it.
+  // Existing directories therefore need the same syncs as newly created ones.
+  yield* must("node", ["-e", `
+const fs = require('node:fs');
+const { dirname, resolve } = require('node:path');
+${syncDirectoryScript}
+try {
+  const dir = resolve(process.argv[1]);
+  fs.mkdirSync(dir, { recursive: true });
+  for (let current = dir;; current = dirname(current)) {
+    syncDirectory(current, current !== dir);
+    if (dirname(current) === current) break;
+  }
+} catch (error) {
+  console.error('restart launch directory:', error.message);
+  process.exitCode = 1;
+}
+`, launchDir], { cwd: old.cwd });
   // Never a .jsonl in the Pi agent root: Pi's startup migration moves those into sessions/,
   // so the replacement's own startup moved its --fork source away and it exited (2026-10-07).
   // A distilled child's stubs resolve back into this snapshot. It is an archive, not disposable scratch:
@@ -3232,9 +3261,46 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
 
       // Activation is host-local, including remote hosts without the owner's catalog.
       // Never roll back a committed catalog or claim the old agent is untouched here.
-      const activate = yield* must("node", ["-e", "require('node:fs').writeFileSync(process.argv[1], JSON.stringify(process.argv[2]), {flag:'wx',mode:0o600})", gate, id], { cwd: old.cwd }).pipe(Effect.result);
+      const gateExit = { unpublished: 3, exists: 4, published: 5 };
+      const activate = yield* must("node", ["-e", `
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const { dirname } = require('node:path');
+${syncDirectoryScript}
+const [gate, id] = process.argv.slice(1);
+let failureCode = ${gateExit.unpublished};
+try {
+  const temp = gate + '.' + randomUUID() + '.tmp';
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, JSON.stringify(id));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    // Publish only the complete file, and refuse to replace an existing gate.
+    try { fs.linkSync(temp, gate); }
+    catch (error) {
+      if (error.code === 'EEXIST') failureCode = ${gateExit.exists};
+      throw error;
+    }
+    failureCode = ${gateExit.published};
+  } finally {
+    fs.unlinkSync(temp);
+  }
+  syncDirectory(dirname(gate));
+} catch (error) {
+  console.error(error.code ?? '', error.message);
+  process.exitCode = failureCode;
+}
+`, gate, id], { cwd: old.cwd }).pipe(Effect.result);
       if (activate._tag === "Failure") {
-        const detail = `catalog rebound; consumer activation needs repair: ${activate.failure.message}; write the session id as JSON to ${gate}`;
+        const repair = activate.failure.code === gateExit.unpublished ? `write the session id as JSON to ${gate}`
+          : activate.failure.code === gateExit.exists ? `a gate already exists at ${gate}; inspect its content and do not rewrite it`
+          : activate.failure.code === gateExit.published ? `the gate is published at ${gate} but its durability is unconfirmed; inspect its content and do not rewrite it`
+          : `gate publication is unconfirmed; inspect ${gate} and do not rewrite an existing gate`;
+        const detail = `catalog rebound; consumer activation needs repair: ${activate.failure.message}; ${repair}`;
         notes.push(detail); proof = { state: "unproven", submission: "uncertain", detail };
       }
       // Under pi-ratking both Pis answer to one name and the old one holds its lease until it quits: a

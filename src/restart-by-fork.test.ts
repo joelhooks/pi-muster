@@ -1,4 +1,4 @@
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Effect } from "effect";
@@ -581,6 +581,160 @@ describe("restart by fork", () => {
   ;
 
   ;
+
+  it.skipIf(process.getuid?.() === 0)("refuses restart when an owned 0300 parent cannot be synced", async () => {
+    const s = await setup(true);
+    const parent = join(s.dir, ".git", "owned-launch-parent");
+    const launchDir = join(parent, "muster-launch");
+    const run = s.proc.run.bind(s.proc);
+    vi.spyOn(s.proc, "run").mockImplementation((command, args, options) =>
+      command === "ssh" && args.at(-1)?.includes("'--git-path' 'muster-launch'")
+        ? Effect.succeed({ code: 0, stdout: `${launchDir}\n`, stderr: "" })
+        : run(command, args, options));
+    mkdirSync(parent, { mode: 0o300 });
+    try {
+      expect(statSync(parent).mode & 0o777).toBe(0o300);
+      expect(statSync(parent).uid).toBe(process.getuid?.());
+      const restart = s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
+      await expect(restart).rejects.toThrow(`EACCES: permission denied, open '${parent}'`);
+      expect((await s.run(load(s.dir))).agents[0]?.sessionId).toBe(s.launch.row.sessionId);
+      expect(readdirSync(launchDir)).toEqual([]);
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+  });
+
+  it.each(["fresh", "one missing on retry", "two missing on retry", "inaccessible foreign ancestors"])("syncs the remote launch-directory chain before activation (%s)", async scenario => {
+    const retry = scenario.endsWith("on retry");
+    const s = await setup(true);
+    const launchRoot = join(s.dir, ".git", "new-launch-root");
+    const launchDir = join(launchRoot, "muster-launch");
+    const trace = join(s.h.root, "directory-syncs");
+    const preload = join(s.h.root, "trace-sync.cjs");
+    const inaccessible = scenario === "inaccessible foreign ancestors" ? { [dirname(launchRoot)]: "EACCES", [s.dir]: "EPERM" } : {};
+    writeFileSync(preload, `
+const fs = require('node:fs');
+const open = fs.openSync;
+const sync = fs.fsyncSync;
+const stat = fs.statSync;
+const directories = new Map();
+const inaccessible = new Map(Object.entries(${JSON.stringify(inaccessible)}));
+fs.statSync = (path, ...args) => {
+  const info = stat(path, ...args);
+  if (inaccessible.has(path)) info.uid = process.getuid() + 1;
+  return info;
+};
+fs.openSync = (path, ...args) => {
+  const code = inaccessible.get(path);
+  if (args[0] === 'r' && code) throw Object.assign(new Error('test inaccessible ancestor'), { code });
+  const fd = open(path, ...args);
+  if (fs.fstatSync(fd).isDirectory()) directories.set(fd, path);
+  else directories.delete(fd);
+  return fd;
+};
+fs.fsyncSync = fd => {
+  const path = directories.get(fd);
+  if (path && process.env.MUSTER_TEST_FAIL_PREP_SYNC === '1') throw new Error('test interrupted directory sync');
+  sync(fd);
+  if (path) fs.appendFileSync(${JSON.stringify(trace)}, path + '\\n');
+};
+`);
+    const run = s.proc.run.bind(s.proc);
+    let interrupt = retry;
+    vi.spyOn(s.proc, "run").mockImplementation((command, args, options) => {
+      if (command !== "ssh") return run(command, args, options);
+      if (args.at(-1)?.includes("'--git-path' 'muster-launch'")) return Effect.succeed({ code: 0, stdout: `${launchDir}\n`, stderr: "" });
+      return run(command, args, { ...options, env: { ...options.env, NODE_OPTIONS: `--require=${preload}`, MUSTER_TEST_FAIL_PREP_SYNC: interrupt ? "1" : "0" } });
+    });
+    const restart = () => s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
+    if (retry) {
+      if (scenario === "one missing on retry") mkdirSync(launchRoot);
+      else expect(existsSync(launchRoot)).toBe(false);
+      await expect(restart()).rejects.toThrow("test interrupted directory sync");
+      expect(readdirSync(launchRoot)).toEqual(["muster-launch"]);
+      expect(readdirSync(launchDir)).toEqual([]);
+      expect(existsSync(trace)).toBe(false);
+      expect((await s.run(load(s.dir))).agents[0]?.sessionId).toBe(s.launch.row.sessionId);
+      interrupt = false;
+    }
+    expect((await restart()).row.delivery).toBe("proven");
+    const prep: string[] = [];
+    for (let current = launchDir;; current = dirname(current)) {
+      if (!Object.hasOwn(inaccessible, current)) prep.push(current);
+      if (dirname(current) === current) break;
+    }
+    expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual([...prep, launchDir]);
+  });
+
+  it.each(["fresh", "existing", "file sync fails", "directory sync fails"])("publishes only a complete consumer activation marker (%s)", async scenario => {
+    const existing = scenario === "existing";
+    const fileSyncFails = scenario === "file sync fails";
+    const dirSyncFails = scenario === "directory sync fails";
+    const s = await setup();
+    const run = s.proc.run.bind(s.proc);
+    const incumbent = JSON.stringify("already-active");
+    let gate = "";
+    vi.spyOn(s.proc, "run").mockImplementation((command, args, options) => {
+      if (command !== "node" || args[0] !== "-e" || !args[2]?.endsWith(".ready")) return run(command, args, options);
+      gate = args[2];
+      if (existing) writeFileSync(gate, incumbent, { flag: "wx", mode: 0o600 });
+      // Sample the real path at the write boundary, without racing a timer. Force
+      // the Buffer path so Node exposes the open-to-write gap of writeFileSync(path).
+      const probe = `{
+        const fs = require('node:fs');
+        const assert = require('node:assert/strict');
+        const open = fs.openSync;
+        const write = fs.writeFileSync;
+        const sync = fs.fsyncSync;
+        fs.fsyncSync = fd => {
+          const directory = fs.fstatSync(fd).isDirectory();
+          if (!(directory ? ${dirSyncFails} : ${fileSyncFails})) return sync(fd);
+          poll();
+          assert.equal(fs.existsSync(process.argv[1]), directory, 'file sync must precede publication; directory sync must follow it');
+          throw Object.assign(new Error('test sync failure'), { code: 'EIO' });
+        };
+        function poll() {
+          if (!fs.existsSync(process.argv[1])) return;
+          assert.equal(fs.readFileSync(process.argv[1], 'utf8'), ${existing ? JSON.stringify(incumbent) : "JSON.stringify(process.argv[2])"}, 'reader saw a torn or replaced gate');
+        }
+        fs.openSync = (...args) => {
+          const fd = open(...args);
+          poll();
+          return fd;
+        };
+        fs.writeFileSync = (path, data, options) => {
+          poll();
+          return write(path, Buffer.from(data), options);
+        };
+      }`;
+      return run(command, ["-e", `${probe}\n${args[1]}`, ...args.slice(2)], options);
+    });
+    const result = await s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
+    expect(gate).not.toBe("");
+    const notes = result.notes.join("\n");
+    if (fileSyncFails || dirSyncFails || existing) {
+      expect(notes).toContain("consumer activation needs repair");
+      if (fileSyncFails) {
+        expect(notes).toContain("EIO");
+        expect(notes).toContain(`write the session id as JSON to ${gate}`);
+      } else {
+        expect(notes).toMatch(existing ? /EEXIST.*a gate already exists/s : /EIO.*gate is published.*durability is unconfirmed/s);
+        expect(notes).toContain("inspect its content and do not rewrite it");
+        expect(notes).not.toContain("write the session id as JSON");
+      }
+      expect(result.row.delivery).toBe("unproven");
+      expect((await s.run(load(s.dir))).agents[0]?.delivery).toBe("unproven");
+    } else {
+      expect(notes).not.toContain("consumer activation needs repair");
+      expect(result.row.delivery).toBe("proven");
+    }
+    if (fileSyncFails) expect(existsSync(gate)).toBe(false);
+    else {
+      expect(readFileSync(gate, "utf8")).toBe(existing ? incumbent : JSON.stringify(result.row.sessionId));
+      expect(statSync(gate).mode & 0o777).toBe(0o600);
+    }
+    expect(readdirSync(dirname(gate)).filter(file => file.endsWith(".tmp"))).toEqual([]);
+  });
 
   it("failed rebind never writes the consumer activation marker", async () => {
     const s = await setup();
