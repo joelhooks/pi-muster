@@ -582,18 +582,23 @@ describe("restart by fork", () => {
 
   ;
 
-  it.each([false, true])("syncs the remote launch-directory chain before activation (retry: %s)", async retry => {
+  it.each(["fresh", "one missing on retry", "two missing on retry", "inaccessible ancestors"])("syncs the remote launch-directory chain before activation (%s)", async scenario => {
+    const retry = scenario.endsWith("on retry");
     const s = await setup(true);
     const launchRoot = join(s.dir, ".git", "new-launch-root");
     const launchDir = join(launchRoot, "muster-launch");
     const trace = join(s.h.root, "directory-syncs");
     const preload = join(s.h.root, "trace-sync.cjs");
+    const inaccessible = scenario === "inaccessible ancestors" ? { [dirname(launchRoot)]: "EACCES", [s.dir]: "EPERM" } : {};
     writeFileSync(preload, `
 const fs = require('node:fs');
 const open = fs.openSync;
 const sync = fs.fsyncSync;
 const directories = new Map();
+const inaccessible = new Map(Object.entries(${JSON.stringify(inaccessible)}));
 fs.openSync = (path, ...args) => {
+  const code = inaccessible.get(path);
+  if (args[0] === 'r' && code) throw Object.assign(new Error('test inaccessible ancestor'), { code });
   const fd = open(path, ...args);
   if (fs.fstatSync(fd).isDirectory()) directories.set(fd, path);
   else directories.delete(fd);
@@ -618,16 +623,21 @@ fs.fsyncSync = fd => {
     });
     const restart = () => s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
     if (retry) {
-      // Treat the fixture's launchRoot like an already-durable Git directory.
-      mkdirSync(launchRoot);
+      if (scenario === "one missing on retry") mkdirSync(launchRoot);
+      else expect(existsSync(launchRoot)).toBe(false);
       await expect(restart()).rejects.toThrow("test interrupted directory sync");
+      expect(readdirSync(launchRoot)).toEqual(["muster-launch"]);
       expect(readdirSync(launchDir)).toEqual([]);
       expect(existsSync(trace)).toBe(false);
       expect((await s.run(load(s.dir))).agents[0]?.sessionId).toBe(s.launch.row.sessionId);
       interrupt = false;
     }
     expect((await restart()).row.delivery).toBe("proven");
-    const prep = retry ? [launchDir, launchRoot] : [launchDir, launchRoot, dirname(launchRoot)];
+    const prep: string[] = [];
+    for (let current = launchDir;; current = dirname(current)) {
+      if (!Object.hasOwn(inaccessible, current)) prep.push(current);
+      if (dirname(current) === current) break;
+    }
     expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual([...prep, launchDir]);
   });
 

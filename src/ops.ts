@@ -3131,24 +3131,27 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   if (machine || environment.PATH !== undefined) environment.PATH = [bin, environment.PATH ?? (yield* must("printenv", ["PATH"], { cwd: old.cwd })).trim()].join(":");
   const launchDir = remote ? (yield* git(old.cwd, "rev-parse", "--path-format=absolute", "--git-path", "muster-launch")).trim() : join(env.home, ".pi/agent");
   const syncDirectoryScript = `
-function syncDirectory(path) {
-  const fd = fs.openSync(path, 'r');
+function syncDirectory(path, skipInaccessible = false) {
+  let fd;
+  try { fd = fs.openSync(path, 'r'); }
+  catch (error) {
+    if (skipInaccessible && (error.code === 'EACCES' || error.code === 'EPERM')) return;
+    throw error;
+  }
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 `;
-  // The launcher and remote snapshot need this directory before activation.
-  // Always sync through its parent (the Git dir or ~/.pi): a previous attempt
-  // may have created the directory but failed to make that creation durable.
+  // A previous attempt may have created the whole chain without syncing it.
+  // Existing directories therefore need the same syncs as newly created ones.
   yield* must("node", ["-e", `
 const fs = require('node:fs');
 const { dirname, resolve } = require('node:path');
 ${syncDirectoryScript}
 const dir = resolve(process.argv[1]);
-const first = fs.mkdirSync(dir, { recursive: true });
-const anchor = dirname(first ?? dir);
+fs.mkdirSync(dir, { recursive: true });
 for (let current = dir;; current = dirname(current)) {
-  syncDirectory(current);
-  if (current === anchor) break;
+  syncDirectory(current, current !== dir);
+  if (dirname(current) === current) break;
 }
 `, launchDir], { cwd: old.cwd });
   // Never a .jsonl in the Pi agent root: Pi's startup migration moves those into sessions/,
