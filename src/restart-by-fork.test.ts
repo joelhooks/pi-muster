@@ -582,7 +582,47 @@ describe("restart by fork", () => {
 
   ;
 
-  it.each([false, true])("publishes only a complete consumer activation marker (existing gate: %s)", async existing => {
+  it("syncs each new remote launch-directory entry and skips existing ancestors on the next restart", async () => {
+    const s = await setup(true);
+    const launchRoot = join(s.dir, ".git", "new-launch-root");
+    const launchDir = join(launchRoot, "muster-launch");
+    const trace = join(s.h.root, "directory-syncs");
+    const preload = join(s.h.root, "trace-sync.cjs");
+    writeFileSync(preload, `
+const fs = require('node:fs');
+const open = fs.openSync;
+const sync = fs.fsyncSync;
+const directories = new Map();
+fs.openSync = (path, ...args) => {
+  const fd = open(path, ...args);
+  if (fs.fstatSync(fd).isDirectory()) directories.set(fd, path);
+  else directories.delete(fd);
+  return fd;
+};
+fs.fsyncSync = fd => {
+  sync(fd);
+  if (directories.has(fd)) fs.appendFileSync(${JSON.stringify(trace)}, directories.get(fd) + '\\n');
+};
+`);
+    const run = s.proc.run.bind(s.proc);
+    vi.spyOn(s.proc, "run").mockImplementation((command, args, options) => {
+      if (command !== "ssh") return run(command, args, options);
+      // Simulate a git-path mapping with two missing components on the remote host.
+      if (args.at(-1)?.includes("'--git-path' 'muster-launch'")) return Effect.succeed({ code: 0, stdout: `${launchDir}\n`, stderr: "" });
+      return run(command, args, { ...options, env: { ...options.env, NODE_OPTIONS: `--require=${preload}` } });
+    });
+    expect(existsSync(launchRoot)).toBe(false);
+    const restart = () => s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
+    expect((await restart()).row.delivery).toBe("proven");
+    expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual([launchRoot, dirname(launchRoot), launchDir]);
+    expect((await restart()).row.delivery).toBe("proven");
+    expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual([launchRoot, dirname(launchRoot), launchDir, launchDir]);
+  });
+
+  it.each(["fresh", "existing", "file sync fails", "directory sync fails"])("publishes only a complete consumer activation marker (%s)", async scenario => {
+    const existing = scenario === "existing";
+    const fileSyncFails = scenario === "file sync fails";
+    const dirSyncFails = scenario === "directory sync fails";
     const s = await setup();
     const run = s.proc.run.bind(s.proc);
     const incumbent = JSON.stringify("already-active");
@@ -598,6 +638,14 @@ describe("restart by fork", () => {
         const assert = require('node:assert/strict');
         const open = fs.openSync;
         const write = fs.writeFileSync;
+        const sync = fs.fsyncSync;
+        fs.fsyncSync = fd => {
+          const directory = fs.fstatSync(fd).isDirectory();
+          if (!(directory ? ${dirSyncFails} : ${fileSyncFails})) return sync(fd);
+          poll();
+          assert.equal(fs.existsSync(process.argv[1]), directory, 'file sync must precede publication; directory sync must follow it');
+          throw Object.assign(new Error('test sync failure'), { code: 'EIO' });
+        };
         function poll() {
           if (!fs.existsSync(process.argv[1])) return;
           assert.equal(fs.readFileSync(process.argv[1], 'utf8'), ${existing ? JSON.stringify(incumbent) : "JSON.stringify(process.argv[2])"}, 'reader saw a torn or replaced gate');
@@ -616,15 +664,28 @@ describe("restart by fork", () => {
     });
     const result = await s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
     expect(gate).not.toBe("");
-    if (existing) {
-      expect(result.notes.join("\n")).toMatch(/consumer activation needs repair:.*EEXIST/s);
+    const notes = result.notes.join("\n");
+    if (fileSyncFails || dirSyncFails || existing) {
+      expect(notes).toContain("consumer activation needs repair");
+      if (fileSyncFails) {
+        expect(notes).toContain("EIO");
+        expect(notes).toContain(`write the session id as JSON to ${gate}`);
+      } else {
+        expect(notes).toMatch(existing ? /EEXIST.*a gate already exists/s : /EIO.*gate is published.*durability is unconfirmed/s);
+        expect(notes).toContain("inspect its content and do not rewrite it");
+        expect(notes).not.toContain("write the session id as JSON");
+      }
       expect(result.row.delivery).toBe("unproven");
+      expect((await s.run(load(s.dir))).agents[0]?.delivery).toBe("unproven");
     } else {
-      expect(result.notes.join("\n")).not.toContain("consumer activation needs repair");
+      expect(notes).not.toContain("consumer activation needs repair");
       expect(result.row.delivery).toBe("proven");
     }
-    expect(readFileSync(gate, "utf8")).toBe(existing ? incumbent : JSON.stringify(result.row.sessionId));
-    expect(statSync(gate).mode & 0o777).toBe(0o600);
+    if (fileSyncFails) expect(existsSync(gate)).toBe(false);
+    else {
+      expect(readFileSync(gate, "utf8")).toBe(existing ? incumbent : JSON.stringify(result.row.sessionId));
+      expect(statSync(gate).mode & 0o777).toBe(0o600);
+    }
     expect(readdirSync(dirname(gate)).filter(file => file.endsWith(".tmp"))).toEqual([]);
   });
 
