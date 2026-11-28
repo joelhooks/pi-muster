@@ -3136,20 +3136,19 @@ function syncDirectory(path) {
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 `;
-  // The launcher and remote snapshot need this directory before activation. Make
-  // newly created names durable here, while we still know which parents to sync.
+  // The launcher and remote snapshot need this directory before activation.
+  // Always sync through its parent (the Git dir or ~/.pi): a previous attempt
+  // may have created the directory but failed to make that creation durable.
   yield* must("node", ["-e", `
 const fs = require('node:fs');
 const { dirname, resolve } = require('node:path');
 ${syncDirectoryScript}
 const dir = resolve(process.argv[1]);
 const first = fs.mkdirSync(dir, { recursive: true });
-if (first !== undefined) {
-  const stop = dirname(first);
-  for (let parent = dirname(dir);; parent = dirname(parent)) {
-    syncDirectory(parent);
-    if (parent === stop) break;
-  }
+const anchor = dirname(first ?? dir);
+for (let current = dir;; current = dirname(current)) {
+  syncDirectory(current);
+  if (current === anchor) break;
 }
 `, launchDir], { cwd: old.cwd });
   // Never a .jsonl in the Pi agent root: Pi's startup migration moves those into sessions/,

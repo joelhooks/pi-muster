@@ -582,7 +582,7 @@ describe("restart by fork", () => {
 
   ;
 
-  it("syncs each new remote launch-directory entry and skips existing ancestors on the next restart", async () => {
+  it.each([false, true])("syncs the remote launch-directory chain before activation (retry: %s)", async retry => {
     const s = await setup(true);
     const launchRoot = join(s.dir, ".git", "new-launch-root");
     const launchDir = join(launchRoot, "muster-launch");
@@ -600,23 +600,35 @@ fs.openSync = (path, ...args) => {
   return fd;
 };
 fs.fsyncSync = fd => {
+  const path = directories.get(fd);
+  if (path && process.env.MUSTER_TEST_FAIL_PREP_SYNC === '1') {
+    Error.stackTraceLimit = 0; // Keep the injected message inside must()'s stderr tail.
+    throw new Error('test interrupted directory sync');
+  }
   sync(fd);
-  if (directories.has(fd)) fs.appendFileSync(${JSON.stringify(trace)}, directories.get(fd) + '\\n');
+  if (path) fs.appendFileSync(${JSON.stringify(trace)}, path + '\\n');
 };
 `);
     const run = s.proc.run.bind(s.proc);
+    let interrupt = retry;
     vi.spyOn(s.proc, "run").mockImplementation((command, args, options) => {
       if (command !== "ssh") return run(command, args, options);
-      // Simulate a git-path mapping with two missing components on the remote host.
       if (args.at(-1)?.includes("'--git-path' 'muster-launch'")) return Effect.succeed({ code: 0, stdout: `${launchDir}\n`, stderr: "" });
-      return run(command, args, { ...options, env: { ...options.env, NODE_OPTIONS: `--require=${preload}` } });
+      return run(command, args, { ...options, env: { ...options.env, NODE_OPTIONS: `--require=${preload}`, MUSTER_TEST_FAIL_PREP_SYNC: interrupt ? "1" : "0" } });
     });
-    expect(existsSync(launchRoot)).toBe(false);
     const restart = () => s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
+    if (retry) {
+      // Treat the fixture's launchRoot like an already-durable Git directory.
+      mkdirSync(launchRoot);
+      await expect(restart()).rejects.toThrow("test interrupted directory sync");
+      expect(readdirSync(launchDir)).toEqual([]);
+      expect(existsSync(trace)).toBe(false);
+      expect((await s.run(load(s.dir))).agents[0]?.sessionId).toBe(s.launch.row.sessionId);
+      interrupt = false;
+    }
     expect((await restart()).row.delivery).toBe("proven");
-    expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual([launchRoot, dirname(launchRoot), launchDir]);
-    expect((await restart()).row.delivery).toBe("proven");
-    expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual([launchRoot, dirname(launchRoot), launchDir, launchDir]);
+    const prep = retry ? [launchDir, launchRoot] : [launchDir, launchRoot, dirname(launchRoot)];
+    expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual([...prep, launchDir]);
   });
 
   it.each(["fresh", "existing", "file sync fails", "directory sync fails"])("publishes only a complete consumer activation marker (%s)", async scenario => {
