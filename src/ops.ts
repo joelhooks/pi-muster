@@ -3131,11 +3131,12 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   if (machine || environment.PATH !== undefined) environment.PATH = [bin, environment.PATH ?? (yield* must("printenv", ["PATH"], { cwd: old.cwd })).trim()].join(":");
   const launchDir = remote ? (yield* git(old.cwd, "rev-parse", "--path-format=absolute", "--git-path", "muster-launch")).trim() : join(env.home, ".pi/agent");
   const syncDirectoryScript = `
-function syncDirectory(path, skipInaccessible = false) {
+function syncDirectory(path, allowForeign = false) {
   let fd;
   try { fd = fs.openSync(path, 'r'); }
   catch (error) {
-    if (skipInaccessible && (error.code === 'EACCES' || error.code === 'EPERM')) return;
+    // An owned parent may contain an entry we just created, so it must sync.
+    if (allowForeign && (error.code === 'EACCES' || error.code === 'EPERM') && fs.statSync(path).uid !== process.getuid()) return;
     throw error;
   }
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
@@ -3147,11 +3148,16 @@ function syncDirectory(path, skipInaccessible = false) {
 const fs = require('node:fs');
 const { dirname, resolve } = require('node:path');
 ${syncDirectoryScript}
-const dir = resolve(process.argv[1]);
-fs.mkdirSync(dir, { recursive: true });
-for (let current = dir;; current = dirname(current)) {
-  syncDirectory(current, current !== dir);
-  if (dirname(current) === current) break;
+try {
+  const dir = resolve(process.argv[1]);
+  fs.mkdirSync(dir, { recursive: true });
+  for (let current = dir;; current = dirname(current)) {
+    syncDirectory(current, current !== dir);
+    if (dirname(current) === current) break;
+  }
+} catch (error) {
+  console.error('restart launch directory:', error.message);
+  process.exitCode = 1;
 }
 `, launchDir], { cwd: old.cwd });
   // Never a .jsonl in the Pi agent root: Pi's startup migration moves those into sessions/,

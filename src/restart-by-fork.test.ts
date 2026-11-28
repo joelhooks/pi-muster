@@ -1,4 +1,4 @@
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Effect } from "effect";
@@ -582,20 +582,48 @@ describe("restart by fork", () => {
 
   ;
 
-  it.each(["fresh", "one missing on retry", "two missing on retry", "inaccessible ancestors"])("syncs the remote launch-directory chain before activation (%s)", async scenario => {
+  it.skipIf(process.getuid?.() === 0)("refuses restart when an owned 0300 parent cannot be synced", async () => {
+    const s = await setup(true);
+    const parent = join(s.dir, ".git", "owned-launch-parent");
+    const launchDir = join(parent, "muster-launch");
+    const run = s.proc.run.bind(s.proc);
+    vi.spyOn(s.proc, "run").mockImplementation((command, args, options) =>
+      command === "ssh" && args.at(-1)?.includes("'--git-path' 'muster-launch'")
+        ? Effect.succeed({ code: 0, stdout: `${launchDir}\n`, stderr: "" })
+        : run(command, args, options));
+    mkdirSync(parent, { mode: 0o300 });
+    try {
+      expect(statSync(parent).mode & 0o777).toBe(0o300);
+      expect(statSync(parent).uid).toBe(process.getuid?.());
+      const restart = s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
+      await expect(restart).rejects.toThrow(`EACCES: permission denied, open '${parent}'`);
+      expect((await s.run(load(s.dir))).agents[0]?.sessionId).toBe(s.launch.row.sessionId);
+      expect(readdirSync(launchDir)).toEqual([]);
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+  });
+
+  it.each(["fresh", "one missing on retry", "two missing on retry", "inaccessible foreign ancestors"])("syncs the remote launch-directory chain before activation (%s)", async scenario => {
     const retry = scenario.endsWith("on retry");
     const s = await setup(true);
     const launchRoot = join(s.dir, ".git", "new-launch-root");
     const launchDir = join(launchRoot, "muster-launch");
     const trace = join(s.h.root, "directory-syncs");
     const preload = join(s.h.root, "trace-sync.cjs");
-    const inaccessible = scenario === "inaccessible ancestors" ? { [dirname(launchRoot)]: "EACCES", [s.dir]: "EPERM" } : {};
+    const inaccessible = scenario === "inaccessible foreign ancestors" ? { [dirname(launchRoot)]: "EACCES", [s.dir]: "EPERM" } : {};
     writeFileSync(preload, `
 const fs = require('node:fs');
 const open = fs.openSync;
 const sync = fs.fsyncSync;
+const stat = fs.statSync;
 const directories = new Map();
 const inaccessible = new Map(Object.entries(${JSON.stringify(inaccessible)}));
+fs.statSync = (path, ...args) => {
+  const info = stat(path, ...args);
+  if (inaccessible.has(path)) info.uid = process.getuid() + 1;
+  return info;
+};
 fs.openSync = (path, ...args) => {
   const code = inaccessible.get(path);
   if (args[0] === 'r' && code) throw Object.assign(new Error('test inaccessible ancestor'), { code });
@@ -606,10 +634,7 @@ fs.openSync = (path, ...args) => {
 };
 fs.fsyncSync = fd => {
   const path = directories.get(fd);
-  if (path && process.env.MUSTER_TEST_FAIL_PREP_SYNC === '1') {
-    Error.stackTraceLimit = 0; // Keep the injected message inside must()'s stderr tail.
-    throw new Error('test interrupted directory sync');
-  }
+  if (path && process.env.MUSTER_TEST_FAIL_PREP_SYNC === '1') throw new Error('test interrupted directory sync');
   sync(fd);
   if (path) fs.appendFileSync(${JSON.stringify(trace)}, path + '\\n');
 };
