@@ -1,4 +1,4 @@
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Effect } from "effect";
@@ -581,6 +581,52 @@ describe("restart by fork", () => {
   ;
 
   ;
+
+  it.each([false, true])("publishes only a complete consumer activation marker (existing gate: %s)", async existing => {
+    const s = await setup();
+    const run = s.proc.run.bind(s.proc);
+    const incumbent = JSON.stringify("already-active");
+    let gate = "";
+    vi.spyOn(s.proc, "run").mockImplementation((command, args, options) => {
+      if (command !== "node" || args[0] !== "-e" || !args[2]?.endsWith(".ready")) return run(command, args, options);
+      gate = args[2];
+      if (existing) writeFileSync(gate, incumbent, { flag: "wx", mode: 0o600 });
+      // Sample the real path at the write boundary, without racing a timer. Force
+      // the Buffer path so Node exposes the open-to-write gap of writeFileSync(path).
+      const probe = `{
+        const fs = require('node:fs');
+        const assert = require('node:assert/strict');
+        const open = fs.openSync;
+        const write = fs.writeFileSync;
+        function poll() {
+          if (!fs.existsSync(process.argv[1])) return;
+          assert.equal(fs.readFileSync(process.argv[1], 'utf8'), ${existing ? JSON.stringify(incumbent) : "JSON.stringify(process.argv[2])"}, 'reader saw a torn or replaced gate');
+        }
+        fs.openSync = (...args) => {
+          const fd = open(...args);
+          poll();
+          return fd;
+        };
+        fs.writeFileSync = (path, data, options) => {
+          poll();
+          return write(path, Buffer.from(data), options);
+        };
+      }`;
+      return run(command, ["-e", `${probe}\n${args[1]}`, ...args.slice(2)], options);
+    });
+    const result = await s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
+    expect(gate).not.toBe("");
+    if (existing) {
+      expect(result.notes.join("\n")).toMatch(/consumer activation needs repair:.*EEXIST/s);
+      expect(result.row.delivery).toBe("unproven");
+    } else {
+      expect(result.notes.join("\n")).not.toContain("consumer activation needs repair");
+      expect(result.row.delivery).toBe("proven");
+    }
+    expect(readFileSync(gate, "utf8")).toBe(existing ? incumbent : JSON.stringify(result.row.sessionId));
+    expect(statSync(gate).mode & 0o777).toBe(0o600);
+    expect(readdirSync(dirname(gate)).filter(file => file.endsWith(".tmp"))).toEqual([]);
+  });
 
   it("failed rebind never writes the consumer activation marker", async () => {
     const s = await setup();

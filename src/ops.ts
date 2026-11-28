@@ -3232,7 +3232,28 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
 
       // Activation is host-local, including remote hosts without the owner's catalog.
       // Never roll back a committed catalog or claim the old agent is untouched here.
-      const activate = yield* must("node", ["-e", "require('node:fs').writeFileSync(process.argv[1], JSON.stringify(process.argv[2]), {flag:'wx',mode:0o600})", gate, id], { cwd: old.cwd }).pipe(Effect.result);
+      const activate = yield* must("node", ["-e", `
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const { dirname } = require('node:path');
+const [gate, id] = process.argv.slice(1);
+const temp = gate + '.' + randomUUID() + '.tmp';
+const fd = fs.openSync(temp, 'wx', 0o600);
+try {
+  try {
+    fs.writeFileSync(fd, JSON.stringify(id));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  // Publish only the complete file, and refuse to replace an existing gate.
+  fs.linkSync(temp, gate);
+} finally {
+  fs.unlinkSync(temp);
+}
+const parent = fs.openSync(dirname(gate), 'r');
+try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+`, gate, id], { cwd: old.cwd }).pipe(Effect.result);
       if (activate._tag === "Failure") {
         const detail = `catalog rebound; consumer activation needs repair: ${activate.failure.message}; write the session id as JSON to ${gate}`;
         notes.push(detail); proof = { state: "unproven", submission: "uncertain", detail };
