@@ -1,7 +1,9 @@
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { agentClose, agentLaunchForeground, laneOpen, projectOpen, projectStatus } from "./ops.ts";
+import { MusterEnv } from "./runtime.ts";
 import { load, mutate } from "./store.ts";
 import { harness, makeRepo, runWith } from "./test-support.ts";
 
@@ -38,7 +40,21 @@ async function setup() {
   return { h, dir, closed, ownedBy, row, lease, whoamiCalls };
 }
 
+const LIVE = "01a200fb-edcc-7122-9dd0-5b3e6cda274f";
+
 describe("closed rows with a dead owner", () => {
+  async function withPane(header: string = LIVE) {
+    const s = await setup();
+    await s.ownedBy("gone-session");
+    const file = join(s.h.root, `2026-11-29T00-00-00-000Z_${LIVE}.jsonl`);
+    writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: header, timestamp: "2026-11-29T00:00:00.000Z", cwd: s.dir }) + "\n");
+    const pane = s.h.herdr.addPane("w1", "new-tab", s.dir);
+    pane.agent = "pi";
+    pane.agent_session = { source: "pi", agent: "pi", kind: "path", value: file };
+    const adopt = () => runWith(s.h, agentLaunchForeground(s.dir, { action: "adopt", name: "w1", pane: pane.pane_id, session: LIVE, reason: "desk moved hosts" }));
+    return { ...s, pane, file, adopt };
+  }
+
   it("project_status takeover moves it and records why, keeping restore and pane lines", async () => {
     const s = await setup();
     await s.ownedBy("gone-session");
@@ -158,6 +174,50 @@ describe("closed rows with a dead owner", () => {
     s.lease(null);
     const out = await runWith(s.h, agentLaunchForeground(s.dir, { action: "adopt", name: "w1", pane: "w1:p1", reason: "tidy" }));
     expect(out.notes.join("\n")).toContain("pane w1:p1 ignored");
+  });
+
+  it("adopt with session and pane reopens the row bound to the live session", async () => {
+    const s = await withPane();
+    s.lease({ live: true, session: "successor-session" });
+    await s.adopt();
+    const row = await s.row();
+    expect(row).toMatchObject({ state: "running", owner: s.h.sessionId, sessionId: LIVE, sessionFile: s.file, pane: { paneId: s.pane.pane_id, terminalId: s.pane.terminal_id, openedByMuster: false } });
+    expect(row.restore?.argv).toContain(s.file);
+    expect(row.restore?.argv).not.toContain(s.closed.sessionId);
+    expect(row.events?.some(event => event.type === "TAKEOVER" && event.detail.includes("gone-session"))).toBe(true);
+    expect(row.events?.at(-1)).toMatchObject({ type: "ADOPT_FOREIGN" });
+    expect(row.events?.at(-1)?.detail).toContain(`${s.closed.sessionId} -> ${LIVE}`);
+  });
+
+  it("a restart after the rebind forks the bound session, not the old one", async () => {
+    const s = await withPane();
+    s.lease(null);
+    await s.adopt();
+    const out = await runWith(s.h, agentLaunchForeground(s.dir, { action: "restart", name: "w1" }).pipe(Effect.provideService(MusterEnv, { home: s.h.home, now: () => s.h.now, sessionId: s.h.sessionId, paneId: undefined, musterRoot: s.dir, workerWorktree: s.h.workerWorktree, createId: () => "restart-receipt", sleep: ms => Effect.sync(() => s.h.sleep(ms)), startupLoad: () => ({ load: 0, cpus: 1 }), emitPaneClose: s.h.emitPaneClose })));
+    expect(out.row.parentSessionFile).toBe(s.file);
+    expect(out.row.parentSessionFile).not.toBe(s.closed.sessionFile);
+  }, 30_000);
+
+  it("rebind with a live owner still refuses, naming it", async () => {
+    const s = await withPane();
+    await s.ownedBy("live-session");
+    s.lease({ live: true, session: "live-session" });
+    await expect(s.adopt()).rejects.toThrow(/owner session live-session/);
+    expect(await s.row()).toMatchObject({ state: "closed", owner: "live-session", sessionId: s.closed.sessionId });
+  });
+
+  it("rebind with an unreadable lease refuses", async () => {
+    const s = await withPane();
+    s.lease("unreadable");
+    await expect(s.adopt()).rejects.toThrow(/could not say/);
+    expect((await s.row()).state).toBe("closed");
+  }, 30_000);
+
+  it("rebind to a pane whose journal header lacks the session refuses and moves nothing", async () => {
+    const s = await withPane("01a0ff19-c75d-74c5-85d6-c269a2c1e18e");
+    s.lease(null);
+    await expect(s.adopt()).rejects.toThrow(/is not a Pi whose live session is/);
+    expect(await s.row()).toMatchObject({ state: "closed", owner: "gone-session" });
   });
 
   it("an open row still moves under takeover and gets no TAKEOVER event", async () => {
