@@ -1584,6 +1584,25 @@ const ownerSynced = (row: AgentRow): AgentRow =>
   row.restore?.env.MUSTER_OWNER !== undefined && row.restore.env.MUSTER_OWNER !== row.owner
     ? { ...row, restore: { ...row.restore, env: { ...row.restore.env, MUSTER_OWNER: row.owner } } }
     : row;
+/** Is a closed row's owner session dead? Fleet-wide, from Rat King's lease on the owner's name: the lease names the session
+ * that holds it, so a name a successor now holds (Switchboard's) proves the old session gone, and a live lease held by the
+ * owner itself, on any host, proves it alive. Unknown (no recorded name, lease unreadable) is not dead: a live desk elsewhere must never look dead. */
+const closedOwnerDead = (project: Project, row: AgentRow) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  if (row.state !== "closed" || row.owner === env.sessionId || !row.ownerName) return false;
+  const identity = yield* must(process.execPath, [ratkingCliPath(process.env, env.home), "whoami", "--json"], { cwd: project.dir, timeoutMs: 30_000, env: { RATKING_NAME: row.ownerName } }).pipe(
+    Effect.flatMap(stdout => Effect.try({ try: () => decodeWakeIdentity(JSON.parse(stdout)), catch: () => undefined })),
+    Effect.orElseSucceed(() => undefined),
+  );
+  if (!identity || identity.name !== row.ownerName) return false;
+  const lease = identity.lease;
+  if (!lease) return true;
+  const expiry = Date.parse(lease.expiresAt);
+  if (!Number.isFinite(expiry)) return false;
+  if (!lease.live || expiry <= env.now().getTime()) return true;
+  return lease.session !== undefined && lease.session !== row.owner;
+});
+
 /** A closed row moves to a new owner when the old one is dead. The row keeps its restore command and saved pane lines; the move is an event. */
 const movedClosedRow = (row: AgentRow, owner: string, at: string, why: string): AgentRow =>
   ownerSynced({ ...withoutOwnerName(row), owner, updatedAt: at, events: [...(row.events ?? []), { type: "TAKEOVER", at, detail: `${row.owner} -> ${owner}: ${why}` }] });
@@ -3788,20 +3807,16 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
         return yield* adoptSideDesk(dir, project, params);
       }
       const row = yield* findRow(project, name);
-      if (row.state === "closed" && row.owner !== env.sessionId) {
-        const sessions = yield* (yield* Comms).sessions();
-        // Unknown liveness fails closed: the refusal below names the owner.
-        if (sessions !== undefined && !sessions.includes(row.owner)) {
-          const reason = params.reason?.trim();
-          if (!reason) return yield* input(`adopt of closed row ${row.name} (owner ${row.owner} is not live) needs a reason; it is recorded on the row`);
-          const moved = yield* mutate(dir, current => Effect.gen(function* () {
-            const latest = yield* findRow(current, name);
-            if (latest.state !== "closed" || latest.owner !== row.owner) return yield* input("row changed during adoption; retry");
-            const next = movedClosedRow(latest, env.sessionId, iso(env), `adopt: ${reason}`);
-            return [withRow(current, next), next] as const;
-          }));
-          return { row: moved, argv: [] as string[], readiness: "not checked (catalog adoption)", proof: null, sessionIdMatched: null, notes: [`moved closed row ${row.name} from dead owner ${row.owner} to ${env.sessionId}: ${reason}`, "row stays closed; restore command and saved pane lines kept"] };
-        }
+      if (row.state === "closed" && row.owner !== env.sessionId && (yield* closedOwnerDead(project, row))) {
+        const reason = params.reason?.trim();
+        if (!reason) return yield* input(`adopt of closed row ${row.name} (owner ${row.owner} is dead) needs a reason; it is recorded on the row`);
+        const moved = yield* mutate(dir, current => Effect.gen(function* () {
+          const latest = yield* findRow(current, name);
+          if (latest.state !== "closed" || latest.owner !== row.owner) return yield* input("row changed during adoption; retry");
+          const next = movedClosedRow(latest, env.sessionId, iso(env), `adopt: ${reason}`);
+          return [withRow(current, next), next] as const;
+        }));
+        return { row: moved, argv: [] as string[], readiness: "not checked (catalog adoption)", proof: null, sessionIdMatched: null, notes: [`moved closed row ${row.name} from dead owner ${row.owner} to ${env.sessionId}: ${reason}`, "row stays closed; restore command and saved pane lines kept"] };
       }
       yield* requireOwner(row, env.sessionId, false, project.slug, false);
       if (!params.pane) return yield* input("adopt requires name and pane");
@@ -5716,13 +5731,14 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
     if (act || params.takeover) yield* guardSideDesk(yield* load(dir), env.sessionId, "project_status act/takeover");
     const handoverNotes: string[] = [];
     const liveOwner = params.takeover ? yield* liveSelfName : undefined;
-    // A closed row stays with its owner while that owner lives; with a dead owner nobody else could ever tidy it. Unknown liveness fails closed.
-    const liveSessions = params.takeover ? yield* intercom.sessions() : undefined;
-    const closedOwnerDead = (row: AgentRow) => row.state === "closed" && row.owner !== env.sessionId && liveSessions !== undefined && !liveSessions.includes(row.owner);
+    // A closed row stays with its owner while that owner lives; with a dead owner nobody else could ever tidy it.
+    const deadClosed = new Set<string>();
+    const current0 = yield* load(dir);
+    if (params.takeover) for (const row of current0.agents) if (yield* closedOwnerDead(current0, row).pipe(Effect.orElseSucceed(() => false))) deadClosed.add(row.name);
     let project = params.takeover
       ? yield* mutate(dir, (current) => Effect.sync(() => {
           const next = { ...current, agents: current.agents.map((row) =>
-            row.state === "closed" ? (closedOwnerDead(row) ? movedClosedRow(row, env.sessionId, iso(env), `project_status takeover: previous owner ${row.owner} is not live`) : row) : ownerSynced({ ...withoutOwnerName(row), ...launchOwnerName(env.home, dir, env.sessionId, liveOwner), owner: env.sessionId, updatedAt: iso(env) })) };
+            row.state === "closed" ? (deadClosed.has(row.name) ? movedClosedRow(row, env.sessionId, iso(env), `project_status takeover: previous owner ${row.owner} is not live`) : row) : ownerSynced({ ...withoutOwnerName(row), ...launchOwnerName(env.home, dir, env.sessionId, liveOwner), owner: env.sessionId, updatedAt: iso(env) })) };
           return [next, next] as const;
         }))
       : yield* load(dir);

@@ -264,7 +264,7 @@ export const decodeWakeAttempts = Schema.decodeUnknownSync(Schema.Array(Schema.N
 
 export const decodeWakeIdentity = Schema.decodeUnknownSync(Schema.Struct({
   command: Schema.Literal("whoami"), ok: Schema.Literal(true), name: Schema.String,
-  lease: Schema.NullOr(Schema.Struct({ expiresAt: Iso, live: Schema.Boolean })),
+  lease: Schema.NullOr(Schema.Struct({ expiresAt: Iso, live: Schema.Boolean, session: Schema.optionalKey(Schema.String) })),
 }));
 export const decodeWakeReceipt = Schema.decodeUnknownSync(Schema.Struct({
   result: Schema.Literals(["restored", "alreadyLive", "refused", "failed"]),
