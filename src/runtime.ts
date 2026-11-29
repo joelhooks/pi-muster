@@ -135,7 +135,9 @@ export const makeLiveProc = (): ProcShape => ({
     return Effect.acquireUseRelease(Effect.sync(() => {
       let complete!: (result: Effect.Effect<ProcResult, ProcError>) => void;
       const result = new Promise<Effect.Effect<ProcResult, ProcError>>(resolve => { complete = resolve; });
-      const child = execFile(
+      // Node throws some spawn failures (E2BIG, EMFILE) synchronously, which would escape as a Defect.
+      let child: ChildProcess;
+      try { child = execFile(
         command,
         [...args],
         {
@@ -161,7 +163,17 @@ export const makeLiveProc = (): ProcShape => ({
           }
           complete(Effect.succeed({ code: err ? Number(err.code ?? 1) : 0, stdout: String(stdout), stderr: String(stderr) }));
         },
-      );
+      ); } catch (error) {
+        const cause = error as NodeJS.ErrnoException;
+        const sizes = args.map(arg => Buffer.byteLength(arg));
+        complete(Effect.fail(new ProcError({
+          command: [command, ...args].join(" ").slice(0, 300),
+          code: null,
+          stderr: "",
+          message: `${cause.code ?? "spawn failed"}: cannot start ${command} (${args.length} args, ${sizes.reduce((a, b) => a + b, 0)} bytes of argv, largest ${Math.max(0, ...sizes)} bytes); send bulk data on stdin, not argv or env`,
+        })));
+        return { child: undefined, result, reaped: Promise.resolve() };
+      }
       if (options.input !== undefined) child.stdin?.end(options.input);
       else child.stdin?.end();
       const reaped = new Promise<void>(resolve => {
@@ -173,6 +185,7 @@ export const makeLiveProc = (): ProcShape => ({
       Effect.timeoutOrElse({ duration: timeout, orElse: () => Effect.fail(new ProcError({
         command: [command, ...args].join(" "), code: null, stderr: "", message: `timed out after ${timeout}ms`,
       })) })), started => Effect.promise(async () => {
+        if (!started.child) return;
         await stopChild(started.child, started.reaped);
         // A grandchild may inherit a pipe. It must not delay cleanup of the reaped child.
         started.child.stdout?.destroy();
