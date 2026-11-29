@@ -129,21 +129,45 @@ export const stopChild = async (child: ChildProcess, closed: Promise<void>) => {
   try { await closed; } finally { clearTimeout(escalate); }
 };
 
-export const makeLiveProc = (): ProcShape => ({
+/** Spawn errnos that mean the argv or environment is too big for one exec. */
+const SIZE_ERRNOS: readonly string[] = ["E2BIG", "ENAMETOOLONG"];
+const byteSize = (text: string) => Buffer.byteLength(text);
+
+/** The typed failure for a spawn that Node threw before a child existed. */
+export const spawnFailure = (command: string, args: readonly string[], env: Readonly<Record<string, string | undefined>>, error: unknown) => {
+  const cause = error as NodeJS.ErrnoException;
+  const sizes = args.map(byteSize);
+  const envBytes = Object.entries(env).reduce((total, [key, value]) => total + byteSize(key) + byteSize(value ?? "") + 2, 0);
+  const sized = `${args.length} args, ${sizes.reduce((a, b) => a + b, 0)} bytes of argv, largest ${Math.max(0, ...sizes)} bytes; ${envBytes} bytes of env`;
+  const code = typeof cause.code === "string" ? cause.code : "spawn failed";
+  return new ProcError({
+    command: [command, ...args].join(" ").slice(0, 300),
+    code: null,
+    stderr: "",
+    message: SIZE_ERRNOS.includes(code)
+      ? `${code}: cannot start ${command} (${sized}); send bulk data on stdin, not argv or env`
+      : `${code}: cannot start ${command}: ${cause.message ?? String(error)} (${sized})`,
+  });
+};
+
+export const makeLiveProc = (spawnFile: typeof execFile = execFile): ProcShape => ({
   run: (command, args, options) => {
     const timeout = options.timeoutMs ?? 120_000;
     return Effect.acquireUseRelease(Effect.sync(() => {
       let complete!: (result: Effect.Effect<ProcResult, ProcError>) => void;
       const result = new Promise<Effect.Effect<ProcResult, ProcError>>(resolve => { complete = resolve; });
-      // Node throws some spawn failures (E2BIG, EMFILE) synchronously, which would escape as a Defect.
+      // Node's spawn reports ENOENT-style errors on the 'error' event but throws others synchronously (E2BIG, EMFILE, an
+      // invalid argument value); a throw inside this Effect.sync would escape as a Defect.
       let child: ChildProcess;
-      try { child = execFile(
+      let stdinFailure: Error | undefined;
+      const env = { ...process.env, ...options.env };
+      try { child = spawnFile(
         command,
         [...args],
         {
           cwd: options.cwd,
           maxBuffer: MAX_BUFFER,
-          env: { ...process.env, ...options.env },
+          env,
           encoding: "utf8",
         },
         (error, stdout, stderr) => {
@@ -161,19 +185,19 @@ export const makeLiveProc = (): ProcShape => ({
             );
             return;
           }
+          // A child that exits 0 without reading all its input did not do the work it was given.
+          if (!err && stdinFailure) {
+            complete(Effect.fail(new ProcError({ command: [command, ...args].join(" ").slice(0, 300), code: null, stderr: String(stderr ?? ""), message: `${command} exited before reading its stdin: ${stdinFailure.message}` })));
+            return;
+          }
           complete(Effect.succeed({ code: err ? Number(err.code ?? 1) : 0, stdout: String(stdout), stderr: String(stderr) }));
         },
       ); } catch (error) {
-        const cause = error as NodeJS.ErrnoException;
-        const sizes = args.map(arg => Buffer.byteLength(arg));
-        complete(Effect.fail(new ProcError({
-          command: [command, ...args].join(" ").slice(0, 300),
-          code: null,
-          stderr: "",
-          message: `${cause.code ?? "spawn failed"}: cannot start ${command} (${args.length} args, ${sizes.reduce((a, b) => a + b, 0)} bytes of argv, largest ${Math.max(0, ...sizes)} bytes); send bulk data on stdin, not argv or env`,
-        })));
+        complete(Effect.fail(spawnFailure(command, args, env, error)));
         return { child: undefined, result, reaped: Promise.resolve() };
       }
+      // An early exit with unread input raises EPIPE on stdin; unhandled, it would crash the process.
+      child.stdin?.on("error", error => { stdinFailure = error; });
       if (options.input !== undefined) child.stdin?.end(options.input);
       else child.stdin?.end();
       const reaped = new Promise<void>(resolve => {
