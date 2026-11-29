@@ -263,7 +263,7 @@ export const decodeSleepWatch = Schema.decodeUnknownSync(Schema.Struct({ id: Sch
 export const decodeWakeAttempts = Schema.decodeUnknownSync(Schema.Array(Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0))));
 
 export const decodeWakeIdentity = Schema.decodeUnknownSync(Schema.Struct({
-  command: Schema.Literal("whoami"), ok: Schema.Literal(true), name: Schema.String,
+  command: Schema.Literal("whoami"), ok: Schema.Literal(true), name: Schema.String, key: Schema.optionalKey(Schema.Struct({ held: Schema.Boolean })),
   lease: Schema.NullOr(Schema.Struct({ expiresAt: Iso, live: Schema.Boolean, session: Schema.optionalKey(Schema.String) })),
 }));
 export const decodeWakeReceipt = Schema.decodeUnknownSync(Schema.Struct({
