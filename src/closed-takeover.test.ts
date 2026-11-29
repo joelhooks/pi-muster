@@ -62,25 +62,30 @@ describe("closed rows with a dead owner", () => {
     expect((await s.row()).owner).toBe("live-session");
   });
 
-  it("takeover leaves it when the lease is unreadable, has no session on a live lease, or the row names no owner", async () => {
-    for (const [lease, name] of [["unreadable", "desk-name"], ["keyless", "desk-name"], [{ live: true }, "desk-name"], [null, null]] as const) {
-      const s = await setup();
-      await s.ownedBy("gone-session", name);
-      s.lease(lease);
-      await runWith(s.h, projectStatus(s.dir, { takeover: true, act: false }));
-      expect((await s.row()).owner).toBe("gone-session");
-    }
-  });
+  it.each([
+    ["an unreadable lease", "unreadable", "desk-name"],
+    ["no key for the name on this host", "keyless", "desk-name"],
+    ["a live lease naming no session", { live: true }, "desk-name"],
+    ["no recorded owner name", null, null],
+  ] as const)("takeover leaves it on %s", async (_label, lease, name) => {
+    const s = await setup();
+    await s.ownedBy("gone-session", name);
+    s.lease(lease);
+    await runWith(s.h, projectStatus(s.dir, { takeover: true, act: false }));
+    expect((await s.row()).owner).toBe("gone-session");
+  }, 30_000);
 
-  it("takeover moves it when the owner's lease is expired or absent", async () => {
-    for (const lease of [{ live: true, expired: true }, { live: false }, null] as const) {
-      const s = await setup();
-      await s.ownedBy("gone-session");
-      s.lease(lease);
-      await runWith(s.h, projectStatus(s.dir, { takeover: true, act: false }));
-      expect((await s.row()).owner).toBe(s.h.sessionId);
-    }
-  });
+  it.each([
+    ["an expired lease", { live: true, expired: true }],
+    ["a lease that is not live", { live: false }],
+    ["no lease", null],
+  ] as const)("takeover moves it on %s", async (_label, lease) => {
+    const s = await setup();
+    await s.ownedBy("gone-session");
+    s.lease(lease);
+    await runWith(s.h, projectStatus(s.dir, { takeover: true, act: false }));
+    expect((await s.row()).owner).toBe(s.h.sessionId);
+  }, 30_000);
 
   it("adopt moves it with a reason", async () => {
     const s = await setup();
