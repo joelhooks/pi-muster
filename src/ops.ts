@@ -1234,7 +1234,7 @@ const readoptRow = (dir: string, row: AgentRow, pane: PaneInfo, session: { sessi
       const next: AgentRow = { ...latest, ...session, pane: adoptionBinding(latest, pane), updatedAt: iso(env) };
       return [withRow(project, next), next] as const;
     }
-    const event: AgentEvent[] = latest.state === "running" ? [] : [{ type: READOPT_STATES.includes(latest.state) && latest.state !== "interrupted" ? "ACTIVE" : "ADOPT" }];
+    const event: AgentEvent[] = latest.state === "running" ? [] : latest.state === "closed" ? [{ type: "REBIND" }] : [{ type: READOPT_STATES.includes(latest.state) && latest.state !== "interrupted" ? "ACTIVE" : "ADOPT" }];
     const state = yield* advance(latest, event);
     const selected = yield* sessionRestore(latest.profile, session.sessionFile, project, latest.role, (yield* loadRoster).roster, {}, latest.machine !== "local");
     const restore = latest.restore ? { ...latest.restore, argv: latest.restore.argv.map((arg, index, argv) =>
@@ -3825,12 +3825,29 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       if (closedVerdict?.dead) {
         const reason = params.reason?.trim();
         if (!reason) return yield* input(`adopt of closed row ${row.name} (owner ${row.owner} is dead) needs a reason; it is recorded on the row`);
+        // The owner moved hosts and is alive in a pane: bind that live session, not the stale recorded one. Every check runs before anything moves.
+        const rebind = params.session !== undefined && params.pane ? yield* Effect.gen(function* () {
+          const other = project.agents.find(agent => agent.name !== row.name && agent.state !== "closed" && agent.sessionId === params.session);
+          if (other) return yield* input(`session ${params.session} is already row ${other.name}'s`);
+          const pane = (yield* readoptionPanes(project, row)).find(pane => pane.pane_id === params.pane);
+          if (!pane) return yield* input("adopt needs a pane in the project's workspace");
+          const holder = adoptionHolder(project, row, pane);
+          if (holder) return yield* input(`pane ${pane.pane_id} already bound to ${holder.name}`);
+          const foreign = yield* adoptionSession(row, pane, params.session);
+          if (!foreign) return yield* input(`adopt refused: pane ${pane.pane_id} is not a Pi whose live session is ${params.session}`);
+          return { pane, foreign };
+        }) : undefined;
         const moved = yield* mutate(dir, current => Effect.gen(function* () {
           const latest = yield* findRow(current, name);
           if (latest.state !== "closed" || latest.owner !== row.owner) return yield* input("row changed during adoption; retry");
           const next = movedClosedRow(latest, env.sessionId, iso(env), `adopt: ${reason} (owner dead: ${closedVerdict.why})`, launchOwnerName(env.home, dir, env.sessionId, yield* liveSelfName));
           return [withRow(current, next), next] as const;
         }));
+        if (rebind) {
+          const adopted = yield* readoptRow(dir, moved, rebind.pane, rebind.foreign, false, reason);
+          return { row: adopted, argv: [] as string[], readiness: "not checked (catalog adoption)", proof: null, sessionIdMatched: true, notes: [`reopened closed row ${row.name}: moved from dead owner ${row.owner} to ${env.sessionId} and bound live session ${rebind.foreign.sessionId} in ${rebind.pane.pane_id} (was ${row.sessionId}): ${reason}`,
+            `run agent_launch action:"restart" name:"${row.name}" to fork it into a pane with this row's Muster environment`] };
+        }
         return { row: moved, argv: [] as string[], readiness: "not checked (catalog adoption)", proof: null, sessionIdMatched: null, notes: [`moved closed row ${row.name} from dead owner ${row.owner} to ${env.sessionId}: ${reason}`, `row stays closed; restore command and saved pane lines kept${params.pane ? `; pane ${params.pane} ignored: a closed row binds no pane` : ""}`] };
       }
       if (closedVerdict) yield* requireOwner(row, env.sessionId, false, project.slug, false).pipe(Effect.mapError(error => new GuardFailed({ guard: "owner", message: `${error.message} Not moved because ${closedVerdict.why}.` })));
