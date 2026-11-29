@@ -652,7 +652,7 @@ const cloneRetirementNotes = (row: AgentRow) => Effect.gen(function* () {
         catch: error => new InputError({ message: `cannot resolve clone root ${row.cwd}: ${String(error)}` }),
       })
     : yield* decodeJsonWith(Schema.decodeUnknownSync(Schema.Struct({ root: Schema.String, paths: Schema.Array(Schema.NullOr(Schema.String)) })),
-        yield* must("node", ["-e", "const {realpathSync}=require('node:fs'); const root=realpathSync(process.argv[1]); const paths=JSON.parse(process.argv[2]).map(path=>{try{return path?realpathSync(path):null}catch{return null}}); process.stdout.write(JSON.stringify({root,paths}));", row.cwd, JSON.stringify(panes.map(pane => pane.cwd ?? null))], { cwd: "/", timeoutMs: 10_000 }));
+        yield* must("node", ["-e", "const {realpathSync}=require('node:fs'); const root=realpathSync(process.argv[1]); const paths=JSON.parse(require('node:fs').readFileSync(0,'utf8')).map(path=>{try{return path?realpathSync(path):null}catch{return null}}); process.stdout.write(JSON.stringify({root,paths}));", row.cwd], { cwd: "/", timeoutMs: 10_000, input: JSON.stringify(panes.map(pane => pane.cwd ?? null)) }));
   if (resolved.paths.length !== panes.length) return yield* input("pane resolution count differs from pane list");
   const within = (cwd: string, root: string) => cwd === root || cwd.startsWith(`${root.replace(/\/$/, "")}/`);
   const notes: string[] = [];
@@ -700,7 +700,7 @@ const cloneReapAssessment = (project: Project, row: AgentRow, source: string, re
   if (row.machine !== "local") {
     const paths = dirty.filter(path => /^\.pi\/muster\/(?:packets\/[a-f0-9]{40,64}\/(?:packet\.json|report\.svx)|notes\/[a-f0-9]{64}\.json)$/.test(path));
     const contents = paths.length ? yield* decodeJsonWith(Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ path: Schema.String, text: Schema.String }))),
-      yield* must("node", ["-e", `const fs=require('node:fs'),p=require('node:path');const root=process.argv[1];process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).flatMap(path=>{try{const file=p.join(root,path);return fs.lstatSync(file).isFile()?[{path,text:fs.readFileSync(file,'utf8')}]:[]}catch{return []}})));`, row.cwd, JSON.stringify(paths)], { cwd: source, timeoutMs: 10_000 })) : [];
+      yield* must("node", ["-e", `const fs=require('node:fs'),p=require('node:path');const root=process.argv[1];process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(0,'utf8')).flatMap(path=>{try{const file=p.join(root,path);return fs.lstatSync(file).isFile()?[{path,text:fs.readFileSync(file,'utf8')}]:[]}catch{return []}})));`, row.cwd], { cwd: source, timeoutMs: 10_000, input: JSON.stringify(paths) })) : [];
     for (const file of contents) {
       try {
         if (file.path.startsWith(".pi/muster/notes/")) {
@@ -735,15 +735,15 @@ const cloneReapAssessment = (project: Project, row: AgentRow, source: string, re
   // directories, symlinks and read failures do not establish byte equality.
   const identical = comparable.length ? yield* decodeJsonWith(Schema.decodeUnknownSync(Schema.Array(Schema.String)),
     yield* must("node", ["-e", `const fs=require('node:fs'), {join}=require('node:path');
-const [clone,source,json,hashes]=process.argv.slice(1), templates=JSON.parse(hashes), crypto=require('node:crypto');
-const same=JSON.parse(json).filter(path=>{try{
+const [clone,source]=process.argv.slice(1), {paths,hashes:templates}=JSON.parse(fs.readFileSync(0,'utf8')), crypto=require('node:crypto');
+const same=paths.filter(path=>{try{
   const a=join(clone,path), b=join(source,path);
   if(!fs.lstatSync(a).isFile())return false;
   const bytes=fs.readFileSync(a);
   if(templates[path] && crypto.createHash('sha256').update(bytes).digest('hex')===templates[path])return true;
   return fs.lstatSync(b).isFile() && bytes.equals(fs.readFileSync(b));
 }catch{return false}});
-process.stdout.write(JSON.stringify(same));`, row.cwd, source, JSON.stringify(comparable), JSON.stringify(scaffoldHashes)], { cwd: source, timeoutMs: 10_000 })) : [];
+process.stdout.write(JSON.stringify(same));`, row.cwd, source], { cwd: source, timeoutMs: 10_000, input: JSON.stringify({ paths: comparable, hashes: scaffoldHashes }) })) : [];
   const other = candidates.filter(path => !identical.includes(path));
   if (other.length) return { safe: false, force: false, detail: `dirty: ${row.cwd}; non-harness paths ${other.map(path => JSON.stringify(path)).sort().join(", ")}; HEAD ${head}` };
   // Immutable per-HEAD refs keep earlier rescues when a restored worker advances.
@@ -901,7 +901,7 @@ const retireClone = (dir: string, row: AgentRow, force: boolean, takeover = fals
         (yield* git(row.cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all")) !== dirtBefore) {
       return { removed: false, detail: `clone changed during preservation: ${row.cwd}; retry agent_close` };
     }
-    yield* must("node", ["-e", transcriptRescueScript(), "verify", ...rescueArgs, JSON.stringify(receipt)], { cwd: source, timeoutMs: 120_000 });
+    yield* must("node", ["-e", transcriptRescueScript(), "verify", ...rescueArgs], { cwd: source, timeoutMs: 120_000, input: JSON.stringify(receipt) });
     // worker-worktree.sh refuses while any process has its cwd inside the clone (dark-wizard 22c7f59). A Pi this close
     // just ended can take seconds to exit (Rat King waits up to 2 s for its lease release), so retry briefly.
     const remove = () => must(script, ["remove", ...(force || assessment.force ? ["--force"] : []), row.cwd], { cwd: source, timeoutMs: 120_000 }).pipe(Effect.result);

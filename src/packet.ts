@@ -45,7 +45,7 @@ ${NAME_SHIM}
 try {
 const fs=require('node:fs'), p=require('node:path'), crypto=require('node:crypto');
 const isTranscriptPath=${isTranscriptPath.toString()};
-const [mode,root,home,slug,row,stamp,previous]=process.argv.slice(1);
+const [mode,root,home,slug,row,stamp]=process.argv.slice(1);
 const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const files=[];
 function walk(dir,relative='') {
@@ -84,7 +84,7 @@ if(mode==='rescue') {
   }
   receipt={dir,files,bytes:files.reduce((sum,file)=>sum+file.bytes,0)};
 } else {
-  receipt=JSON.parse(previous);
+  receipt=JSON.parse(fs.readFileSync(0,'utf8'));
   if(JSON.stringify(files)!==JSON.stringify(receipt.files))throw new Error('transcripts changed during preservation');
   for(const file of files) {
     const dest=p.join(receipt.dir,file.path);
