@@ -516,19 +516,9 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
       const spawnEnv = wake ? { ...agentEnvironment, MUSTER_OWNER: row.owner, [DRAIN_ENV]: String(row.sleep?.minutes ?? wake.minutes) } : agentEnvironment;
       const script = yield* writeLaunchFile(logDir, `#!/bin/sh\nset -e\n${shellPrelude(cwd, spawnEnv)}${piReceiptSuffix(piReceiptId)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")} 2> ${shellQuote(launchLog)}`);
       // The pane never shows Pi's start line (stderr goes to launchLog) and the session file is on the remote, so read both.
-      // A file that existed before this start (restore, a relaunch of the same row) is not evidence: only a new one is.
-      const sessions = sessionDirFor(cwd, remoteHome);
-      const look = must("sh", ["-c", 'ls "$1" 2>/dev/null; echo "--- muster launch log"; tail -n 12 "$2" 2>/dev/null', "sh", sessions, launchLog], { cwd: "/", timeoutMs: 10_000 }).pipe(
-        Effect.map(out => {
-          const [listing = "", log = ""] = out.split("--- muster launch log");
-          const hit = listing.split(/\r?\n/).filter(file => file.endsWith(`_${row.sessionId}.jsonl`)).sort().pop();
-          return { sessionFile: hit ? join(sessions, hit) : null, starting: piStarting(log) };
-        }));
-      // Without a baseline an earlier file would read as new, so a failed baseline drops session-file evidence for this wait.
-      const before = yield* look.pipe(Effect.map(seen => ({ known: true, file: seen.sessionFile })), Effect.orElseSucceed(() => ({ known: false, file: null })));
-      const probe: StartProbe = look.pipe(
-        Effect.map(seen => ({ ...seen, sessionFile: !before.known || seen.sessionFile === before.file ? null : seen.sessionFile })),
-        Effect.orElseSucceed(() => ({ sessionFile: null, starting: false })));
+      // A restore's file predates this start: only one that grew since the baseline is evidence.
+      const { probe, load: hostLoad } = yield* remoteStartProbe({ dirs: [sessionDirFor(cwd, remoteHome), ...(row.sessionFile ? [dirname(row.sessionFile)] : [])],
+        sessionId: row.sessionId, argv, log: launchLog });
       if (wake && wakeShell && wakeSnapshot) {
         const checked = yield* inspectWakeRestore(project, wakeSnapshot).pipe(Effect.provideService(Proc, callerProc),
           Effect.mapError(error => {
@@ -553,7 +543,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
       yield* paneRun(binding.paneId, `exec sh ${shellQuote(script)}`);
       typed = true;
 
-      const wait = yield* waitForSession(binding.paneId, null, () => null, undefined, probe);
+      const wait = yield* waitForSession(binding.paneId, null, () => null, undefined, probe, hostLoad);
       if (wait.state !== "ready") {
         const logTail = yield* must("tail", ["-n", "12", launchLog], { cwd, timeoutMs: 10_000 }).pipe(Effect.orElseSucceed(() => ""));
         // Classify before redacting: a short env value can also occur in a model error code.
@@ -2615,12 +2605,63 @@ const piStarting = (tail: string, launchCommand?: string) => tail.replace(/\u001
 
 /** Off-pane start evidence: a remote launch keeps Pi's stderr in a log and its session file on the remote. */
 type StartProbe = Effect.Effect<{ sessionFile: string | null; starting: boolean }, never, Proc>;
+type HostLoad = { readonly load: number; readonly cpus: number };
 
-/** Shared launch/restart wait: budget → evidenced extension → ready, missing or pending. */
-const waitForSession = (paneId: string, previous: string | null, fallback: () => string | null = () => null, launchCommand?: string, probe?: StartProbe) =>
+/** Read on the row's machine: the newest session file for an id and its size, whether a Pi process with this session's argv
+ * runs, Pi's stderr tail, and host load. Its input is base64 so this probe's own argv never matches its process needles. */
+const REMOTE_START_SCRIPT = `// muster start probe
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), { execFileSync } = require('node:child_process');
+const { dirs, id, needles, log } = JSON.parse(Buffer.from(process.argv[1], 'base64').toString('utf8'));
+const files = [];
+for (const dir of dirs) { try { for (const name of fs.readdirSync(dir)) if (name.endsWith('_' + id + '.jsonl')) files.push(path.join(dir, name)); } catch {} }
+files.sort((a, b) => path.basename(a) < path.basename(b) ? -1 : path.basename(a) > path.basename(b) ? 1 : 0);
+const file = files.pop() ?? null;
+let size = 0; try { if (file) size = fs.statSync(file).size; } catch {}
+let running = false;
+try {
+  const rows = execFileSync('ps', ['-A', '-ww', '-o', 'pid=,args='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\\n');
+  running = rows.some(row => { const m = /^\\s*(\\d+)\\s+(.*)$/.exec(row); return !!m && Number(m[1]) !== process.pid && needles.some(needle => (m[2] + ' ').includes(' ' + needle + ' ')); });
+} catch {}
+let tail = ''; try { if (log) tail = fs.readFileSync(log, 'utf8').split(/\\r?\\n/).slice(-13).join('\\n'); } catch {}
+const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+process.stdout.write(JSON.stringify({ file, size, running, tail, load: os.loadavg()[0], cpus }));
+`;
+
+type RemoteStartSeen = { file: string | null; size: number; running: boolean; tail: string; load: number; cpus: number };
+
+/** The argv words that name a Pi's session: --session-id for launch, fork and restart, --session for restore. */
+const sessionNeedles = (argv: readonly string[]) => ["--session-id", "--session"].flatMap(flag => {
+  const at = argv.indexOf(flag);
+  return at >= 0 && argv[at + 1] ? [`${flag} ${argv[at + 1]}`] : [];
+});
+
+/**
+ * Remote start evidence for launch, restore and restart. Herdr can register a Pi long after it started, and a fork or a
+ * resume redraws history over Pi's start line, so neither the pane nor local files can tell a slow start from none.
+ * Take the baseline before typing the launcher: only a session file that is new or grew since then proves this start.
+ * A live Pi process with this session's argv, or Pi's start line in its stderr, buys time and never proves a session.
+ * A failed baseline drops session-file evidence for the wait.
+ */
+const remoteStartProbe = (options: { dirs: readonly string[]; sessionId: string; argv: readonly string[]; log?: string }) => Effect.gen(function* () {
+  const request = Buffer.from(JSON.stringify({ dirs: [...new Set(options.dirs)], id: options.sessionId, needles: sessionNeedles(options.argv), log: options.log ?? "" })).toString("base64");
+  const look = must("node", ["-e", REMOTE_START_SCRIPT, request], { cwd: "/", timeoutMs: 10_000 }).pipe(
+    Effect.flatMap(out => Effect.try({ try: () => JSON.parse(out) as RemoteStartSeen, catch: error => new InputError({ message: `remote start probe: ${String(error)}` }) })));
+  const before = yield* look.pipe(Effect.map(seen => ({ known: true as const, seen })), Effect.orElseSucceed(() => ({ known: false as const, seen: null })));
+  const probe: StartProbe = look.pipe(
+    Effect.map(seen => {
+      const fresh = before.known && seen.file !== null && (seen.file !== before.seen.file || seen.size > before.seen.size);
+      return { sessionFile: fresh ? seen.file : null, starting: seen.running || piStarting(seen.tail) };
+    }),
+    Effect.orElseSucceed(() => ({ sessionFile: null, starting: false })));
+  const load: HostLoad | undefined = before.seen && Number.isFinite(before.seen.load) && Number.isFinite(before.seen.cpus) ? { load: before.seen.load, cpus: before.seen.cpus } : undefined;
+  return { probe, load };
+});
+
+/** Shared launch/restart wait: budget → evidenced extension → ready, missing or pending. hostLoad is the row's host when remote. */
+const waitForSession = (paneId: string, previous: string | null, fallback: () => string | null = () => null, launchCommand?: string, probe?: StartProbe, hostLoad?: HostLoad) =>
   Effect.gen(function* () {
     const env = yield* MusterEnv;
-    const sample = env.startupLoad?.() ?? { load: loadavg()[0] ?? 0, cpus: availableParallelism() };
+    const sample = env.startupLoad?.() ?? hostLoad ?? { load: loadavg()[0] ?? 0, cpus: availableParallelism() };
     const load = Number.isFinite(sample.load) ? Math.max(0, sample.load) : 0;
     const cpus = Number.isFinite(sample.cpus) ? Math.max(1, sample.cpus) : 1;
     const budget = Math.min(60_000, Math.max(10_000, 10_000 * Math.ceil(load / cpus)));
@@ -2640,11 +2681,13 @@ const waitForSession = (paneId: string, previous: string | null, fallback: () =>
         if (probe && elapsed >= nextProbe) {
           const seen = yield* probe;
           if (seen.sessionFile && seen.sessionFile !== previous) return { state: "ready" as const, sessionFile: seen.sessionFile, elapsed, load, slow: extended || elapsed > 10_000 };
-          starting ||= seen.starting;
+          // Current, not sticky: a Pi process that has exited no longer buys time.
+          starting = seen.starting;
           nextProbe = elapsed + 10_000;
         }
         const tail = yield* paneRead(paneId, 12).pipe(Effect.orElseSucceed(() => "(pane unreadable)"));
-        if (modelOutputIssue(tail)?.severity === "error" || !(starting || piStarting(tail, launchCommand))) {
+        // Off-pane evidence buys time only while the pane lives: once it closes, its Pi has exited.
+        if (modelOutputIssue(tail)?.severity === "error" || !((starting && pane !== null) || piStarting(tail, launchCommand))) {
           return { state: "missing" as const, tail, elapsed, load };
         }
         if (elapsed >= 120_000) return { state: "pending" as const, tail, elapsed, load };
@@ -3106,6 +3149,9 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   const state = yield* stepAgent(old.name, old.state, { type: "RESTARTED" });
   const remote = old.machine !== "local";
   const machine = remote ? yield* machineConfig(old.machine) : null;
+  // This runs on the row's machine, so a remote must reads its own HOME: where the replacement Pi writes its session.
+  const remoteHome = machine ? machine.env.HOME ?? (yield* must("sh", ["-c", 'printf %s "$HOME"'], { cwd: old.cwd, timeoutMs: 10_000 })).trim() : null;
+  if (remoteHome !== null && !isAbsolute(remoteHome)) return yield* input(`machine ${old.machine}: remote HOME is not absolute`);
   const launchProject = machine ? { ...project, musterExtension: machine.musterExtension, deskExtension: project.deskExtension ? mapPath(project.deskExtension, machine) : null } : project;
   // Tin-Tin, 2026-10-20: restart took extensions and env and dropped them without a word. Both join the row's own.
   // The role policy is read again, so clearing it and restarting rolls a Lean Loadout back.
@@ -3241,8 +3287,11 @@ try {
     fresh => Effect.gen(function* () {
       const binding: PaneBinding = { paneId: fresh.pane_id, terminalId: fresh.terminal_id, tabId: fresh.tab_id, openedByMuster: true };
       yield* guardLaunchShell(binding.paneId, sleeping ? binding.terminalId : undefined);
+      // fleet desk, 2026-11-30: on pennywise Herdr registered replacements late and the fork's history hid Pi's start line,
+      // so restart closed live replacements at 11 s. A remote row reads its start evidence on its own machine.
+      const started = remote ? yield* remoteStartProbe({ dirs: [sessionDirFor(row.cwd, remoteHome!), dirname(old.sessionFile!)], sessionId: row.sessionId, argv }) : null;
       yield* paneRun(binding.paneId, `exec sh ${shellQuote(script)}`);
-      const wait = yield* waitForSession(binding.paneId, null, remote ? undefined : () => findSessionFile(row.cwd, row.sessionId, env.home), `exec sh ${shellQuote(script)}`);
+      const wait = yield* waitForSession(binding.paneId, null, remote ? undefined : () => findSessionFile(row.cwd, row.sessionId, env.home), `exec sh ${shellQuote(script)}`, started?.probe, started?.load);
       if (wait.state !== "ready") return yield* input(`restart failed before rebind: discovery timeout: replacement session ${wait.state}; old agent untouched; inspect the replacement launch before retrying`);
       const id = sessionIdFromFile(wait.sessionFile);
       if (!id || id === old.sessionId || wait.sessionFile === old.sessionFile) return yield* input("restart failed before rebind: wrong boundary: replacement did not prove a new session; old agent untouched");
