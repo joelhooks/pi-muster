@@ -112,6 +112,51 @@ describe("local worker wrapping", () => {
   });
 });
 
+describe("replacement rename", () => {
+  it.each([
+    { remote: false, agent: undefined, verdict: "live", renamed: true },
+    { remote: true, agent: "claude", verdict: "live", renamed: true },
+    { remote: true, agent: undefined, verdict: "absent", renamed: false, pending: "is no longer the same live Pi" },
+    { remote: true, agent: undefined, verdict: "offline", renamed: false, pending: "Pi process unverified" },
+    { remote: false, agent: undefined, verdict: "changed", renamed: false, pending: "is no longer the same live Pi" },
+    { remote: false, agent: undefined, verdict: "replaced-during-probe", renamed: false, pending: "is no longer the same live Pi" },
+  ])("checks the replacement for rename ($remote / $agent / $verdict)", async ({ remote, agent, verdict, renamed, pending }) => {
+    const s = await setup(remote, "worker", undefined, workerWrap);
+    const old = s.launch.row;
+    const handle = s.host.handle.bind(s.host);
+    vi.spyOn(s.host, "handle").mockImplementation((method, params) => {
+      const result = handle(method, params);
+      if (method === "pane.send_input" && params.pane_id !== old.pane!.paneId && String(params.text).startsWith("exec sh ")) {
+        const pane = s.host.panes.get(String(params.pane_id))!;
+        if (agent) pane.agent = agent;
+        else delete pane.agent;
+        if (verdict === "changed") pane.terminal_id = "other-terminal";
+      }
+      return result;
+    });
+    const orig = s.proc.run;
+    const probes: string[] = [];
+    vi.spyOn(s.proc, "run").mockImplementation((command, args, opts) => {
+      if (!args.some(arg => arg.includes("muster Pi process probe"))) return orig(command, args, opts);
+      expect(command).toBe(remote ? "ssh" : "node");
+      probes.push(args.join(" "));
+      if (verdict === "offline") return Effect.succeed({ code: 255, stdout: "", stderr: "probe unavailable" });
+      if (verdict === "replaced-during-probe") {
+        s.host.panes.get(args[3]!)!.terminal_id = "other-terminal";
+        return Effect.succeed({ code: 0, stdout: '"live"', stderr: "" });
+      }
+      return Effect.succeed({ code: 0, stdout: JSON.stringify(verdict), stderr: "" });
+    });
+    s.host.calls.length = 0;
+    const result = await s.run(agentLaunch(s.dir, { action: "restart", name: old.name }));
+    const replacement = result.row.pane!.paneId;
+    expect(s.host.calls.some(call => call.method === "agent.rename" && call.params.target === replacement)).toBe(renamed);
+    expect(probes).toHaveLength(verdict === "changed" ? 0 : 1);
+    if (probes.length) expect(probes[0]).toContain(replacement);
+    expect(result.notes.join("\n")).toContain(renamed ? `renamed ${replacement} to ${old.name}` : `rename pending: replacement ${replacement}/${result.row.pane!.terminalId} ${pending}`);
+  });
+});
+
 describe("restart source proof", () => {
   it.each([false, true])("uses a wrapped source in its known terminal when Herdr misses Pi (remote %s)", async remote => {
     const s = await setup(remote, "worker", undefined, workerWrap);

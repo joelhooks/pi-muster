@@ -35,6 +35,7 @@ import { Herdr, Proc, liveProc, createEmitPaneClose } from "./runtime.ts";
 import { watchEntries } from "./desk-local.ts";
 import { ProcError } from "./errors.ts";
 import { parsePorcelainZ } from "./packet.ts";
+import { PI_PROCESS_SCRIPT } from "./pane-crash.ts";
 import { load, mutate, projectPath } from "./store.ts";
 import { failWith, forkHarness, harness, makeRepo, populateHarness, runWith, sh } from "./test-support.ts";
 import type { Harness } from "./test-support.ts";
@@ -2129,6 +2130,10 @@ describe("project_status", () => {
 
     const pane = h.herdr.panes.get(launched.row.pane?.paneId as string);
     if (pane) delete pane.agent;
+    // The fake pane isn't on this host; a real /proc scan would make the verdict depend on ambient Pis.
+    const run = h.proc.run;
+    h.proc = { run: (command, args, options) => command === "node" && args[1] === PI_PROCESS_SCRIPT
+      ? Effect.succeed({ code: 0, stdout: '"absent"', stderr: "" }) : run(command, args, options) };
     const exited = await runWith(h, projectStatus(dir));
     expect(exited.agents[0]?.state).toBe("crashed");
     expect(exited.agents[0]?.action).toContain("Pi exited; shell remains");

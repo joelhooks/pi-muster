@@ -2,10 +2,12 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeMachines } from "./domain.ts";
 import { agentLaunchForeground as agentLaunch, laneOpen, projectOpen, projectStatus } from "./ops.ts";
+import { PI_PROCESS_SCRIPT } from "./pane-crash.ts";
 import { Comms, Herdr, MusterEnv, Proc, liveProc, noEmitPaneClose, type EnvShape, type ProcShape } from "./runtime.ts";
 import { FakeHerdr, harness, makeRepo, sh } from "./test-support.ts";
 import { load, mutate } from "./store.ts";
@@ -70,6 +72,26 @@ async function setup(options: { error?: string; paneTail?: string; readyAfterWai
   const launch = () => run(agentLaunch(dir, { action: "launch", machine: "remote", name: "remote-w", role: "worker", lane: "work", label: "remote worker", cwd: dir, noSkills: true }));
   return { h, dir, remote, run, launch, readinessWaits: () => readinessWaits, command: () => command, row: async () => (await run(load(dir))).agents[0]! };
 }
+
+it.each([{ sessionId: "" }, {}])("requires pane evidence when the probe's session id is empty (binding %j)", binding => {
+  const probe = (paneId: string) => {
+    const log = vi.fn();
+    const fs = {
+      readdirSync: () => ["123"],
+      statSync: () => ({ uid: 1000 }),
+      readFileSync: (file: string) => file.endsWith("/comm") ? "pi\n"
+        : `HERDR_PANE_ID=${paneId}\0MUSTER_REMOTE_ROW=${JSON.stringify(binding)}\0`,
+    };
+    runInNewContext(PI_PROCESS_SCRIPT, {
+      require: (id: string) => id === "node:fs" ? fs : {},
+      process: { platform: "linux", pid: 456, getuid: () => 1000, argv: ["node", "", "p-target"] },
+      console: { log },
+    });
+    return log.mock.calls;
+  };
+  expect(probe("p-unrelated")).toEqual([['"absent"']]);
+  expect(probe("p-target")).toEqual([['"live"']]);
+});
 
 describe("remote launch failure evidence", () => {
   it("quotes stderr after Pi exits and the pane disappears, and records the same evidence", async () => {
