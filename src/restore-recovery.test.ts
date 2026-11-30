@@ -55,7 +55,7 @@ it("records a shell-left-behind crash and sends its owner one wake with bounded 
   const agentDir = join(h.home, ".pi", "agent");
   mkdirSync(agentDir, { recursive: true });
   writeFileSync(join(agentDir, "crashes.json"), JSON.stringify([
-    { timestamp: h.now.toISOString(), kind: "uncaught_exception", sessionFile: journal, message: "private crash detail" },
+    { timestamp: new Date(h.now.getTime() + 1).toISOString(), kind: "uncaught_exception", sessionFile: journal, message: "private crash detail" },
   ]));
   writeFileSync(journal, JSON.stringify({ type: "message", id: "entry-abcd", timestamp: h.now.toISOString(), message: "private transcript" }) + '\n{"partial":');
   // A journal record alone is history; the same session can already be live again.

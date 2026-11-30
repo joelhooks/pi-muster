@@ -265,6 +265,7 @@ export const decodePiCrashes = Schema.decodeUnknownSync(Schema.Array(Schema.Stru
   kind: Schema.Literals(["uncaught_exception", "fatal_error"]),
   sessionFile: Schema.NullOr(Schema.String),
 })));
+export const decodePiProcessVerdict = Schema.decodeUnknownSync(Schema.Literals(["live", "absent", "unverified"]));
 export const decodeCrashFiles = Schema.decodeUnknownSync(Schema.Struct({ log: Schema.String, journal: Schema.String }));
 export const decodeReaderExit = Schema.decodeUnknownSync(Schema.Struct({ reason: Schema.String }));
 export const decodeSleepWatch = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String, label: Schema.optional(Schema.String) }));

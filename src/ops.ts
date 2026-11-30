@@ -71,14 +71,14 @@ import { DEFAULT_GENERATED, isGenerated, isTranscriptPath, transcriptRescueScrip
 
 import { localWakeRefusal, savedMachines, remotePullReceipt, sidecarRoots, sidecarRootsScript, cleanupRemoteBrief, cloneUrl, transferredBriefSource, decodeRemoteNote, defaultCloneMachine, machineConfig, mapPath, mapWorkerPath, onRemote, prerequisites, readyForRemoteLaunch, remoteNode, sshProc, syncRemoteBrief, withMachineLaunchLock, launchReservationKey, liveLaunchReservations, reserveLaunch } from "./remote.ts";
 import { DEFAULT_GATE_TIMEOUT_MIN, placeAgent, codemodeNote, laneLaunchPolicy, badToolNames, decodeCallsignClaim, decodeCallsignRelease, decodeToolLoadout, withRoleLaunch } from "./domain.ts";
-import { decodeAgentRow, decodeRemotePacket, decodeAgentLaunchRequest, decodeLaunchJob, decodeLaunchJobId, decodeWakeIdentity, decodeCrashFiles } from "./domain.ts";
+import { decodeAgentRow, decodeRemotePacket, decodeAgentLaunchRequest, decodeLaunchJob, decodeLaunchJobId, decodeWakeIdentity, decodeCrashFiles, decodePiProcessVerdict } from "./domain.ts";
 import { remoteCommsEnvironment } from "./comms.ts";
 import { OWNER_ALIASES, ownerName, ownerSelfName, registeredCatalogs, subscribedSwitchboards } from "./comms-ratking.ts";
 import { type LaunchMailResult, launchOwnerRatkingName, ratkingCliPath, sendLaunchMail } from "./launch-mail.ts";
 import { BOT_EMAIL, BOT_NAME, Comms, MusterEnv, Proc, git, must, type ProcShape } from "./runtime.ts";
 import { CACHE_TTL_MS, readSessionCost, sessionMtimeMs } from "./session-file.ts";
 import type { SessionCost } from "./session-file.ts";
-import { CRASH_FILES_SCRIPT, crashLogMatch, lastSessionEntry, localCrashFiles } from "./pane-crash.ts";
+import { CRASH_FILES_SCRIPT, PI_PROCESS_SCAN, PI_PROCESS_SCRIPT, crashLogMatch, lastSessionEntry, localCrashFiles } from "./pane-crash.ts";
 import { nudgeSwitchboards } from "./switchboard-ops.ts";
 import { deliverOwnerItem } from "./owner-queue.ts";
 import { probeOrder, reusableJudgment, watchdogHead, remoteWatchdogScript, artifactMtime, judgeProgress, previousJudgment, progressFlags, sessionProgress, watchdogFingerprint, watchdogLimits, watchdogTail, workingRow, type WatchdogJudge } from "./watchdog.ts";
@@ -1402,6 +1402,13 @@ const crashAction = (dir: string, row: AgentRow) => row.state === "crashed"
 
 /** Both passes observe Herdr; neither sends input nor closes a pane to declare a crash. */
 const observeCrash = (dir: string, row: AgentRow, pane: PaneInfo | null | undefined, act: boolean) => Effect.gen(function* () {
+  if (pane) {
+    // An invisible or mislabelled agent under a scope wrapper can still be live. Neither an old crash
+    // log nor an unavailable process probe permits another Pi to be restored on this row.
+    const verdict = yield* must("node", ["-e", PI_PROCESS_SCRIPT, row.sessionId, pane.pane_id, `${pane.workspace_id}:${pane.pane_id}`, row.pane?.paneId ?? ""], { cwd: "/", timeoutMs: 5_000 }).pipe(
+      Effect.flatMap(text => decodeJsonWith(decodePiProcessVerdict, text)), Effect.orElseSucceed(() => "unverified" as const));
+    if (verdict !== "absent") return { row, action: verdict === "live" ? "Pi process live (not identified by Herdr)" : "Pi process unverified; row unchanged" };
+  }
   const env = yield* MusterEnv;
   const agentDir = row.restore?.env.PI_CODING_AGENT_DIR || row.profile.env.PI_CODING_AGENT_DIR;
   const files = row.machine === "local" ? localCrashFiles(env.home, row.sessionFile, agentDir)
@@ -1451,12 +1458,10 @@ const remoteStatusRow = (dir: string, project: Project, row: AgentRow, act: bool
       current = yield* readoptRow(dir, row, reAdoption.pane, reAdoption.session);
       pane = reAdoption.pane;
       action = `re-adopted ${pane.pane_id}`;
-    } else if (row.pane && workingRow(row) && (!pane || !pane.agent)) {
+    } else if (row.pane && workingRow(row) && pane?.agent !== "pi") {
       ({ row: current, action } = yield* observeCrash(dir, row, pane, act));
     } else if (act && !pane && row.pane && PROCESS_STATES.includes(row.state) && !(yield* paneList()).some(candidate => paneProvesSession(candidate, row))) {
       current = yield* patchRow(dir, row.name, row.state, [{ type: "PANE_GONE" }], { pane: null }); action = "remote pane gone: interrupted";
-    } else if (act && mine && pane && !pane.agent && PROCESS_STATES.includes(row.state)) {
-      current = yield* patchRow(dir, row.name, row.state, [{ type: "PANE_GONE" }]); action = "remote agent exited: interrupted";
     } else if (pane && row.pane && row.state !== "interrupted" && row.state !== "crashed") {
       const file = pane.agent_session?.kind === "path" ? pane.agent_session.value : null;
       const matches = file !== null && (file === row.sessionFile || file.endsWith(`_${row.sessionId}.jsonl`));
@@ -1469,7 +1474,7 @@ const remoteStatusRow = (dir: string, project: Project, row: AgentRow, act: bool
     }
     const mtime = current.sessionFile ? mtimes.get(`${row.machine}:${current.sessionFile}`) ?? null : null;
     const silent = mtime === null ? null : Math.max(0, env.now().getTime() - mtime);
-    if (rebinding.kind === "none" && !reAdoption && (!row.pane || pane?.agent) && pane && silent !== null && ["running", "silent", "nudged", "restarted"].includes(current.state)) {
+    if (rebinding.kind === "none" && !reAdoption && pane?.agent === "pi" && silent !== null && ["running", "silent", "nudged", "restarted"].includes(current.state)) {
       const decision = silenceDecision(current.state, silent, silenceLimits(project.policy), pane.agent_status);
       if (decision.action === "alarm") action = `${silenceAlarm(silent)} (${row.machine})`;
       else if (decision.action !== "none") {
@@ -2658,19 +2663,8 @@ const fs = require('node:fs'), path = require('node:path'), os = require('node:o
 const { dirs, id, nonce, log } = JSON.parse(Buffer.from(process.argv[1], 'base64').toString('utf8'));
 const files = [];
 for (const dir of dirs) { try { for (const name of fs.readdirSync(dir)) if (name.endsWith('_' + id + '.jsonl')) { const file = path.join(dir, name); try { const st = fs.statSync(file); files.push({ path: file, size: st.size, mtimeMs: st.mtimeMs }); } catch {} } } catch {} }
-const mark = 'MUSTER_START=' + nonce;
-let running = false;
-if (nonce && fs.existsSync('/proc/self/environ')) {
-  for (const pid of fs.readdirSync('/proc')) {
-    if (!/^\\d+$/.test(pid) || Number(pid) === process.pid) continue;
-    try { if (fs.readFileSync('/proc/' + pid + '/comm', 'utf8').trim() !== 'pi') continue; if (fs.readFileSync('/proc/' + pid + '/environ', 'utf8').split('\\0').includes(mark)) { running = true; break; } } catch {}
-  }
-} else if (nonce) {
-  try {
-    const rows = execFileSync('ps', ['-A', '-E', '-ww', '-o', 'pid=,comm=,command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\\n');
-    running = rows.some(row => { const m = /^\\s*(\\d+)\\s+(\\S+)\\s+(.*)$/.exec(row); return !!m && Number(m[1]) !== process.pid && ['pi', 'node'].includes(path.basename(m[2])) && (m[3] + ' ').includes(' ' + mark + ' '); });
-  } catch {}
-}
+${PI_PROCESS_SCAN}
+const running = !!nonce && scanPiEnv(has => has('MUSTER_START=' + nonce)) === 'live';
 let tail = ''; try { if (log) tail = fs.readFileSync(log, 'utf8').split(/\\r?\\n/).slice(-13).join('\\n'); } catch {}
 const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
 process.stdout.write(JSON.stringify({ files, running, tail, load: os.loadavg()[0], cpus }));
@@ -6024,7 +6018,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         continue;
       }
       if (row.machine !== "local") {
-        const unavailable: AgentLine = { name: row.name, role: row.role, lane: row.lane, state: row.state, pane: row.pane?.paneId ?? null, silentMin: null, cache: null, cost: null, intercom: "unknown", action: `machine ${row.machine}: remote status unavailable; row unchanged` };
+        const unavailable: AgentLine = { name: row.name, role: row.role, lane: row.lane, state: row.state, pane: row.pane?.paneId ?? null, silentMin: null, cache: null, cost: null, intercom: "unknown", action: `machine ${row.machine}: remote status unverified; row unchanged` };
         lines.push(ingestion.failedMachines.has(row.machine) ? unavailable : yield* remoteStatusRow(dir, project, row, act, remoteTimes).pipe(Effect.catch(error => Effect.sync(() => {
           ingestion.failedMachines.add(row.machine);
           ingestion.notes.push(`machine ${row.machine}: status skipped for ${row.name}: ${error.message}`);
@@ -6039,7 +6033,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
       }
       let action = crashAction(dir, row);
       let current = row;
-      const idleLive = pane && pane.agent_status !== "working" && ["running", "silent", "nudged", "restarted"].includes(row.state);
+      const idleLive = pane?.agent === "pi" && pane.agent_status !== "working" && ["running", "silent", "nudged", "restarted"].includes(row.state);
       const issue = idleLive && pane ? modelOutputIssue(yield* paneRead(pane.pane_id, 20).pipe(Effect.orElseSucceed(() => ""))) : null;
       const modelError = issue?.severity === "error" ? issue.line : undefined;
       // A failed model launch requires an explicit restore, not automatic adoption.
@@ -6057,7 +6051,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         current = yield* readoptRow(dir, row, reAdoption.pane, reAdoption.session);
         pane = reAdoption.pane;
         action = `re-adopted ${pane.pane_id}`;
-      } else if (row.pane && workingRow(row) && (!pane || !pane.agent) && !panes.some(candidate => paneProvesSession(candidate, row))) {
+      } else if (row.pane && workingRow(row) && pane?.agent !== "pi" && !panes.some(candidate => paneProvesSession(candidate, row))) {
         ({ row: current, action } = yield* observeCrash(dir, row, pane, act));
       } else if (act && row.pane && !pane && !panes.some(candidate => paneProvesSession(candidate, row))) {
         current = yield* patchRow(dir, row.name, row.state, PROCESS_STATES.includes(row.state) ? [{ type: "PANE_GONE" }] : [], { pane: null });
@@ -6106,9 +6100,9 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         );
         action = `rebound moved pane to ${pane.pane_id}`;
       }
-      if (pane?.agent && rebinding.kind === "none" && !reAdoption && !modelError && issue?.severity === "warning") action = `model warning: ${issue.line}`;
+      if (pane?.agent === "pi" && rebinding.kind === "none" && !reAdoption && !modelError && issue?.severity === "warning") action = `model warning: ${issue.line}`;
       const herdrFile = pane?.agent_session?.kind === "path" ? pane.agent_session.value : null;
-      if (act && row.owner === env.sessionId && current.state !== "crashed" && !adoptionCandidate && herdrFile && herdrFile !== current.sessionFile) {
+      if (act && row.owner === env.sessionId && current.state !== "crashed" && pane?.agent === "pi" && !adoptionCandidate && herdrFile && herdrFile !== current.sessionFile) {
         current = yield* patchRow(dir, row.name, current.state, [], {
           sessionFile: herdrFile,
           sessionId: sessionIdFromFile(herdrFile) ?? current.sessionId,
@@ -6120,7 +6114,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
       let cost = file && existsSync(file) ? yield* Effect.promise(() => readSessionCost(file, CAPTURE_REFRESH_MARK)) : null;
       // Adoption only records evidence; do not nudge, restart, or refresh the
       // live agent in the same pass, even if its session file looks stale.
-      const working = !modelError && !adoptionCandidate && (!row.pane || !!pane?.agent) && workingRow(current);
+      const working = !modelError && !adoptionCandidate && pane?.agent === "pi" && workingRow(current);
 
       // A bridge lane whose wake failed prompt capture stays dead until someone
       // types to it: timer and intercom wakes skip the hook that records a prompt.

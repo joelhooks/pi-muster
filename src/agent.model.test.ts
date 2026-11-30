@@ -81,6 +81,10 @@ describe("agent machine model", () => {
     expect(at("reported").can({ type: "LAND" })).toBe(true);
   });
 
+  it("requires an explicit restore or close after a crash", () => {
+    expect(accepted("crashed").map(event => event.type).sort()).toEqual(["CLOSE", "QUEUE_RESTORE", "RESTORE"]);
+  });
+
   it("fails a launch only from launching or restoring", () => {
     const failing = STATES.filter(state => at(state).can({ type: "LAUNCH_FAILED" }));
     expect(failing.sort()).toEqual(["launching", "restoring"]);
