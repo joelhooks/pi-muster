@@ -252,15 +252,24 @@ export const MachineConfig = Schema.Struct({
   providerMap: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
 });
 export type MachineConfig = typeof MachineConfig.Type;
-const decodeMachineEntries = Schema.decodeUnknownSync(Schema.Record(AgentName, Schema.Unknown));
+const decodeMachineEntries = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown));
+const decodeMachine = Schema.decodeUnknownSync(MachineConfig);
 export const decodeMachines = Schema.decodeUnknownSync(Schema.Record(AgentName, MachineConfig));
-const decodeLocalMachine = Schema.decodeUnknownSync(Schema.Struct({ wrap: Schema.Array(Schema.String) }));
+const decodeLocalWrapConfig = Schema.decodeUnknownSync(Schema.Struct({ wrap: Schema.Array(Schema.String) }));
+export const decodeLocalWrap = (value: unknown) => decodeLocalWrapConfig(value, { onExcessProperty: "error" }).wrap;
 export function decodeMachineConfigs(value: unknown) {
-  const { local, ...entries } = decodeMachineEntries(value);
-  return {
-    local: local === undefined ? undefined : decodeLocalMachine(local, { onExcessProperty: "error" }),
-    remote: decodeMachines(entries),
-  };
+  const entries = decodeMachineEntries(value);
+  if (Object.hasOwn(entries, "local")) throw new Error('"local" is reserved; move the local wrap to ~/.config/muster/local.json as { "wrap": [...] }');
+  const remote = new Map<string, MachineConfig>();
+  const skipped = new Map<string, string>();
+  for (const [name, entry] of Object.entries(entries)) {
+    try {
+      remote.set(decodeAgentName(name), decodeMachine(entry));
+    } catch (error) {
+      skipped.set(name, String(error));
+    }
+  }
+  return { remote, skipped };
 }
 export const decodeLocalWake = Schema.decodeUnknownSync(Schema.Struct({ local: Schema.optionalKey(Schema.Boolean) }));
 

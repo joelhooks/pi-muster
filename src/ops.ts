@@ -6508,10 +6508,10 @@ export const projectUpdate = (dir: string, params: UpdateInput) =>
     });
     // Tin-Tin, #44 review: a typo in a deny list guards nothing, so only saved machine names are accepted.
     const deny = patch?.machines?.deny ?? [];
-    if (deny.length) {
-      const saved = yield* savedMachines;
+    const saved = deny.length ? yield* savedMachines : null;
+    if (saved) {
       const unknown = deny.filter(name => !saved.names.includes(name));
-      if (unknown.length) return yield* input(`machines.deny: ${unknown.join(", ")} ${unknown.length === 1 ? "is not a saved machine" : "are not saved machines"}; saved: ${saved.names.join(", ") || "none"} (${saved.path})`);
+      if (unknown.length) return yield* input([`machines.deny: ${unknown.join(", ")} ${unknown.length === 1 ? "is not a saved machine" : "are not saved machines"}; saved: ${saved.names.join(", ") || "none"} (${saved.path})`, ...saved.notes].join("; "));
     }
     const label = params.label?.trim();
     const project = yield* mutate(dir, (current) =>
@@ -6534,7 +6534,7 @@ export const projectUpdate = (dir: string, params: UpdateInput) =>
     notes.push(`brain: ${yield* writeBrain(project)}`);
     notes.push(`roster: ${path ?? "built-in defaults"}`);
 
-    notes.push(...unknownCommsNote(project.policy));
+    notes.push(...unknownCommsNote(project.policy), ...(saved?.notes ?? []));
     if (deny.length) {
       // The deny list stops new placements only; work already on the machine stays until its owner moves it.
       const stranded = project.agents.filter(row => row.state !== "closed" && deny.includes(row.machine));

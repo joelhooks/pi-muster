@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { Effect } from "effect";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeMachines, decodeProject, type MachineConfig } from "./domain.ts";
-import { localWorkerWrap, savedMachines, muxFailure, remotePullReceipt, remoteBindingPath, stderrClass, sidecarRoots, sidecarRootsScript, mapPath, mapWorkerPath, machinesPath, machineConfig, sshProc, remoteClient, prerequisites, withMachineLaunchLock, readyForRemoteLaunch, syncRemoteBrief, cleanupRemoteBrief, transferredBriefSource, herdrSocketFor } from "./remote.ts";
+import { defaultCloneMachine, localWorkerWrap, savedMachines, muxFailure, remotePullReceipt, remoteBindingPath, stderrClass, sidecarRoots, sidecarRootsScript, mapPath, mapWorkerPath, machinesPath, machineConfig, sshProc, remoteClient, prerequisites, withMachineLaunchLock, readyForRemoteLaunch, syncRemoteBrief, cleanupRemoteBrief, transferredBriefSource, herdrSocketFor } from "./remote.ts";
 import { Comms, Herdr, MusterEnv, Proc, liveProc, noEmitPaneClose, type EnvShape, type ProcShape } from "./runtime.ts";
 import { projectUpdate, agentLaunchForeground as agentLaunch, agentLaunch as queuedAgentLaunch, runLaunchJob, agentClose, packetReport, packetVerify, packetLand, projectOpen, laneOpen, projectStatus, ingestRemotePackets, sessionChain } from "./ops.ts";
 import { FakeHerdr, forkHarness, harness, makeRepo, sh, type Harness } from "./test-support.ts";
@@ -206,20 +206,50 @@ else process.exit(2);
   return { s, row, unit, other, probe, stops: () => existsSync(stopped) ? readFileSync(stopped, "utf8").trim().split("\n") : [] };
 }
 
-it("decodes an optional wrap-only local entry from machines.json without adding a remote machine", async () => {
+it("reads the optional worker wrap from local.json", async () => {
   const s = setup();
-  const env = { ...s.env, machines: undefined };
-  const path = machinesPath(s.h.home);
+  const path = join(s.h.home, ".config/muster/local.json");
   const worker = { name: "tester", role: "worker" as const };
-  const run = <A, E>(effect: Effect.Effect<A, E, MusterEnv>) => s.run(effect.pipe(Effect.provideService(MusterEnv, env)));
-  expect(await run(localWorkerWrap(worker))).toEqual([]);
+  expect(await s.run(localWorkerWrap(worker))).toEqual([]);
   mkdirSync(join(path, ".."), { recursive: true });
-  writeFileSync(path, JSON.stringify({ local: { wrap: ["/wrapper", "{name}/{name}"] }, remote: config() }));
-  expect(await run(localWorkerWrap(worker))).toEqual(["/wrapper", "tester/tester"]);
-  for (const role of ["desk", "hawk", "boss", "judge"] as const) expect(await run(localWorkerWrap({ ...worker, role }))).toEqual([]);
-  expect(await run(savedMachines)).toEqual({ names: ["remote"], path });
-  writeFileSync(path, JSON.stringify({ local: { wrap: ["/wrapper"], ssh: "remote" } }));
-  await expect(run(localWorkerWrap(worker))).rejects.toThrow("invalid");
+  writeFileSync(path, JSON.stringify({ wrap: ["/wrapper", "{name}/{name}"] }));
+  expect(await s.run(localWorkerWrap(worker))).toEqual(["/wrapper", "tester/tester"]);
+  for (const role of ["desk", "hawk", "boss", "judge"] as const) expect(await s.run(localWorkerWrap({ ...worker, role }))).toEqual([]);
+  expect((await s.run(savedMachines)).names).toEqual(["remote"]);
+  writeFileSync(path, JSON.stringify({ wrap: [false] }));
+  await expect(s.run(localWorkerWrap(worker))).rejects.toThrow(/invalid .*local\.json/);
+  expect((await s.run(savedMachines)).names).toEqual(["remote"]);
+});
+
+it("refuses a reserved local entry in machines.json and points to local.json", async () => {
+  const s = setup();
+  const path = machinesPath(s.h.home);
+  const env = { ...s.env, machines: undefined };
+  const run = <A, E>(effect: Effect.Effect<A, E, MusterEnv>) => s.run(effect.pipe(Effect.provideService(MusterEnv, env)));
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, JSON.stringify({ local: { wrap: ["/wrapper"] }, remote: config() }));
+  for (const effect of [savedMachines, machineConfig("remote"), defaultCloneMachine, localWorkerWrap({ name: "tester", role: "worker" })]) {
+    await expect(run<unknown, unknown>(effect)).rejects.toThrow(/machines\.json: .*local.*~\/\.config\/muster\/local\.json/);
+  }
+});
+
+it("skips invalid saved entries without breaking good lookups or the clone default", async () => {
+  const s = setup();
+  const path = machinesPath(s.h.home);
+  const env = { ...s.env, machines: undefined };
+  const run = <A, E>(effect: Effect.Effect<A, E, MusterEnv | Proc | Herdr | Comms>) => s.run(effect.pipe(Effect.provideService(MusterEnv, env)));
+  const remote = config({ cloneDefault: true });
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, JSON.stringify({ broken: { ...remote, ssh: 42 }, remote, "future.metadata": {} }));
+  const saved = await run(savedMachines);
+  expect(saved).toMatchObject({ names: ["remote"], path, notes: [expect.stringContaining("broken"), expect.stringContaining("future.metadata")] });
+  expect(await run(machineConfig("remote"))).toEqual(remote);
+  expect(await run(defaultCloneMachine)).toBe("remote");
+  await expect(run(machineConfig("broken"))).rejects.toThrow(/machine broken: invalid .*machines\.json: [\s\S]*\["ssh"\]/);
+  await s.open();
+  await expect(run(projectUpdate(s.dir, { policy: { machines: { deny: ["remtoe"] } } }))).rejects.toThrow(/saved: remote.*skipping invalid machine "broken"/);
+  const updated = await run(projectUpdate(s.dir, { policy: { machines: { deny: ["remote"] } } }));
+  expect(updated.notes).toEqual(expect.arrayContaining(saved.notes));
 });
 
 describe.skipIf(process.platform !== "linux")("wrapped Pi scope proof", () => {

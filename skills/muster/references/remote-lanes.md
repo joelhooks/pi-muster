@@ -27,6 +27,8 @@ Create `~/.config/muster/machines.json` on the owner machine. Missing configurat
 
 `paths` maps complete path prefixes, longest first. It does not copy files. Sync the source checkout, briefs, skills and extra extensions before launch. `wrap` belongs to the machine owner; Muster substitutes the row name for `{name}`. The wrapper must preserve the pane environment, including `HERDR_PANE_ID`, `MUSTER_*` and PATH, and return the worker's exit code. `maxPanes` counts registered projects' non-closed rows on the machine, including interrupted or failed rows.
 
+For local worker launch, restore and restart, put `{ "wrap": [...] }` in `~/.config/muster/local.json`, not under a `local` key in `machines.json`. A missing file means no local wrap. The same `{name}` substitution applies. Older desks ignore `local.json`; they must restart on updated Muster to use it.
+
 ## Prerequisites
 
 - Key-based, noninteractive SSH from the owner to the configured target.
