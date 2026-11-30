@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { Effect } from "effect";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeMachines, decodeProject, type MachineConfig } from "./domain.ts";
-import { muxFailure, remotePullReceipt, remoteBindingPath, stderrClass, sidecarRoots, sidecarRootsScript, mapPath, mapWorkerPath, machinesPath, machineConfig, sshProc, remoteClient, prerequisites, withMachineLaunchLock, readyForRemoteLaunch, syncRemoteBrief, cleanupRemoteBrief, transferredBriefSource, herdrSocketFor } from "./remote.ts";
+import { localWorkerWrap, savedMachines, muxFailure, remotePullReceipt, remoteBindingPath, stderrClass, sidecarRoots, sidecarRootsScript, mapPath, mapWorkerPath, machinesPath, machineConfig, sshProc, remoteClient, prerequisites, withMachineLaunchLock, readyForRemoteLaunch, syncRemoteBrief, cleanupRemoteBrief, transferredBriefSource, herdrSocketFor } from "./remote.ts";
 import { Comms, Herdr, MusterEnv, Proc, liveProc, noEmitPaneClose, type EnvShape, type ProcShape } from "./runtime.ts";
 import { projectUpdate, agentLaunchForeground as agentLaunch, agentLaunch as queuedAgentLaunch, runLaunchJob, agentClose, packetReport, packetVerify, packetLand, projectOpen, laneOpen, projectStatus, ingestRemotePackets, sessionChain } from "./ops.ts";
 import { FakeHerdr, forkHarness, harness, makeRepo, sh, type Harness } from "./test-support.ts";
@@ -23,6 +23,7 @@ import { createHash } from "node:crypto";
 import { exitCode, WAKE_MODEL_ERROR } from "../bin/muster-restore-args.mjs";
 import { registryPath } from "./registry.ts";
 import { wakeReceiptDir, wakeRestore } from "./wake-restore.ts";
+import { WORKER_SCOPE_SCRIPT } from "./worker-scope.ts";
 
 const config = (patch: Partial<MachineConfig> = {}): MachineConfig => decodeMachines({ remote: { herdr: "remote", ssh: "remote", paths: {}, musterExtension: "/remote/muster", workerWorktree: "/remote/worker-worktree.sh", env: { CUDA_VISIBLE_DEVICES: "", MUSTER_FLEET_COMPUTE: "off" }, wrap: [], ...patch } }).remote!;
 beforeEach(() => { vi.stubEnv("MUSTER_FLEET_COMPUTE", "off"); vi.stubEnv("MUSTER_MACHINE", ""); });
@@ -145,35 +146,41 @@ async function wakeFixture() {
 
 // Execute the cleanup probe through the SSH fake, with private proc/cgroup and command fixtures.
 // Never let these tests invoke the host's systemctl or sudo.
-async function scopeFixture(options: { live?: boolean; foreign?: boolean; ambiguous?: boolean; staleTwin?: boolean; failStop?: boolean; unreadable?: boolean; slice?: string; description?: string; cleanEnv?: boolean; orphanInClone?: boolean } = {}) {
+async function scopeFixture(options: { live?: boolean; foreign?: boolean; ambiguous?: boolean; staleTwin?: boolean; failStop?: boolean; unreadable?: boolean; slice?: string; description?: string; cleanEnv?: boolean; orphanInClone?: boolean; user?: boolean; invalidGroup?: boolean; wrongPane?: boolean; wrongTerminal?: boolean; wrongArg?: boolean; titled?: boolean } = {}) {
   const { s, launched } = await launchedFork();
-  const row = launched.row;
+  const row = options.user ? { ...launched.row, machine: "local" as const, restore: { cwd: launched.row.cwd, argv: [], env: { MUSTER_REMOTE_ROW: "wrapped" } } } : launched.row;
+  if (options.user) await s.run(mutate(s.dir, project => Effect.succeed([{ ...project, agents: project.agents.map(agent => agent.name === row.name ? { ...row, pane: null } : agent) }, undefined] as const)));
   const root = join(s.h.root, "scope-fixture"), bin = join(root, "bin");
   mkdirSync(bin, { recursive: true });
   const unit = `worker-${row.name}-123.scope`, other = "worker-second-row-456.scope";
   const twin = `worker-${row.name}-789.scope`;
   const units = [unit, other, ...(options.ambiguous || options.staleTwin ? [twin] : [])];
   const stopped = join(root, "stopped");
-  const group = `/fleet-workers.slice/${unit}`;
+  const uid = process.getuid?.();
+  const slicePath = options.user && !options.invalidGroup ? `/user.slice/user-${uid}.slice/user@${uid}.service/fleet.slice/fleet-workers.slice` : "/fleet-workers.slice";
+  const group = `${slicePath}/${unit}`;
   const cgroup = join(root, "cgroup", group);
   mkdirSync(join(cgroup, "child"), { recursive: true });
   writeFileSync(join(cgroup, "cgroup.procs"), "101\n");
   writeFileSync(join(cgroup, "child/cgroup.procs"), options.live ? "102\n" : "");
   const member = (pid: string, live: boolean) => {
     const proc = join(root, "proc", pid); mkdirSync(proc, { recursive: true });
-    writeFileSync(join(proc, "comm"), live ? "node\n" : "mysqld\n");
-    writeFileSync(join(proc, "cmdline"), live ? "node\0/package/pi-coding-agent/dist/cli.js\0" : "mysqld\0");
-    if (!options.unreadable) writeFileSync(join(proc, "environ"), options.cleanEnv ? "PATH=/usr/bin\0" : `MUSTER_PROJECT_SLUG=probe\0MUSTER_REMOTE_ROW=${JSON.stringify({ ...row, ...(options.foreign ? { sessionId: "replacement-session" } : {}) })}\0`);
+    writeFileSync(join(proc, "comm"), live ? options.titled ? "pi\n" : "node\n" : "mysqld\n");
+    writeFileSync(join(proc, "cmdline"), live ? options.titled ? "pi\0" : `node\0/package/pi-coding-agent/dist/cli.js\0--session-id\0${options.wrongArg ? "other-session" : row.sessionId}\0` : "mysqld\0");
+    const binding = { ...row, ...(options.foreign ? { sessionId: "replacement-session" } : {}), ...(options.wrongTerminal ? { pane: { ...row.pane, terminalId: "other-terminal" } } : {}) };
+    if (!options.unreadable) writeFileSync(join(proc, "environ"), options.cleanEnv ? "PATH=/usr/bin\0" : `HERDR_PANE_ID=${options.wrongPane ? "other-pane" : row.pane!.paneId}\0MUSTER_PROJECT_SLUG=probe\0MUSTER_REMOTE_ROW=${JSON.stringify(binding)}\0`);
   };
   member("101", false); if (options.live) member("102", true);
   writeFileSync(join(bin, "systemctl"), `#!/usr/bin/env node
 const fs=require('node:fs'); const args=process.argv.slice(2);
+const user=args[0]==='--user'; if(user) args.shift();
+if(user!==${Boolean(options.user)}) process.exit(1);
 if(args[0]==='list-units') console.log(JSON.stringify(${JSON.stringify(units.map(unit => ({ unit })))}));
 else if(args[0]==='show') {
   if(args[1]!=='--property=Slice,ActiveState,ControlGroup,Description') process.exit(2);
   if(args[2]===${JSON.stringify(twin)}) { console.log(${JSON.stringify(`Slice=fleet-workers.slice
 ActiveState=active
-ControlGroup=/fleet-workers.slice/${twin}
+ControlGroup=${slicePath}/${twin}
 Description=muster:probe/${row.name}:${options.staleTwin ? "an-earlier-session" : row.sessionId}`)}); process.exit(0); }
   if(args[2]!==${JSON.stringify(unit)}) process.exit(2);
   console.log(${JSON.stringify(`Slice=${options.slice ?? "fleet-workers.slice"}\nActiveState=active\nControlGroup=${group}\nDescription=${options.description ?? `muster:probe/${row.name}:${row.sessionId}`}`)});
@@ -181,7 +188,7 @@ Description=muster:probe/${row.name}:${options.staleTwin ? "an-earlier-session" 
 else if(args[0]==='stop') { fs.appendFileSync(${JSON.stringify(stopped)},args[1]+'\\n'); process.exit(${options.failStop ? 1 : 0}); }
 else process.exit(2);
 `, { mode: 0o755 });
-  writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] || exit 2\nshift\nexec "$@"\n', { mode: 0o755 });
+  writeFileSync(join(bin, "sudo"), options.user ? '#!/bin/sh\nexit 2\n' : '#!/bin/sh\n[ "$1" = -n ] || exit 2\nshift\nexec "$@"\n', { mode: 0o755 });
   const original = s.proc.run;
   vi.spyOn(s.proc, "run").mockImplementation((command, args, opts) => {
     // worker-worktree refuses to remove a clone while a process still runs inside it, as it did for the live probe.
@@ -189,14 +196,63 @@ else process.exit(2);
       s.calls.push({ command, args });
       return Effect.succeed({ code: 1, stdout: "", stderr: "worker-worktree: refusing: process 4242 (/bin/sleep 7200 ) still runs inside the clone; close its session first" });
     }
-    if (command !== "ssh" || !args.at(-1)?.includes("const {row,project}=")) return original(command, args, opts);
+    if (command !== (options.user ? "node" : "ssh") || !args.at(-1)?.includes("const {row,project}=")) return original(command, args, opts);
     // Preserve the actual probe and SSH boundary; only relocate kernel files and command lookup.
     const script = args.at(-1)!.replaceAll("/sys/fs/cgroup", join(root, "cgroup")).replaceAll("/proc/", join(root, "proc") + "/");
     s.calls.push({ command, args });
-    return liveProc.run("sh", ["-c", script], { ...opts, cwd: s.h.home, env: { PATH: `${bin}:${process.env.PATH}` } });
+    return liveProc.run(options.user ? process.execPath : "sh", options.user ? [...args.slice(0, -1), script] : ["-c", script], { ...opts, cwd: s.h.home, env: { PATH: `${bin}:${process.env.PATH}` } });
   });
-  return { s, row, unit, other, stops: () => existsSync(stopped) ? readFileSync(stopped, "utf8").trim().split("\n") : [] };
+  const probe = () => s.run(s.proc.run("node", ["--input-type=module", "-e", WORKER_SCOPE_SCRIPT], { cwd: "/", input: JSON.stringify({ action: "restart", row, project: "probe" }) }));
+  return { s, row, unit, other, probe, stops: () => existsSync(stopped) ? readFileSync(stopped, "utf8").trim().split("\n") : [] };
 }
+
+it("decodes an optional wrap-only local entry from machines.json without adding a remote machine", async () => {
+  const s = setup();
+  const env = { ...s.env, machines: undefined };
+  const path = machinesPath(s.h.home);
+  const worker = { name: "tester", role: "worker" as const };
+  const run = <A, E>(effect: Effect.Effect<A, E, MusterEnv>) => s.run(effect.pipe(Effect.provideService(MusterEnv, env)));
+  expect(await run(localWorkerWrap(worker))).toEqual([]);
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, JSON.stringify({ local: { wrap: ["/wrapper", "{name}/{name}"] }, remote: config() }));
+  expect(await run(localWorkerWrap(worker))).toEqual(["/wrapper", "tester/tester"]);
+  for (const role of ["desk", "hawk", "boss", "judge"] as const) expect(await run(localWorkerWrap({ ...worker, role }))).toEqual([]);
+  expect(await run(savedMachines)).toEqual({ names: ["remote"], path });
+  writeFileSync(path, JSON.stringify({ local: { wrap: ["/wrapper"], ssh: "remote" } }));
+  await expect(run(localWorkerWrap(worker))).rejects.toThrow("invalid");
+});
+
+describe.skipIf(process.platform !== "linux")("wrapped Pi scope proof", () => {
+  it.each([
+    ["exact proof", {}, true],
+    ["Pi process title replacing argv", { titled: true }, true],
+    ["wrong pane id", { wrongPane: true }, false],
+    ["wrong terminal id", { wrongTerminal: true }, false],
+    ["wrong session argv", { wrongArg: true }, false],
+    ["no launch binding", { cleanEnv: true }, false],
+    ["other Description", { description: "muster:another-project/worker:other-session" }, false],
+  ] as const)("checks %s without stopping a scope", async (_label, options, proven) => {
+    const f = await scopeFixture({ user: true, live: true, ...options });
+    expect((await f.probe()).stdout.trim() === "proven").toBe(proven);
+    expect(f.stops()).toEqual([]);
+  });
+});
+
+describe.skipIf(process.platform !== "linux")("local user scope cleanup", () => {
+  it.each([
+    ["exact proof", {}, true],
+    ["another description", { description: "muster:another-project/worker:other-session" }, false],
+    ["wrong cgroup", { invalidGroup: true }, false],
+    ["live Pi", { live: true }, false],
+    ["ambiguous scopes", { ambiguous: true }, false],
+  ] as const)("handles %s without SSH", async (_label, options, stopped) => {
+    const f = await scopeFixture({ user: true, ...options });
+    const result = await f.s.run(agentClose(f.s.dir, { name: f.row.name }));
+    expect(result.row.state).toBe("closed");
+    expect(f.stops()).toEqual(stopped ? [f.unit] : []);
+    expect(f.s.calls.filter(call => call.args.at(-1)?.includes("const {row,project}=")).map(call => call.command)).toEqual(["node"]);
+  });
+});
 
 describe("remote close scope cleanup", () => {
   it("stops exactly the closed row's orphan scope before retirement, leaving another row untouched", async () => {

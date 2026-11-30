@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { boundedToolResult } from "./tool-result.ts";
 import { readFileSync } from "node:fs";
 import { load, projectPath } from "./store.ts";
+import { displayedRestoreArgv } from "./argv.ts";
 import { turnLog } from "./turn-wake.ts";
 import { registerPiPrompt } from "./pi-prompt.ts";
 import { deskWriteId, watchEntries, withDeskWrites } from "./desk-local.ts";
@@ -683,9 +684,9 @@ export default function muster(host: ExtensionAPI) {
       compactAt: Type.Optional(Type.Union([Type.Number(), Type.Null()])),
       brief: Type.Optional(Type.String({ description: "Absolute brief path; the default work prompt points at it" })),
       prompt: Type.Optional(Type.String({ description: "Work prompt to deliver after start" })),
-      pane: Type.Optional(Type.String({ description: "adopt without side: required live Pi pane, matching the row session or a direct fork parent. Other actions: use this existing pane. Muster will not close a pane it did not open." })),
+      pane: Type.Optional(Type.String({ description: "adopt without side: required live Pi pane, matching the row session or a direct fork parent. restart of a closed row: the live Pi pane in the project's workspace, paired with session. Other actions: use this existing pane. Muster will not close a pane it did not open." })),
       slot: Type.Optional(StringEnum(["root", "split"] as const)),
-      session: Type.Optional(Type.String({ description: "adopt with pane: bind this unrelated live Pi session (the pane's journal header must carry it) to a row that is not live; needs reason. Then restart the row to give that Pi the row's environment and Rat King name." })),
+      session: Type.Optional(Type.String({ description: "adopt with pane: bind this unrelated live Pi session (the pane's journal header must carry it) to a row that is not live; needs reason. Then restart the row to give that Pi the row's environment and Rat King name. restart of a closed row also accepts pane plus its live session id." })),
       reason: Type.Optional(Type.String({ description: "adopt with session, or restart with takeover: why, recorded on the row" })),
       takeover: Type.Optional(Type.Boolean({ description: "restart only: restart a row another owner session launched. The row keeps its owner; the reason is recorded on it and the owner is told. Needs reason. Sleep takeover is Switchboard-only." })),
       sleepMinutes: Type.Optional(Type.Integer({ minimum: 1, maximum: 1440, description: "restart only: opt an eligible idle desk into sleep on its own host, with this many drained minutes before exit and after each mail wake" })),
@@ -729,7 +730,7 @@ export default function muster(host: ExtensionAPI) {
           `${result.row.name} closed.`,
           ...result.notes,
           result.cloneError ? `clone kept: ${result.cloneError}` : "",
-          `restore (${result.row.machine}): cd ${result.restore.cwd} && ${result.row.machine === "local" ? "pi " : ""}${result.restore.argv.join(" ")}`,
+          `restore (${result.row.machine}): cd ${result.restore.cwd} && ${displayedRestoreArgv(result.row.machine, result.restore.argv).join(" ")}`,
         ]
           .filter(Boolean)
           .join("\n"),

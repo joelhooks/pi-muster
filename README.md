@@ -27,6 +27,14 @@ Muster expects [Herdr](https://herdr.dev), pi-ratking (`@rat-king/pi-ratking`) a
 - `MUSTER_WORKER_WORKTREE`: the script that allocates, harvests, and removes worker clones.
 - `MUSTER_DESK_EXTENSION`: the Pi extension a desk agent loads to read its queue.
 
+### Local worker wrapper
+
+Add `"local": { "wrap": ["/absolute/path/to/wrapper", "--name", "{name}", "--"] }` to `~/.config/muster/machines.json` to prefix Pi's argv when launching, restoring, or restarting a local worker. Omit `local` (or set `wrap` to `[]`) to run Pi directly. Desks, hawks, bosses and judges run directly either way. `{name}` expands to the row name in each argument; the wrapper receives `pi` and its arguments after the configured prefix.
+
+On Linux, a wrapper can put the worker in a user-manager `fleet-workers.slice` scope named `worker-<name>-<pid>.scope`. The wrapper can read `MUSTER_PROJECT_SLUG` and `MUSTER_REMOTE_ROW` to stamp `Description=muster:<project>/<row>:<sessionId>`. Close stops a matching scope only after checking its cgroup and members. A live Pi, another row's binding, or ambiguous ownership keeps the scope running.
+
+If Herdr cannot see a wrapped Pi, restart can use its scope and launch binding as evidence for the same pane and terminal. If a closed row's recorded session is stale, pass both the live `pane` and `session` to `agent_launch` with `action: "restart"`, or adopt the live Pi first. An explicit session must match the live journal header in the project's workspace.
+
 ### Headless restore
 
 `muster-restore --name <project>/<row> --message-id <id>` restores one registered row without a Pi caller. For a remote row, set `"wake": true` on its machine in `~/.config/muster/machines.json`. For an asleep local desk, put `{"local": true}` in `~/.config/muster/wake.json` on the desk's host. Both are off by default. The local opt-in is read only from the SSH account's fixed path, not from `machines.json`, a flag, or an environment override. Use a regular file owned by the account and not writable by group or others (for example, mode `0600`); symlinks do not count. The session home and any saved launch `HOME` must match the OS account home. The launch host needs the Rat King CLI for `whoami --json`, plus the remote machine's existing SSH and Herdr access. A live lease stops the wake. A null lease provides no liveness evidence (for example, when this host holds no key); Herdr must still confirm that the session is not running. Closed and pending-retire rows are refused from the catalog.
