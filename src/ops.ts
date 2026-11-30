@@ -1359,13 +1359,17 @@ const restoreCrashed = (dir: string, row: AgentRow) => `agent_launch ${JSON.stri
 const crashAction = (dir: string, row: AgentRow) => row.state === "crashed"
   ? `${row.events?.filter(event => event.type === "CRASH").at(-1)?.detail ?? "crashed"}; restore: ${restoreCrashed(dir, row)}` : null;
 
+/** Uses the ambient Proc, which onRemote binds to the pane's host. */
+const probePiProcess = (sessionId: string, ...paneIds: string[]) =>
+  must("node", ["-e", PI_PROCESS_SCRIPT, sessionId, ...paneIds], { cwd: "/", timeoutMs: 5_000 }).pipe(
+    Effect.flatMap(text => decodeJsonWith(decodePiProcessVerdict, text)), Effect.orElseSucceed(() => "unverified" as const));
+
 /** Both passes observe Herdr; neither sends input nor closes a pane to declare a crash. */
 const observeCrash = (dir: string, row: AgentRow, pane: PaneInfo | null | undefined, act: boolean) => Effect.gen(function* () {
   if (pane) {
     // An invisible or mislabelled agent under a scope wrapper can still be live. Neither an old crash
     // log nor an unavailable process probe permits another Pi to be restored on this row.
-    const verdict = yield* must("node", ["-e", PI_PROCESS_SCRIPT, row.sessionId, pane.pane_id, `${pane.workspace_id}:${pane.pane_id}`, row.pane?.paneId ?? ""], { cwd: "/", timeoutMs: 5_000 }).pipe(
-      Effect.flatMap(text => decodeJsonWith(decodePiProcessVerdict, text)), Effect.orElseSucceed(() => "unverified" as const));
+    const verdict = yield* probePiProcess(row.sessionId, pane.pane_id, `${pane.workspace_id}:${pane.pane_id}`, row.pane?.paneId ?? "");
     if (verdict !== "absent") return { row, action: verdict === "live" ? "Pi process live (not identified by Herdr)" : "Pi process unverified; row unchanged" };
   }
   const env = yield* MusterEnv;
@@ -2915,9 +2919,17 @@ const adoptSideDesk = (dir: string, project: Project, params: AgentLaunchInput) 
 /** Rename lifecycle: attempt → bounded wait → renamed | pending. Old Pi name release is asynchronous. */
 const renameRestart = (pane: PaneBinding, name: string) => Effect.gen(function* () {
   const env = yield* MusterEnv;
+  const replacement = `rename pending: replacement ${pane.paneId}/${pane.terminalId}`;
+  const changed = `${replacement} is no longer the same live Pi`;
   for (let attempt = 0; attempt < 12; attempt++) {
     const live = yield* paneGet(pane.paneId);
-    if (!live || live.terminal_id !== pane.terminalId || live.agent !== "pi") return `rename pending: replacement ${pane.paneId}/${pane.terminalId} is no longer the same live Pi`;
+    if (!live || live.terminal_id !== pane.terminalId) return changed;
+    if (live.agent !== "pi") {
+      // A matching session elsewhere does not prove this terminal hosts Pi.
+      const verdict = yield* probePiProcess("", live.pane_id, `${live.workspace_id}:${live.pane_id}`);
+      if (verdict !== "live") return verdict === "absent" ? changed : `${replacement} Pi process unverified`;
+      if ((yield* paneGet(pane.paneId))?.terminal_id !== pane.terminalId) return changed;
+    }
     const renamed = yield* agentRename(pane.paneId, name).pipe(Effect.result);
     if (renamed._tag === "Success") return `renamed ${pane.paneId} to ${name}`;
     if (attempt === 11) return `rename pending: ${renamed.failure.message}`;
