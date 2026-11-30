@@ -4,7 +4,8 @@ import type { PiCompaction } from "./compact.ts";
 
 // MacLeod, 2026-10-17: on drovr-desk-2 compact-at and Pi's own auto-compaction both fired at 400K. compact-at's
 // ctx.compact() aborted the run and left the session idle, a wake started a turn, and Pi began a second compaction.
-function harness(settings: PiCompaction | undefined, contextWindow = 1_000_000) {
+function harness(settings: PiCompaction | undefined, threshold = 400_000) {
+  const contextWindow = 1_000_000;
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   const pi = {
     registerFlag: () => {}, registerCommand: () => {}, appendEntry: () => {}, getFlag: () => undefined,
@@ -22,11 +23,18 @@ function harness(settings: PiCompaction | undefined, contextWindow = 1_000_000) 
     compact: (options?: { onError?: (error: Error) => void }) => { compacted.push(tokens); if (failure) options?.onError?.(new Error(failure)); },
     ui: { notify: (text: string) => { notes.push(text); } },
   };
-  registerCompaction(pi as never, { PI_COMPACT_AT: "400000" }, (_cwd, model) => { seen.push(model); return settings; });
+  registerCompaction(pi as never, { PI_COMPACT_AT: String(threshold) }, () => {
+    const snapshot = settings;
+    return (model) => { seen.push(model); return snapshot; };
+  });
   handlers.get("session_start")?.({}, ctx);
   const turn = (at: number) => { tokens = at; handlers.get("agent_end")?.({}, ctx); };
   const landed = () => handlers.get("session_compact")?.({}, ctx);
-  return { turn, landed, compacted, notes, seen, fail: (message: string) => { failure = message; } };
+  return {
+    turn, landed, compacted, notes, seen,
+    fail: (message: string) => { failure = message; },
+    setSettings: (value: PiCompaction) => { settings = value; },
+  };
 }
 
 describe("compact-at and Pi's own auto-compaction", () => {
@@ -38,13 +46,60 @@ describe("compact-at and Pi's own auto-compaction", () => {
     expect(piCompactsFirst(400_000, 1_000_000, undefined)).toBeNull();
     expect(piCompactsFirst(400_000, 0, { enabled: true, reserveTokens: 600_000 })).toBeNull();
   });
-  it("stands down when Pi compacts at or below compactAt, once per crossing", () => {
+  it("leaves the near-line crossing to Pi and does not double-compact after Pi lands", () => {
     const h = harness({ enabled: true, reserveTokens: 600_000 });
-    h.turn(450_000);
-    h.turn(460_000);
-    expect(h.compacted).toEqual([]);
+    h.turn(400_200);
+    h.turn(408_000);
     expect(h.notes).toEqual(["compact-at: Pi compacts this model at 400000 tokens, inside the run; standing down at 400000"]);
+    h.landed();
+    h.turn(500_000); // Even if the usage is still high at the first end after Pi lands.
+    h.turn(300_000);
+    expect(h.compacted).toEqual([]);
     expect(h.seen[0]).toEqual({ provider: "claude-bridge", id: "claude-opus-5-5" });
+  });
+  it("falls back once beyond Pi's line plus slack when no compaction lands", () => {
+    const h = harness({ enabled: true, reserveTokens: 600_000 });
+    h.turn(400_200);
+    h.turn(416_384);
+    expect(h.compacted).toEqual([]);
+    h.turn(416_385);
+    h.turn(500_000);
+    expect(h.compacted).toEqual([416_385]);
+    expect(h.notes.filter(note => note.includes("passed with no compaction"))).toEqual([
+      "compact-at: Pi's line 400000 passed with no compaction; compacting at 416385",
+    ]);
+  });
+  it("compacts at 500k even with the bridge override and no prior agent_end above compactAt", () => {
+    const h = harness({ enabled: true, reserveTokens: 600_000 }, 450_000);
+    h.turn(450_000);
+    expect(h.compacted).toEqual([]);
+    h.turn(500_000);
+    expect(h.compacted).toEqual([500_000]);
+    expect(h.notes).toEqual(["compact-at: Pi's line 400000 passed with no compaction; compacting at 500000"]);
+  });
+  it("ignores a lower Pi auto line written to settings after session start", () => {
+    const h = harness({ enabled: true, reserveTokens: 16_384 }, 450_000);
+    h.setSettings({ enabled: true, reserveTokens: 600_000 });
+    h.turn(500_000);
+    expect(h.compacted).toEqual([500_000]);
+    expect(h.notes).toEqual(["compact-at: 500000 > 450000 tokens, compacting"]);
+  });
+  it("does not retry a fallback while Pi is already compacting, but retries other failures without repeating the alarm", () => {
+    const settings = { enabled: true, reserveTokens: 600_000 };
+    const busy = harness(settings, 450_000);
+    busy.fail("Compaction already in progress");
+    busy.turn(500_000);
+    busy.turn(510_000);
+    expect(busy.compacted).toEqual([500_000]);
+    expect(busy.notes).toContain("compact-at: Pi is already compacting; standing down");
+
+    const broken = harness(settings, 450_000);
+    broken.fail("provider exploded");
+    broken.turn(500_000);
+    broken.turn(510_000);
+    expect(broken.compacted).toEqual([500_000, 510_000]);
+    expect(broken.notes.filter(note => note.includes("passed with no compaction"))).toHaveLength(1);
+    expect(broken.notes).toContain("compact-at: compaction failed: provider exploded");
   });
   it("still compacts when Pi would wait longer, or its compaction is off or unreadable", () => {
     for (const settings of [{ enabled: true, reserveTokens: 16_384 }, { enabled: false, reserveTokens: 600_000 }, undefined]) {
