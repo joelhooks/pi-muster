@@ -6,7 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Effect, Schema } from "effect";
 import { createHerdrClient, type HerdrClient } from "@joelhooks/pi-bellwether/herdr-client";
-import { AgentName, Slug, SessionId, decodeAgentRow, decodeOwnerItem, decodeAgentName, decodeLocalWake, decodeMachines, type MachineConfig, type OwnerItem, type AgentRow, type Project } from "./domain.ts";
+import { AgentName, Slug, SessionId, decodeAgentRow, decodeOwnerItem, decodeAgentName, decodeLocalWake, decodeMachineConfigs, type MachineConfig, type OwnerItem, type AgentRow, type Project } from "./domain.ts";
 import { ProcError, InputError } from "./errors.ts";
 import { Herdr, MusterEnv, Proc, stopChild, type ProcShape } from "./runtime.ts";
 import { NAME_SHIM, shellQuote } from "./argv.ts";
@@ -250,38 +250,35 @@ export const transferredBriefSource = (brief: string, transferDir: string, machi
 /** The remote package owns its bundled skills and extensions, regardless of the owner's install directory. */
 export const mapWorkerPath = (path: string, machine: MachineConfig) => mapPath(path, { ...machine, paths: { ...machine.paths, [fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "")]: machine.musterExtension } });
 
-export const machineConfig = (name: string) => Effect.gen(function* () {
+const machineConfigs = (name?: string) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const path = machinesPath(env.home);
   const configs = yield* Effect.try({
-    try: () => decodeMachines(env.machines ?? (existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {})),
-    catch: error => new InputError({ message: `machine ${name}: invalid ${path}: ${String(error)}` }),
+    try: () => decodeMachineConfigs(env.machines ?? (existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {})),
+    catch: error => new InputError({ message: `${name === undefined ? "" : `machine ${name}: `}invalid ${path}: ${String(error)}` }),
   });
-  const config = configs[name];
+  return { ...configs, path };
+});
+
+export const machineConfig = (name: string) => Effect.gen(function* () {
+  const { remote, path } = yield* machineConfigs(name);
+  const config = remote[name];
   if (!config) return yield* new InputError({ message: `machine ${name}: not configured in ${path}; absent config means local only` });
   return config;
 });
 
-/** Saved machine names, for checking a policy that names one. */
-export const savedMachines = Effect.gen(function* () {
-  const env = yield* MusterEnv;
-  const path = machinesPath(env.home);
-  const configs = yield* Effect.try({
-    try: () => decodeMachines(env.machines ?? (existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {})),
-    catch: error => new InputError({ message: `invalid ${path}: ${String(error)}` }),
-  });
-  return { names: Object.keys(configs).sort(), path };
-});
+export const wrapForName = (wrap: readonly string[], name: string) => wrap.map(arg => arg.replaceAll("{name}", name));
+export const localWorkerWrap = (row: Pick<AgentRow, "role" | "name">) => row.role !== "worker"
+  ? Effect.succeed([])
+  : machineConfigs("local").pipe(Effect.map(({ local }) => wrapForName(local?.wrap ?? [], row.name)));
+
+/** Saved remote machine names, for checking a policy that names one. */
+export const savedMachines = machineConfigs().pipe(Effect.map(({ remote, path }) => ({ names: Object.keys(remote).sort(), path })));
 
 /** The configured clone machine, if any. More than one is a config error, never a guess. */
 export const defaultCloneMachine = Effect.gen(function* () {
-  const env = yield* MusterEnv;
-  const path = machinesPath(env.home);
-  const configs = yield* Effect.try({
-    try: () => decodeMachines(env.machines ?? (existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {})),
-    catch: error => new InputError({ message: `invalid ${path}: ${String(error)}` }),
-  });
-  const names = Object.entries(configs).filter(([, config]) => config.cloneDefault === true).map(([name]) => name);
+  const { remote, path } = yield* machineConfigs();
+  const names = Object.entries(remote).filter(([, config]) => config.cloneDefault === true).map(([name]) => name);
   if (names.length > 1) return yield* new InputError({ message: `${path}: cloneDefault is set on ${names.join(", ")}; set it on one machine` });
   return names[0];
 });

@@ -81,6 +81,7 @@
     "src/ratking-status.ts",
     "src/recent-deliveries.ts",
     "src/turn-wake.ts",
+    "src/worker-scope.ts",
     "src/launch-mail.ts",
     "src/pi-prompt.ts",
     "src/desk-local.ts",

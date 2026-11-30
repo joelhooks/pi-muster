@@ -56,7 +56,7 @@ export const exists = (dir: string) => existsSync(projectPath(dir));
 const readProject = (path: string, dir: string): Effect.Effect<Project, StoreError | NotFound> =>
   Effect.gen(function* () {
     if (!existsSync(path)) {
-      return yield* new NotFound({ kind: "project", id: dir, message: process.env.MUSTER_REMOTE_ROW
+      return yield* new NotFound({ kind: "project", id: dir, message: process.env.MUSTER_MACHINE && process.env.MUSTER_MACHINE !== "local"
         ? `no Muster project at ${path}: this Pi is a remote row, and its catalog lives on its owner's machine. Run owner tools (project_status, agent_launch, packet_land) from the owner; packet_report and owner notes work here`
         : `no Muster project at ${path}; run project_open first` });
     }

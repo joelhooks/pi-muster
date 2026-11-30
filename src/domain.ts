@@ -251,7 +251,16 @@ export const MachineConfig = Schema.Struct({
   providerMap: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
 });
 export type MachineConfig = typeof MachineConfig.Type;
+const decodeMachineEntries = Schema.decodeUnknownSync(Schema.Record(AgentName, Schema.Unknown));
 export const decodeMachines = Schema.decodeUnknownSync(Schema.Record(AgentName, MachineConfig));
+const decodeLocalMachine = Schema.decodeUnknownSync(Schema.Struct({ wrap: Schema.Array(Schema.String) }));
+export function decodeMachineConfigs(value: unknown) {
+  const { local, ...entries } = decodeMachineEntries(value);
+  return {
+    local: local === undefined ? undefined : decodeLocalMachine(local, { onExcessProperty: "error" }),
+    remote: decodeMachines(entries),
+  };
+}
 export const decodeLocalWake = Schema.decodeUnknownSync(Schema.Struct({ local: Schema.optionalKey(Schema.Boolean) }));
 
 export const decodeSleepJournalEntry = Schema.decodeUnknownSync(Schema.Struct({

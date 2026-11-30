@@ -16,7 +16,7 @@ import { existsSync } from "node:fs";
 
 beforeEach(() => { vi.stubEnv("MUSTER_FLEET_COMPUTE", "off"); vi.stubEnv("MUSTER_PROJECT", ""); vi.stubEnv("MUSTER_MACHINE", ""); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
-async function setup(remote = false, role: "worker" | "desk" = "worker", cloneOrigin?: "url" | "github" | "none") {
+async function setup(remote = false, role: "worker" | "desk" = "worker", cloneOrigin?: "url" | "github" | "none", localWrap?: readonly string[]) {
   const h = harness();
   const dir = makeRepo(join(h.root, "repo"));
   const source = cloneOrigin ? join(h.root, "remote-source") : dir;
@@ -62,13 +62,85 @@ async function setup(remote = false, role: "worker" | "desk" = "worker", cloneOr
   } };
   const env: EnvShape = { home: h.home, now: () => h.now, sessionId: h.sessionId, paneId: undefined, musterRoot: dir, workerWorktree: h.workerWorktree,
     createId: () => "receipt", sleep: ms => Effect.sync(() => h.sleep(ms)), emitPaneClose: h.emitPaneClose,
-    machines: { remote: { comms: { config: "/private/network.json" }, herdr: "remote", ssh: "remote", paths: { [dir]: source }, musterExtension: dir, workerWorktree: h.workerWorktree, env: { MUSTER_FLEET_COMPUTE: "off", HOME: h.home }, wrap: [] } },
+    machines: { ...(localWrap ? { local: { wrap: localWrap } } : {}), remote: { comms: { config: "/private/network.json" }, herdr: "remote", ssh: "remote", paths: { [dir]: source }, musterExtension: dir, workerWorktree: h.workerWorktree, env: { MUSTER_FLEET_COMPUTE: "off", HOME: h.home }, wrap: [] } },
     remoteHerdr: () => Effect.succeed(host.client()),
   };
   const run = <A, E>(effect: Effect.Effect<A, E, MusterEnv | Proc | import("./runtime.ts").Herdr | import("./runtime.ts").Comms>) => runWith(h, effect.pipe(Effect.provideService(MusterEnv, { ...env, sessionId: h.sessionId }), Effect.provideService(Proc, proc)));
   const launch = await run(agentLaunch(dir, { action: "launch", machine: remote ? "remote" : "local", name: "worker", role, lane: "work", label: "worker", cwd: dir, noSkills: true, prompt: "Initial work.", ...(cloneOrigin ? { clone: true } : {}) }));
   return { h, dir, source, upstream, host, run, launch, env, proc };
 }
+
+const workerWrap = ["/test/wrapper with spaces", "--name", "{name}", "--"];
+const wrappedArgv = [workerWrap[0], "--name", "worker", "--", "pi"];
+const wrappedExec = "exec '/test/wrapper with spaces' '--name' 'worker' '--' 'pi'";
+
+describe("local worker wrapping", () => {
+  it("reads the worker argv prefix and stamps fresh launch, restore and restart", async () => {
+    const s = await setup(false, "worker", undefined, workerWrap);
+    expect(s.host.launcherScripts.at(-1)).toContain(wrappedExec);
+    const check = (row: typeof s.launch.row) => {
+      expect(row.restore?.argv.slice(0, 5)).toEqual(wrappedArgv);
+      expect(row.restore?.env.MUSTER_PROJECT_SLUG).toBe("probe");
+      expect(JSON.parse(row.restore!.env.MUSTER_REMOTE_ROW!)).toMatchObject({ name: row.name, sessionId: row.sessionId, machine: "local" });
+      expect(row.restore?.env.MUSTER_MACHINE).toBeUndefined();
+    };
+    check(s.launch.row);
+    const orig = s.proc.run;
+    vi.spyOn(s.proc, "run").mockImplementation((command, args, opts) => args.at(-1)?.includes("const {row,project}=")
+      ? Effect.succeed({ code: 0, stdout: "scope fixture", stderr: "" }) : orig(command, args, opts));
+    const closed = await s.run(ops.agentClose(s.dir, { name: "worker" }));
+    expect(closed.restore.argv.slice(0, 5)).toEqual(wrappedArgv);
+    const restored = await s.run(agentLaunch(s.dir, { action: "restore", name: "worker" }));
+    check(restored.row);
+    expect(s.host.launcherScripts.at(-1)).toContain(`${wrappedExec} '--session'`);
+    const restarted = await s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
+    check(restarted.row);
+    expect(s.host.launcherScripts.at(-1)).toContain(`${wrappedExec} '--fork'`);
+    expect(s.host.launcherScripts.at(-1)).toContain(`"sessionId":"${restarted.row.sessionId}"`);
+  });
+
+  it.each([["desk", workerWrap], ["worker", undefined]] as const)("keeps %s unwrapped without an applicable local config", async (role, config) => {
+    const s = await setup(false, role, undefined, config);
+    const restarted = await s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
+    expect(s.host.launcherScripts.every(script => script.includes("\nexec 'pi' ") && !script.includes("MUSTER_REMOTE_ROW"))).toBe(true);
+    expect(restarted.row.restore?.argv[0]).toBe("--session");
+  });
+});
+
+describe("restart source proof", () => {
+  it.each([false, true])("uses a wrapped source in its known terminal when Herdr misses Pi (remote %s)", async remote => {
+    const s = await setup(remote, "worker", undefined, workerWrap);
+    const old = s.launch.row;
+    const pane = s.host.panes.get(old.pane!.paneId)!;
+    delete pane.agent;
+    pane.agent_session = { agent: "claude", kind: "id", source: "herdr:claude", value: "not-a-pi-session" };
+    const orig = s.proc.run;
+    const probes: unknown[] = [];
+    vi.spyOn(s.proc, "run").mockImplementation((command, args, opts) => {
+      if (!args.at(-1)?.includes("const {row,project}=")) return orig(command, args, opts);
+      probes.push(JSON.parse(opts!.input!));
+      expect(command).toBe(remote ? "ssh" : "node");
+      return Effect.succeed({ code: 0, stdout: "proven", stderr: "" });
+    });
+    const result = await s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
+    expect(result.row.sessionId).not.toBe(old.sessionId);
+    expect(result.notes.join(" ")).toContain("restart source proven by worker scope and pane binding");
+    expect(probes).toEqual([expect.objectContaining({ action: "restart", row: old }), expect.objectContaining({ action: "restart", row: old })]);
+  });
+
+  it("does not guess the live Pi for a stale closed row; restarts only the explicit pane and session", async () => {
+    const s = await setup(false, "desk");
+    const live = s.launch.row;
+    await s.run(mutate(s.dir, project => Effect.succeed([{ ...project, agents: project.agents.map(row => row.name === live.name ? { ...row, state: "closed" as const, pane: null, sessionId: "old-session", sessionFile: "/unused_old-session.jsonl" } : row) }, undefined] as const)));
+    await expect(s.run(agentLaunch(s.dir, { action: "restart", name: live.name }))).rejects.toThrow("supply pane and session");
+    const opts = { action: "restart" as const, name: live.name, pane: live.pane!.paneId };
+    await expect(s.run(agentLaunch(s.dir, { ...opts, session: "wrong-session" }))).rejects.toThrow("proven session id");
+    const result = await s.run(agentLaunch(s.dir, { ...opts, session: live.sessionId }));
+    expect(result.row.state).toBe("running");
+    expect(result.row.parentSessionFile).toBe(live.sessionFile);
+    expect(s.host.panes.get(live.pane!.paneId)?.terminal_id).toBe(live.pane!.terminalId);
+  });
+});
 
 describe("distilled restart integration", () => {
   async function configured(mode = "ok", role: "desk" | "worker" = "desk", remote = false, where: "project" | "fleet" = "project", fleet: Record<string, unknown> = {}) {

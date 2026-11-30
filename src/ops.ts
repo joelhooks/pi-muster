@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { turnLog, turnUnsupported } from "./turn-wake.ts";
+import { WORKER_SCOPE_SCRIPT } from "./worker-scope.ts";
 import { deskWakeConfigRefusal, deskWakeRefusal, DRAIN_ENV, MIN_DESK_IDLE_MS, readSleepDrain, UNREADABLE_SLEEP_JOURNAL, WAKE_PROMPT, sleepJournal, sleepRefusals, wakeNoticeText } from "./desk-sleep.ts";
 import { WAKE_MODEL_ERROR } from "../bin/muster-restore-args.mjs";
 import { spawn } from "node:child_process";
@@ -17,7 +18,9 @@ import {
   agentEnv,
   buildArgv,
   compactAlarm,
+  displayedRestoreArgv,
   extensionsFor,
+  localScopeEnv,
   mintSessionId,
   profileFor,
   sessionDirFor,
@@ -29,7 +32,7 @@ import {
 import type { LaunchKind, ProfileInput } from "./argv.ts";
 import { appendDesk, deskRecord, queuePath, readDesk } from "./desk.ts";
 import { AUTOLAND_CAP, autolandDue, autolandEligible, findLanding, landingEvidence } from "./autoland.ts";
-import type { LaunchJob, AgentRow, CheckOutcome, DeskItem, DeskKind, Lane, LaunchProfile, Mode, Packet, PacketGate, PeonPacketSource, PeonExportReceipt, PaneBinding, Project, Role, Thinking } from "./domain.ts";
+import type { LaunchJob, AgentRow, CheckOutcome, DeskItem, DeskKind, Lane, LaunchProfile, Mode, Packet, PacketGate, PeonPacketSource, PeonExportReceipt, PaneBinding, Project, RestoreCommand, Role, Thinking } from "./domain.ts";
 import { decodeWatchdogProbes, decodeWatchdogTails, decodePacketCorrection, decodePacketReportText, decodePeonIntake, GateReceipt, Project as ProjectSchema, SessionId, CACHE_WARM_CADENCE_MINUTES, MAX_CADENCE_MINUTES, TERMINAL_PACKET_STATES, decodeAgentName, decodeDeployLevel, decodeDeployRule, DEPLOY_RULE_CAPS, decodePolicy, decodeSlug, effectivePolicy, isTempPath, mergePolicy, policyComms, silenceLimits, unknownCommsNote } from "./domain.ts";
 import { GuardFailed, IllegalTransition, InputError, NotFound, PacketCheckFailed, ProcError, StoreError } from "./errors.ts";
 import { busyQueue, gatesLine } from "./fleet.ts";
@@ -69,7 +72,7 @@ import { basePathsExceptLanding, blindReviewNote, changedLines, evidenceNote, re
 import { peonCurrentReceipt, peonCustodyAlarm, peonKey, peonLocalProc, peonSourceRepo, samePeonReceipt, withPeonBundle, withPeonLandLock } from "./peon-packet.ts";
 import { DEFAULT_GENERATED, isGenerated, isTranscriptPath, transcriptRescueScript, failures, parsePorcelainZ, sha256File, sourceOf, verifyCommitBranch, verifyGoneClone, verifyPacket } from "./packet.ts";
 
-import { localWakeRefusal, savedMachines, remotePullReceipt, sidecarRoots, sidecarRootsScript, cleanupRemoteBrief, cloneUrl, transferredBriefSource, decodeRemoteNote, defaultCloneMachine, machineConfig, mapPath, mapWorkerPath, onRemote, prerequisites, readyForRemoteLaunch, remoteNode, sshProc, syncRemoteBrief, withMachineLaunchLock, launchReservationKey, liveLaunchReservations, reserveLaunch } from "./remote.ts";
+import { localWakeRefusal, localWorkerWrap, wrapForName, savedMachines, remotePullReceipt, sidecarRoots, sidecarRootsScript, cleanupRemoteBrief, cloneUrl, transferredBriefSource, decodeRemoteNote, defaultCloneMachine, machineConfig, mapPath, mapWorkerPath, onRemote, prerequisites, readyForRemoteLaunch, remoteNode, sshProc, syncRemoteBrief, withMachineLaunchLock, launchReservationKey, liveLaunchReservations, reserveLaunch } from "./remote.ts";
 import { DEFAULT_GATE_TIMEOUT_MIN, placeAgent, codemodeNote, laneLaunchPolicy, badToolNames, decodeCallsignClaim, decodeCallsignRelease, decodeToolLoadout, withRoleLaunch } from "./domain.ts";
 import { decodeAgentRow, decodeRemotePacket, decodeAgentLaunchRequest, decodeLaunchJob, decodeLaunchJobId, decodeWakeIdentity } from "./domain.ts";
 import { remoteCommsEnvironment } from "./comms.ts";
@@ -262,7 +265,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
   // A wake must re-read under the normal launch reservation, not launch from the initial probe's snapshot.
   const project = wake ? yield* load(dir) : catalog;
   const machine = yield* machineConfig(nameOfMachine);
-  const wrap = machine.wrap.map(arg => arg.replaceAll("{name}", params.name));
+  const wrap = wrapForName(machine.wrap, params.name);
   if (params.action === "adopt" || params.side || params.pane) return yield* input("remote launch does not adopt supplied panes or side desks");
   const name = yield* decodeWith(decodeAgentName, params.name);
   let existing = project.agents.find(row => row.name === name);
@@ -929,70 +932,26 @@ const retireClone = (dir: string, row: AgentRow, force: boolean, takeover = fals
   return { cloneError: result.removed ? null : result.detail, notes: [...notes, ...(result.removed ? [result.detail] : [])] };
 });
 
-/** The worker wrapper uses systemd-run --scope --unit=worker-<name>-<pid> (system manager).
- * Servo, 2026-10-26: children survived closed panes and retained gigabytes in orphan scopes.
- * Names alone are not ownership: another project or a replacement can reuse a row name.
- * pw-worker-scope stamps Description=muster:<project>/<row>:<sessionId> (Servo, pennywise 29c4445); require it exactly.
- * A member's launch binding can't prove ownership, because test runners start children with a cleaned environment
- * (Tin-Tin, #37), but a member bound to another row, or a live Pi, still keeps the scope. */
-const STOP_REMOTE_SCOPE_SCRIPT = `
-import fs from 'node:fs';
-import {join,basename} from 'node:path';
-import {execFileSync} from 'node:child_process';
-const {row,project}=JSON.parse(fs.readFileSync(0,'utf8'));
-const run=(cmd,args)=>execFileSync(cmd,args,{encoding:'utf8',timeout:5000,stdio:['ignore','pipe','pipe']}).trim();
-const note=text=>process.stdout.write(text);
-try {
-  const prefix='worker-'+row.name+'-';
-  const units=JSON.parse(run('systemctl',['list-units','--all','--type=scope','--output=json','--no-pager']))
-    .map(entry=>entry.unit).filter(unit=>unit.startsWith(prefix) && /^[1-9][0-9]*\\.scope$/.test(unit.slice(prefix.length)));
-  const show=unit=>Object.fromEntries(run('systemctl',['show','--property=Slice,ActiveState,ControlGroup,Description',unit]).split('\\n').map(line=>{const i=line.indexOf('=');return [line.slice(0,i),line.slice(i+1)];}));
-  // Tin-Tin, #37 review: an older scope of the same row name (an earlier session) is not ambiguity; the Description names
-  // the session, so pick the one unit that names this row's session.
-  const described=units.length>1 ? units.filter(unit=>show(unit).Description==='muster:'+project+'/'+row.name+':'+row.sessionId) : units;
-  if (!units.length) note('scope cleanup: no matching worker scope for '+row.name);
-  else if (described.length!==1) note('scope kept: ambiguous worker scopes for '+row.name);
-  else {
-    const unit=described[0];
-    const properties=show(unit);
-    if (properties.Slice!=='fleet-workers.slice') throw Error('not in fleet-workers.slice');
-    if (properties.Description!=='muster:'+project+'/'+row.name+':'+row.sessionId) throw Error('no matching owner description');
-    const group=properties.ControlGroup;
-    if (!group.startsWith('/') || group.split('/').includes('..') || basename(group)!==unit) throw Error('invalid scope cgroup');
-    const members=path=>[
-      ...fs.readFileSync(join(path,'cgroup.procs'),'utf8').trim().split(/\\s+/).filter(Boolean),
-      ...fs.readdirSync(path,{withFileTypes:true}).filter(entry=>entry.isDirectory()).flatMap(entry=>members(join(path,entry.name)))
-    ];
-    for (const pid of new Set(members('/sys/fs/cgroup'+group))) {
-      if (!/^[1-9][0-9]*$/.test(pid)) throw Error('invalid scope pid');
-      try {
-        const root='/proc/'+pid;
-        const comm=fs.readFileSync(join(root,'comm'),'utf8').trim();
-        const argv=fs.readFileSync(join(root,'cmdline'),'utf8').split('\\0').filter(Boolean);
-        if (comm==='pi' || argv.slice(0,2).some(arg=>basename(arg)==='pi' || arg.includes('/pi-coding-agent/') || arg.includes('/pi/dist/'))) throw Error('live Pi in scope');
-        const env=Object.fromEntries(fs.readFileSync(join(root,'environ'),'utf8').split('\\0').filter(Boolean).map(entry=>{const i=entry.indexOf('=');return [entry.slice(0,i),entry.slice(i+1)];}));
-        if (env.MUSTER_REMOTE_ROW) {
-          const binding=JSON.parse(env.MUSTER_REMOTE_ROW);
-          if (binding.name!==row.name || binding.sessionId!==row.sessionId || binding.cwd!==row.cwd || binding.machine!==row.machine || env.MUSTER_PROJECT_SLUG!==project) throw Error('different row in scope');
-        }
-      } catch (error) {
-        // A process may exit during inspection. Any other unreadable member is unsafe to kill.
-        if ((error.code!=='ENOENT' && error.code!=='ESRCH') || fs.existsSync('/proc/'+pid)) throw error;
-      }
-    }
-    run('sudo',['-n','systemctl','stop',unit]);
-    note('scope stopped: '+unit);
-  }
-} catch (error) { if (error.message==='not in fleet-workers.slice') note('scope kept: not in fleet-workers.slice'); else if (error.message==='no matching owner description') note('scope kept: no Muster owner description on the scope (launched before pw-worker-scope stamped it)'); else note('scope cleanup incomplete for '+row.name+': '+(error.message.includes('live Pi') ? 'live Pi in scope; left running' : error.message.includes('different row') ? 'different row in scope; left running' : 'inspection or stop failed; inspect the row scope before stopping it manually')); }
-`;
+/** Run on the pane's host (the restart caller already supplies that host's Proc). */
+const scopeProvesRestart = (project: Project, row: AgentRow, pane: PaneInfo) => Effect.gen(function* () {
+  if (!row.sessionFile || !row.pane?.openedByMuster || pane.pane_id !== row.pane.paneId || pane.terminal_id !== row.pane.terminalId ||
+    (pane.agent !== undefined && pane.agent !== "pi") ||
+    (pane.agent_session?.kind === "path" && (pane.agent === "pi" || pane.agent_session.agent === "pi"))) return false;
+  if (row.machine === "local" && (process.platform !== "linux" || !row.restore?.env.MUSTER_REMOTE_ROW)) return false;
+  const proc = yield* Proc;
+  const result = yield* proc.run("node", ["--input-type=module", "-e", WORKER_SCOPE_SCRIPT], { cwd: "/", timeoutMs: 30_000, input: JSON.stringify({ row, project: project.slug, action: "restart" }) });
+  return result.code === 0 && result.stdout.trim() === "proven";
+}).pipe(Effect.orElseSucceed(() => false));
 
-const stopRemoteScope = (project: Project, row: AgentRow) => Effect.gen(function* () {
-  const machine = yield* machineConfig(row.machine);
+const stopWorkerScope = (project: Project, row: AgentRow, localWrap: readonly string[] = []) => Effect.gen(function* () {
+  const local = row.machine === "local";
+  if (local && (process.platform !== "linux" || row.role !== "worker" || (!localWrap.length && !row.restore?.env.MUSTER_REMOTE_ROW))) return [];
   const runner = yield* Proc;
   const env = yield* MusterEnv;
-  const result = yield* sshProc(row.machine, machine, runner, env.home).run("node", ["--input-type=module", "-e", STOP_REMOTE_SCOPE_SCRIPT], { cwd: "/", timeoutMs: 30_000, input: JSON.stringify({ row, project: project.slug }) });
-  return result.code === 0 && result.stdout.trim() ? result.stdout.trim() : `scope cleanup incomplete for ${row.name}: remote inspection or stop failed; inspect its scope manually`;
-}).pipe(Effect.catch(() => Effect.succeed(`scope cleanup incomplete for ${row.name}: remote inspection or stop failed; inspect its scope manually`)));
+  const proc = local ? runner : sshProc(row.machine, yield* machineConfig(row.machine), runner, env.home);
+  const result = yield* proc.run("node", ["--input-type=module", "-e", WORKER_SCOPE_SCRIPT], { cwd: "/", timeoutMs: 30_000, input: JSON.stringify({ row, project: project.slug, action: "close" }) });
+  return [result.code === 0 && result.stdout.trim() ? result.stdout.trim() : `scope cleanup incomplete for ${row.name}: inspection or stop failed; inspect its scope manually`];
+}).pipe(Effect.catch(() => Effect.succeed([`scope cleanup incomplete for ${row.name}: inspection or stop failed; inspect its scope manually`])));
 
 const remoteClose = (dir: string, project: Project, row: AgentRow, params: AgentCloseInput) => Effect.gen(function* () {
   const env = yield* MusterEnv;
@@ -1003,7 +962,7 @@ const remoteClose = (dir: string, project: Project, row: AgentRow, params: Agent
     const profile = yield* roleLaunchProfile(extensionsFor({ ...project, musterExtension: machine.musterExtension, deskExtension: project.deskExtension ? mapPath(project.deskExtension, machine) : null }, row), project, row.role, row.lane, path => mapWorkerPath(path, machine));
     const selected = yield* sessionRestore(profile, row.sessionFile, project, row.role, roster, {}, true);
     notes.push(...selected.notes);
-    const restore = { cwd: row.cwd, argv: [...machine.wrap.map(arg => arg.replaceAll("{name}", row.name)), "pi", ...buildArgv({ kind: "restore", sessionId: row.sessionId, sessionFile: row.sessionFile, parentSessionFile: null, profile: selected.profile, musterExtension: machine.musterExtension })], env: withRatkingName(project, row, row.restore?.env ?? agentEnv(project, row)) };
+    const restore = { cwd: row.cwd, argv: [...wrapForName(machine.wrap, row.name), "pi", ...buildArgv({ kind: "restore", sessionId: row.sessionId, sessionFile: row.sessionFile, parentSessionFile: null, profile: selected.profile, musterExtension: machine.musterExtension })], env: withRatkingName(project, row, row.restore?.env ?? agentEnv(project, row)) };
     if (row.state !== "closed") {
       yield* stepAgent(row.name, row.state, { type: "CLOSE" });
       const holder = project.agents.find(other => other.machine === row.machine && other.name !== row.name && other.state !== "closed" && row.pane && sharesPane(row.pane, other.pane));
@@ -1046,7 +1005,7 @@ const remoteClose = (dir: string, project: Project, row: AgentRow, params: Agent
   }));
   // #37 live proof, 2026-10-26: an orphan left in the scope also runs inside the clone, so worker-worktree refused to
   // remove the clone until a second close. Stop the scope first; its guards still keep a live Pi or another row's.
-  notes.push(yield* stopRemoteScope(project, row));
+  notes.push(...yield* stopWorkerScope(project, row));
   const retirement = yield* retireClone(dir, closed, params.force === true, params.takeover);
   return { row: (yield* load(dir)).agents.find(agent => agent.name === row.name)!, restore: closed.restore ?? { cwd: row.cwd, argv: [], env: {} }, cloneError: retirement.cloneError, notes: [...notes, ...retirement.notes, ...(retirement.cloneError ? [retirement.cloneError] : [])] };
 });
@@ -1767,7 +1726,7 @@ export function brainSummary(project: Project): string {
     "| --- | --- | --- | --- | --- |",
     ...project.agents.map(
       (agent) =>
-        `| ${agent.name} | ${agent.role} | ${agent.lane} | ${agent.state} | ${agent.restore ? `\`cd ${esc(agent.restore.cwd)} && ${agent.machine === "local" ? "pi " : ""}${esc(agent.restore.argv.join(" "))}\`` : "-"} |`,
+        `| ${agent.name} | ${agent.role} | ${agent.lane} | ${agent.state} | ${agent.restore ? `\`cd ${esc(agent.restore.cwd)} && ${esc(displayedRestoreArgv(agent.machine, agent.restore.argv).join(" "))}\`` : "-"} |`,
     ),
     "",
   ];
@@ -3081,18 +3040,40 @@ export const restartLockName = (project: string, row: string) =>
 /** `takeover` restarts a row another owner launched (Switchboard, 2026-11-03: Node CVE restart waves across every desk).
  * Only that row moves to the caller; its reason is recorded on the row and the previous owner is told. A self-restart
  * ignores it: the session already owns its own row. The per-row restart lock refuses a takeover while the row restarts itself. */
-const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: Pick<AgentLaunchInput, "model" | "thinking" | "extensions" | "env" | "compactAt" | "noSkills" | "sleepMinutes"> & { takeover?: { reason: string } } = {}) => withMachineLaunchLock(restartLockName(project.slug, old.name), Effect.gen(function* () {
+const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: Pick<AgentLaunchInput, "model" | "thinking" | "extensions" | "env" | "compactAt" | "noSkills" | "sleepMinutes" | "pane" | "session"> & { takeover?: { reason: string } } = {}) => withMachineLaunchLock(restartLockName(project.slug, old.name), Effect.gen(function* () {
   const env = yield* MusterEnv;
-  const self = old.sessionId === env.sessionId;
-  const takeover = !self && overrides.takeover !== undefined;
-  if (!self) yield* requireOwner(old, env.sessionId, takeover, project.slug);
-  const takenFrom = takeover && old.owner !== env.sessionId ? old.owner : undefined;
-  if (!old.sessionFile) return yield* input("restart needs a live pane and current session file");
-  const matches = (yield* paneList()).filter(pane => paneProvesSession(pane, old));
-  const pane = matches.length === 1 ? matches[0] : matches.find(pane => pane.pane_id === old.pane?.paneId && pane.terminal_id === old.pane?.terminalId);
-  if (self && matches.length > 1 && env.paneId !== pane?.pane_id) return yield* input("duplicate session: this unbound pane must /fork before restarting the row");
-  if (!pane) return yield* input("restart refused: no unique live pane proves the catalog session; duplicate sessions must /fork");
   const recorded = old;
+  const explicit = overrides.pane !== undefined || overrides.session !== undefined;
+  if (explicit && (old.state !== "closed" || !overrides.pane || !overrides.session)) return yield* input("restart with pane and session is only for a closed row; supply both, or adopt the live Pi first");
+  const takeover = overrides.takeover !== undefined && (explicit || old.sessionId !== env.sessionId);
+  if (old.state === "closed" || old.sessionId !== env.sessionId) yield* requireOwner(old, env.sessionId, takeover, project.slug);
+  const takenFrom = takeover && old.owner !== env.sessionId ? old.owner : undefined;
+  const panes = yield* paneList();
+  let matches = panes.filter(pane => paneProvesSession(pane, old));
+  let scopedPane: PaneInfo | undefined;
+  if (explicit) {
+    const candidate = (yield* readoptionPanes(project, old)).find(pane => pane.pane_id === overrides.pane);
+    if (!candidate) return yield* input("restart of a closed row needs a pane in the project's workspace");
+    const session = yield* adoptionSession(old, candidate, overrides.session);
+    if (!session) return yield* input("restart of a closed row needs the live pane and its proven session id; nothing was restarted");
+    if (project.agents.some(row => row.name !== old.name && row.state !== "closed" && row.sessionId === session.sessionId)) return yield* input("restart refused: that session is already bound to another row");
+    old = { ...old, ...session };
+    matches = panes.filter(pane => paneProvesSession(pane, old));
+    if (matches.length !== 1 || matches[0]?.terminal_id !== candidate.terminal_id) return yield* input("restart refused: the supplied session does not have one proven live pane");
+  }
+  if (old.state !== "closed" && old.pane) {
+    const bound = panes.find(pane => pane.pane_id === old.pane?.paneId && pane.terminal_id === old.pane.terminalId);
+    if (bound && !matches.includes(bound) && (yield* scopeProvesRestart(project, old, bound))) { matches.push(bound); scopedPane = bound; }
+  }
+  const self = old.sessionId === env.sessionId;
+  const pane = matches.length === 1 ? matches[0] : matches.find(pane => pane.pane_id === old.pane?.paneId && pane.terminal_id === old.pane?.terminalId);
+  const scoped = pane !== undefined && pane === scopedPane;
+  if (self && matches.length > 1 && env.paneId !== pane?.pane_id) return yield* input("duplicate session: this unbound pane must /fork before restarting the row");
+  if (!pane) return yield* input(matches.length > 1 ? "restart refused: no unique live pane proves the catalog session; duplicate sessions must /fork" : old.state === "closed"
+    ? "restart refused: no live pane proves the closed row's recorded session; supply pane and session to restart the live Pi, adopt it first, or restore the saved session if no Pi is live"
+    : "restart refused: no live pane or worker scope proves the catalog session; inspect the row's pane and session before retrying");
+  const holder = adoptionHolder(project, old, pane);
+  if (holder) return yield* input(`restart refused: pane ${pane.pane_id} is bound to ${holder.name}`);
   const sleeping = overrides.sleepMinutes !== undefined;
   if (sleeping) {
     if (matches.length !== 1) return yield* input("sleep refused: desk has duplicate live panes");
@@ -3102,10 +3083,11 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   }
   const oldPane = adoptionBinding(old, pane);
   // Herdr's live journal is authoritative even when its filename moved.
-  old = { ...old, sessionFile: pane.agent_session!.value };
-  const state = yield* stepAgent(old.name, old.state, { type: "RESTARTED" });
+  old = { ...old, sessionFile: scoped ? old.sessionFile : pane.agent_session!.value };
+  const state = yield* stepAgent(old.name, old.state, { type: old.state === "closed" ? "REBIND" : "RESTARTED" });
   const remote = old.machine !== "local";
   const machine = remote ? yield* machineConfig(old.machine) : null;
+  const wrap = machine ? wrapForName(machine.wrap, old.name) : yield* localWorkerWrap(old);
   const launchProject = machine ? { ...project, musterExtension: machine.musterExtension, deskExtension: project.deskExtension ? mapPath(project.deskExtension, machine) : null } : project;
   // Tin-Tin, 2026-10-20: restart took extensions and env and dropped them without a word. Both join the row's own.
   // The role policy is read again, so clearing it and restarting rolls a Lean Loadout back.
@@ -3119,6 +3101,7 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   const selected = yield* sessionRestore(requested, old.sessionFile, project, old.role, (yield* loadRoster).roster, {
     ...(overrides.model !== undefined ? { model: overrides.model } : {}), ...(overrides.thinking !== undefined ? { thinking: overrides.thinking } : {}) }, remote);
   const notes = [...selected.notes];
+  if (scoped) notes.push(`restart source proven by worker scope and pane binding: ${pane.pane_id}/${pane.terminal_id}`);
   const modelNote = yield* checkRunnableModel(selected.profile.model, old.cwd, { tokens: selected.live.contextTokens });
   if (modelNote) notes.push(modelNote);
   if (machine && old.clone) {
@@ -3151,7 +3134,7 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   const profile = extensionsFor(launchProject, row);
   // provisional → proven → rebound → activated. Failed provisional forks never
   // acquire the identity lease. Network work is submitted only after activation.
-  const environment: Record<string, string> = { ...agentEnv(project, row), ...(machine?.env ?? {}), ...(machine ? { MUSTER_MACHINE: old.machine, MUSTER_PROJECT_SLUG: project.slug, ...remoteCommsEnvironment(project, machine), MUSTER_REMOTE_ROW: JSON.stringify(row) } : {}) };
+  const environment: Record<string, string> = { ...agentEnv(project, row), ...(machine?.env ?? {}), ...(machine ? { MUSTER_MACHINE: old.machine, MUSTER_PROJECT_SLUG: project.slug, ...remoteCommsEnvironment(project, machine), MUSTER_REMOTE_ROW: JSON.stringify(row) } : wrap.length ? localScopeEnv(project, row) : {}) };
   if (sleeping) {
     const refusal = deskWakeConfigRefusal(row, env);
     if (refusal) return yield* input(sleepWakeRefusal(refusal));
@@ -3230,9 +3213,7 @@ try {
   environment.MUSTER_RESTART_GATE = gate;
   const argv = buildArgv({ kind: "fork", sessionId: row.sessionId, sessionFile: null, parentSessionFile: forkSource, profile: forkProfile, musterExtension: launchProject.musterExtension, prompt });
   const receipt = env.createId();
-  const wrap = machine?.wrap.map(arg => arg.replaceAll("{name}", old.name)) ?? [];
   const spawnEnv = row.sleep ? { ...environment, [DRAIN_ENV]: String(row.sleep.minutes) } : environment;
-  const script = yield* writeLaunchFile(launchDir, `#!/bin/sh\nset -e\n${shellPrelude(old.cwd, spawnEnv, environment.PATH === undefined ? bin : undefined)}${piReceiptSuffix(receipt)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")}`);
   // A desk replacement is also a split in its own tab, never a fresh desk tab.
   // The root binding transfers with the row so closing the old root cannot strand the lane.
   let phase: "provisional" | "rebound" = "provisional";
@@ -3240,6 +3221,9 @@ try {
     paneSplit(pane.pane_id, "right", old.cwd),
     fresh => Effect.gen(function* () {
       const binding: PaneBinding = { paneId: fresh.pane_id, terminalId: fresh.terminal_id, tabId: fresh.tab_id, openedByMuster: true };
+      if (machine) spawnEnv.MUSTER_REMOTE_ROW = JSON.stringify({ ...row, pane: binding });
+      else if (wrap.length) Object.assign(spawnEnv, localScopeEnv(project, { ...row, pane: binding }));
+      const script = yield* writeLaunchFile(launchDir, `#!/bin/sh\nset -e\n${shellPrelude(old.cwd, spawnEnv, environment.PATH === undefined ? bin : undefined)}${piReceiptSuffix(receipt)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")}`);
       yield* guardLaunchShell(binding.paneId, sleeping ? binding.terminalId : undefined);
       yield* paneRun(binding.paneId, `exec sh ${shellQuote(script)}`);
       const wait = yield* waitForSession(binding.paneId, null, remote ? undefined : () => findSessionFile(row.cwd, row.sessionId, env.home), `exec sh ${shellQuote(script)}`);
@@ -3268,13 +3252,15 @@ try {
       row = { ...row, state, sessionId: id, sessionFile: wait.sessionFile, pane: binding, restarts: old.restarts + 1, delivery: "proven", updatedAt: iso(env),
         events: [...(row.events ?? []), { type: "RESTARTED", at: iso(env), detail: `${old.sessionId} -> ${id} onto ${sha}${distilled.detail ? `; ${distilled.detail}` : ""}` },
           ...(sleeping ? [{ type: "SLEEP", at: iso(env), detail: `drain window ${row.sleep?.minutes} min; opted in by ${env.sessionId}` }] : [])],
-        restore: { cwd: old.cwd, argv: buildArgv({ kind: "restore", sessionId: id, sessionFile: wait.sessionFile, parentSessionFile: null, profile, musterExtension: launchProject.musterExtension }), env: withoutSuccession(environment) } };
+        restore: { cwd: old.cwd, argv: [...(!machine && wrap.length ? [...wrap, "pi"] : []), ...buildArgv({ kind: "restore", sessionId: id, sessionFile: wait.sessionFile, parentSessionFile: null, profile, musterExtension: launchProject.musterExtension })], env: withoutSuccession({ ...environment, ...(!machine && wrap.length ? localScopeEnv(project, { ...row, sessionId: id, pane: binding }) : {}) }) } };
       const stillOld = yield* locatePane(oldPane);
-      if (!stillOld || !paneProvesSession(stillOld, old)) return yield* input("old Pi changed during restart; rebind refused");
+      if (!stillOld || !(paneProvesSession(stillOld, old) || (scoped && (yield* scopeProvesRestart(project, old, stillOld))))) return yield* input("old Pi changed during restart; rebind refused");
       row = yield* mutate(dir, current => Effect.gen(function* () {
         const latest = yield* findRow(current, old.name);
-        if (latest.sessionId !== old.sessionId || latest.sessionFile !== recorded.sessionFile || latest.owner !== old.owner || latest.state !== old.state || latest.pane?.terminalId !== recorded.pane?.terminalId) return yield* input("row changed during restart; old agent untouched, retry");
-        if (!self) yield* requireOwner(latest, env.sessionId, takeover, project.slug, false);
+        if (latest.sessionId !== recorded.sessionId || latest.sessionFile !== recorded.sessionFile || latest.owner !== old.owner || latest.state !== old.state || latest.machine !== recorded.machine || latest.cwd !== recorded.cwd || latest.pane?.terminalId !== recorded.pane?.terminalId) return yield* input("row changed during restart; old agent untouched, retry");
+        if (!self || recorded.state === "closed") yield* requireOwner(latest, env.sessionId, takeover, project.slug, false);
+        const sourceHolder = adoptionHolder(current, latest, stillOld);
+        if (sourceHolder || current.agents.some(other => other.name !== old.name && other.state !== "closed" && other.sessionId === old.sessionId)) return yield* input("restart source was bound to another row; rebind refused");
         if (sleeping) yield* requireSleepEligible(current, latest, stillOld, environment.HOME);
         yield* guardPaneBinding(current, latest, binding);
         const next = withRow(current, row);
@@ -3812,7 +3798,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       const row = yield* findRow(project, name);
       if (params.sleepMinutes !== undefined && params.takeover && row.owner !== env.sessionId && process.env.MUSTER_SWITCHBOARD !== "1" && (yield* liveSelfName) !== "switchboard") return yield* input("sleep takeover is reserved for Switchboard");
       if (params.sleepMinutes !== undefined && machine !== "local") return yield* input("sleep must run against the desk's local catalog on its own host");
-      const restart = restartByFork(dir, project, row, { model: params.model, thinking: params.thinking, extensions: params.extensions, env: params.env, compactAt: params.compactAt, noSkills: params.noSkills, sleepMinutes: params.sleepMinutes, ...(params.takeover ? { takeover: { reason: reason! } } : {}) });
+      const restart = restartByFork(dir, project, row, { model: params.model, thinking: params.thinking, extensions: params.extensions, env: params.env, compactAt: params.compactAt, noSkills: params.noSkills, sleepMinutes: params.sleepMinutes, pane: params.pane, session: params.session, ...(params.takeover ? { takeover: { reason: reason! } } : {}) });
       return machine === "local" ? yield* restart : yield* onRemote(machine, yield* machineConfig(machine), restart);
     }
     if (params.action === "adopt") {
@@ -4087,8 +4073,9 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       musterExtension: project.musterExtension,
       ...message,
     });
+    const wrap = yield* localWorkerWrap(row);
     const succeeds = kind === "restore" ? resumeSuccession(row.sessionFile) : null;
-    const agentEnvironment: Record<string, string> = { ...agentEnv(project, row), ...(succeeds ? { RATKING_SUCCEEDS: succeeds } : {}) };
+    const agentEnvironment: Record<string, string> = { ...agentEnv(project, row), ...(wrap.length ? localScopeEnv(project, row) : {}), ...(succeeds ? { RATKING_SUCCEEDS: succeeds } : {}) };
     if (wake) {
       const refusal = deskWakeConfigRefusal(row, env);
       if (refusal) return yield* new WakeRestoreStop({ result: "refused", message: refusal });
@@ -4142,8 +4129,9 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       return [{ ...current, agents }, binding] as const;
     })).pipe(Effect.tapError(failLaunch));
     const launched = yield* Effect.gen(function* () {
+      if (wrap.length) Object.assign(agentEnvironment, localScopeEnv(project, { ...row, pane: binding }));
       const spawnEnv = wake && row.sleep ? { ...agentEnvironment, [DRAIN_ENV]: String(row.sleep.minutes) } : agentEnvironment;
-      const script = yield* writeLaunchFile(join(env.home, ".pi/agent"), `#!/bin/sh\nset -e\n${shellPrelude(row.cwd, spawnEnv, pathPrepend)}${piReceiptSuffix(piReceiptId)}\nexec ${["pi", ...argv].map(shellQuote).join(" ")}`);
+      const script = yield* writeLaunchFile(join(env.home, ".pi/agent"), `#!/bin/sh\nset -e\n${shellPrelude(row.cwd, spawnEnv, pathPrepend)}${piReceiptSuffix(piReceiptId)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")}`);
       if (wake && wakeSnapshot) {
         const checked = yield* inspectWakeRestore(project, wakeSnapshot);
         if ((checked.shell?.terminal_id ?? null) !== (wakeShell?.terminal_id ?? null)) return yield* boundWakeUncertain();
@@ -4195,15 +4183,15 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     const liveRestore = yield* sessionRestore(launchProfile, launched.sessionFile, project, row.role, roster, params.action === "restore" ? params : {});
     const restore = {
       cwd: row.cwd,
-      argv: buildArgv({
+      argv: [...(wrap.length ? [...wrap, "pi"] : []), ...buildArgv({
         kind: "restore",
         sessionId: actualId ?? row.sessionId,
         sessionFile: launched.sessionFile,
         parentSessionFile: null,
         profile: liveRestore.profile,
         musterExtension: project.musterExtension,
-      }),
-      env: withoutSuccession(agentEnvironment),
+      })],
+      env: withoutSuccession({ ...agentEnvironment, ...(wrap.length ? localScopeEnv(project, { ...row, sessionId: actualId ?? row.sessionId, pane: launched.binding }) : {}) }),
     };
     let running = yield* patchRow(dir, row.name, row.state, launched.pending ? [] : [{ type: "STARTED" }], {
       ...(launched.pending ? { delivery: "none" as const } : {}),
@@ -4594,8 +4582,9 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
       const watches = yield* liveRowWatches(row);
       if (watches?.length) return yield* new InputError({ message: `agent_close refused: ${row.name} has ${watches.length} pi-until watch(es) armed: ${watches.join("; ")}. A watch dies with its pane. Let them finish, have the row cancel them, or close with dropWatches: true; nothing was closed` });
     }
+    const localWrap = row.machine === "local" ? yield* localWorkerWrap(row).pipe(Effect.orElseSucceed(() => [])) : [];
     if (row.state === "closed") {
-      const scope = row.machine !== "local" ? [yield* stopRemoteScope(project, row)] : [];
+      const scope = yield* stopWorkerScope(project, row, localWrap);
       const retirement = yield* retireClone(dir, row, params.force === true, params.takeover);
       const latest = (yield* load(dir)).agents.find(agent => agent.name === row.name)!;
       return { row: latest, restore: latest.restore ?? { cwd: row.cwd, argv: [], env: {} }, cloneError: retirement.cloneError, notes: [...scope, ...retirement.notes, ...(retirement.cloneError ? [retirement.cloneError] : [])] };
@@ -4613,10 +4602,10 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
     const selected = yield* sessionRestore(extensionsFor(project, row), sessionFile, project, row.role, (yield* loadRoster).roster);
     notes.push(...selected.notes);
     const profile = selected.profile;
-    const restore = {
+    const restore: RestoreCommand = {
       cwd: row.cwd,
-      argv: buildArgv({ kind: "restore", sessionId: row.sessionId, sessionFile, parentSessionFile: null, profile, musterExtension: project.musterExtension }),
-      env: agentEnv(project, row),
+      argv: [...(localWrap.length ? [...localWrap, "pi"] : []), ...buildArgv({ kind: "restore", sessionId: row.sessionId, sessionFile, parentSessionFile: null, profile, musterExtension: project.musterExtension })],
+      env: { ...agentEnv(project, row), ...(localWrap.length ? localScopeEnv(project, row) : {}) },
     };
     {
       yield* stepAgent(row.name, row.state, { type: "CLOSE" });
@@ -4656,6 +4645,7 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
       return [withRow(current, next), next] as const;
     }));
 
+    notes.push(...yield* stopWorkerScope(project, row, localWrap));
     const retirement = yield* retireClone(dir, closed, params.force === true, params.takeover);
     notes.push(...retirement.notes);
     if (retirement.cloneError) notes.push(retirement.cloneError);

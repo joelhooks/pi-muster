@@ -146,6 +146,17 @@ export function agentEnv(project: Project, row: AgentRow): Record<string, string
   };
 }
 
+/** The local wrapper stamps the scope from this identity; no remote process mode or row profile is needed. */
+export function localScopeEnv(project: Project, row: Pick<AgentRow, "name" | "sessionId" | "cwd" | "machine" | "pane">) {
+  const { name, sessionId, cwd, machine, pane } = row;
+  return { MUSTER_PROJECT_SLUG: project.slug, MUSTER_REMOTE_ROW: JSON.stringify({ name, sessionId, cwd, machine, pane }) };
+}
+
+/** Legacy local receipts contain Pi flags only; wrapped receipts carry the whole invocation. */
+export function displayedRestoreArgv(machine: string, argv: readonly string[]): readonly string[] {
+  return machine === "local" && (argv.length === 0 || argv[0] === "--session" || argv[0] === "--session-id") ? ["pi", ...argv] : argv;
+}
+
 export function extensionsFor(project: Project, row: AgentRow): LaunchProfile {
   if (row.role !== "desk" || !project.deskExtension) return row.profile;
   if (row.profile.extensions.includes(project.deskExtension)) return row.profile;
