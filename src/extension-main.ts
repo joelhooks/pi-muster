@@ -825,7 +825,7 @@ export default function muster(host: ExtensionAPI) {
     name: "project_status",
     label: "Muster project status",
     description:
-      "One owner pass: reconcile catalog rows against Herdr panes (a gone pane interrupts its row; a moved pane is rebound by terminal id), type one refresh into a bridge lane stuck on prompt capture, run the silence check on session-file age at the project's policy limits (only on rows this session owns), put back a drifted space label, report each agent's cache cost, refresh the tokens and Brain board, and return a compact board. act: false observes only.",
+      "One owner pass: reconcile catalog rows against Herdr panes (a running row whose Pi disappears becomes crashed and wakes its owner once; a moved pane is rebound by terminal id), type one refresh into a bridge lane stuck on prompt capture, run the silence check on session-file age at the project's policy limits (only on rows this session owns), put back a drifted space label, report each agent's cache cost, refresh the tokens and Brain board, and return a compact board. act: false observes only.",
     promptSnippet: "project_status: reconcile, silence check, cache cost, and the board",
     parameters: Type.Object({
       project: ProjectParam,

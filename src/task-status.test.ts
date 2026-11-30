@@ -50,7 +50,7 @@ describe("pure task status", () => {
 
   it("maps every stored state explicitly", () => {
     expect(Object.keys(STORED_TASK_STATUS).sort()).toEqual([...AgentState.literals].sort());
-    expect(STORED_TASK_STATUS).toEqual({ planned: "drafted", launching: "drafted", running: "working", silent: "working", nudged: "working", restarted: "working", reported: "reported", verified: "reported", landed: "landed", interrupted: "working", asleep: null, restoring: "working", failed: "working", closed: null });
+    expect(STORED_TASK_STATUS).toEqual({ planned: "drafted", launching: "drafted", running: "working", silent: "working", nudged: "working", restarted: "working", reported: "reported", verified: "reported", landed: "landed", interrupted: "working", crashed: "working", asleep: null, restoring: "working", failed: "working", closed: null });
   });
 });
 
@@ -154,7 +154,7 @@ describe("read-only task tracer", () => {
     expect(readFileSync(projectPath(dir), "utf8")).toBe(before);
     const path = join(h.home, ".local/state/muster/task-status-trace.jsonl");
     const log = readFileSync(path, "utf8");
-    expect(log.trim().split("\n")).toHaveLength(10);
+    expect(log.trim().split("\n")).toHaveLength(11);
     await runWith(h, projectStatus(dir, { act: false }));
     expect(readFileSync(path, "utf8")).toBe(log);
     expect(statSync(path).mode & 0o777).toBe(0o600);

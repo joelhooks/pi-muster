@@ -47,7 +47,7 @@ const AGENT_BUCKETS: ReadonlyArray<readonly [string, readonly AgentState[]]> = [
   ["silent", SILENT_STATES],
   ["rpt", ["reported", "verified"]],
   ["intr", ["interrupted"]],
-  ["fail", ["failed"]],
+  ["fail", ["failed", "crashed"]],
 ];
 
 /** Desk items that still wait on Joel: a decision, approval, or block no later item resolved. */

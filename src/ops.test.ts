@@ -2113,7 +2113,7 @@ describe("project_status live adoption", () => {
 });
 
 describe("project_status", () => {
-  it("interrupts rows whose pane is gone and reports cache cost from usage", async () => {
+  it("marks vanished workers crashed and reports cache cost from usage", async () => {
     const h = harness();
     const { dir, launched } = await copiedWorker(h);
     const file = launched.row.sessionFile as string;
@@ -2130,14 +2130,14 @@ describe("project_status", () => {
     const pane = h.herdr.panes.get(launched.row.pane?.paneId as string);
     if (pane) delete pane.agent;
     const exited = await runWith(h, projectStatus(dir));
-    expect(exited.agents[0]?.state).toBe("interrupted");
-    expect(exited.agents[0]?.action).toBe("agent exited to its shell: interrupted");
+    expect(exited.agents[0]?.state).toBe("crashed");
+    expect(exited.agents[0]?.action).toContain("Pi exited; shell remains");
     // The process stays exited until the restore's launcher starts the new Pi.
     await runWith(h, agentLaunch(dir, { action: "restore", name: "probe_w" }));
     h.herdr.panes.delete(launched.row.pane?.paneId as string);
     const gone = await runWith(h, projectStatus(dir));
-    expect(gone.agents[0]?.state).toBe("interrupted");
-    expect(gone.agents[0]?.action).toBe("pane gone: interrupted");
+    expect(gone.agents[0]?.state).toBe("crashed");
+    expect(gone.agents[0]?.action).toContain("pane gone");
   });
 
   it("nudges at 30 minutes and restarts by fork at 60 once Herdr sees no turn, only for its own rows", async () => {

@@ -252,7 +252,7 @@ export function RatkingComms(options: {
         const author = options.sender();
         if (!author) return Effect.succeed<CommsDelivery>({ status: "failed", detail: "NOT DELIVERED: sender session missing (ratking)" });
         // The mailbox never wakes a reader for data or quiet mail. A queue nudge is one plain `to:` message.
-        if (delivery?.wake) return ratkingSend(options.events, options.createId, { to: name, kind: "message", body: message, summary: "Desk queue item waiting" }, options.timeoutMs);
+        if (delivery?.wake) return ratkingSend(options.events, options.createId, { to: name, kind: "message", body: message, summary: delivery.summary ?? "Desk queue item waiting" }, options.timeoutMs);
         return send({ to: name, kind: RATKING_SEND_KIND, body: JSON.stringify({ type: "message", recipient: session, author, body: message }) });
       }),
       Effect.catch(error => Effect.succeed(failed(error)))),

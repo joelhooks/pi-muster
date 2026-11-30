@@ -32,7 +32,7 @@ export function deriveTaskStatus(facts: TaskFacts): TaskStatus {
 export const STORED_TASK_STATUS: Readonly<Record<AgentRow["state"], TaskStatus | null>> = {
   planned: "drafted", launching: "drafted", running: "working", silent: "working",
   nudged: "working", restarted: "working", reported: "reported", verified: "reported",
-  landed: "landed", interrupted: "working", asleep: null, restoring: "working", failed: "working", closed: null,
+  landed: "landed", interrupted: "working", crashed: "working", asleep: null, restoring: "working", failed: "working", closed: null,
 };
 
 export interface TaskTrace {

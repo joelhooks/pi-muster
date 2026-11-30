@@ -123,7 +123,7 @@ it("does not treat a crash as sleep, even in sleep mode", async () => {
   await f.state("running");
   f.h.herdr.panes.delete(f.row.pane!.paneId);
   const status = await f.run(projectStatus(f.dir));
-  expect(status.agents[0]).toMatchObject({ state: "interrupted", action: "pane gone: interrupted" });
+  expect(status.agents[0]).toMatchObject({ state: "crashed", action: expect.stringContaining("pane gone") });
   expect((await f.current()).sleep).toBeUndefined();
 });
 
@@ -404,7 +404,7 @@ it.each(["pane", "lease"])("reconciles a manual resume from a live %s without la
   expect(f.h.herdr.launcherScripts).toHaveLength(1);
   if (source === "lease") {
     f.setLease(null);
-    expect((await status()).agents[0]).toMatchObject({ state: "interrupted", action: "pane gone: interrupted" });
+    expect((await status()).agents[0]).toMatchObject({ state: "crashed", action: expect.stringContaining("pane gone") });
   }
 });
 

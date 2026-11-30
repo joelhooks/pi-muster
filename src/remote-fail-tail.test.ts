@@ -110,14 +110,19 @@ describe("remote launch failure evidence", () => {
     expect((await s.row()).events?.find(event => event.type === "LAUNCH_FAILED")?.detail).not.toContain("old evidence");
   });
 
-  it("keeps a slow healthy launch ready and normal pane loss interrupted", async () => {
-    const s = await setup({ readyAfterWaits: 2, paneTail: "Creating a new session..." });
+  it("keeps a slow healthy launch ready, then reads crash evidence on the remote worker host", async () => {
+    const probeHome = harness().home;
+    const s = await setup({ readyAfterWaits: 2, paneTail: "Creating a new session...", env: { PI_CODING_AGENT_DIR: probeHome } });
     const launched = await s.launch(); expect(launched.row.state).toBe("running");
     expect(s.readinessWaits()).toBe(2);
     expect(launched.row.events?.some(event => event.type === "LAUNCH_FAILED")).not.toBe(true);
     expect(s.command()).toMatch(/^exec sh '/);
+    writeFileSync(join(probeHome, "crashes.json"), JSON.stringify([{ timestamp: s.h.now.toISOString(), kind: "fatal_error", sessionFile: launched.row.sessionFile }]));
     s.remote.panes.delete(launched.row.pane!.paneId);
-    await s.run(projectStatus(s.dir, { act: true })); expect((await s.row()).state).toBe("interrupted");
+    await s.run(projectStatus(s.dir, { act: true }));
+    expect(await s.row()).toMatchObject({ state: "crashed", pane: null, events: expect.arrayContaining([
+      expect.objectContaining({ type: "CRASH", detail: expect.stringContaining("Pi crash log matched (fatal_error)") }),
+    ]) });
   });
 
   // Barnum and KITT, 2026-10-20: a start still pending after its budget is a delay, not a failure.

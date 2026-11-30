@@ -71,13 +71,14 @@ import { DEFAULT_GENERATED, isGenerated, isTranscriptPath, transcriptRescueScrip
 
 import { localWakeRefusal, savedMachines, remotePullReceipt, sidecarRoots, sidecarRootsScript, cleanupRemoteBrief, cloneUrl, transferredBriefSource, decodeRemoteNote, defaultCloneMachine, machineConfig, mapPath, mapWorkerPath, onRemote, prerequisites, readyForRemoteLaunch, remoteNode, sshProc, syncRemoteBrief, withMachineLaunchLock, launchReservationKey, liveLaunchReservations, reserveLaunch } from "./remote.ts";
 import { DEFAULT_GATE_TIMEOUT_MIN, placeAgent, codemodeNote, laneLaunchPolicy, badToolNames, decodeCallsignClaim, decodeCallsignRelease, decodeToolLoadout, withRoleLaunch } from "./domain.ts";
-import { decodeAgentRow, decodeRemotePacket, decodeAgentLaunchRequest, decodeLaunchJob, decodeLaunchJobId, decodeWakeIdentity } from "./domain.ts";
+import { decodeAgentRow, decodeRemotePacket, decodeAgentLaunchRequest, decodeLaunchJob, decodeLaunchJobId, decodeWakeIdentity, decodeCrashFiles } from "./domain.ts";
 import { remoteCommsEnvironment } from "./comms.ts";
 import { OWNER_ALIASES, ownerName, ownerSelfName, registeredCatalogs, subscribedSwitchboards } from "./comms-ratking.ts";
 import { type LaunchMailResult, launchOwnerRatkingName, ratkingCliPath, sendLaunchMail } from "./launch-mail.ts";
 import { BOT_EMAIL, BOT_NAME, Comms, MusterEnv, Proc, git, must, type ProcShape } from "./runtime.ts";
 import { CACHE_TTL_MS, readSessionCost, sessionMtimeMs } from "./session-file.ts";
 import type { SessionCost } from "./session-file.ts";
+import { CRASH_FILES_SCRIPT, crashLogMatch, lastSessionEntry, localCrashFiles } from "./pane-crash.ts";
 import { nudgeSwitchboards } from "./switchboard-ops.ts";
 import { deliverOwnerItem } from "./owner-queue.ts";
 import { probeOrder, reusableJudgment, watchdogHead, remoteWatchdogScript, artifactMtime, judgeProgress, previousJudgment, progressFlags, sessionProgress, watchdogFingerprint, watchdogLimits, watchdogTail, workingRow, type WatchdogJudge } from "./watchdog.ts";
@@ -1401,13 +1402,48 @@ const findReadoption = (project: Project, row: AgentRow) => Effect.gen(function*
   return matches.length === 1 ? matches[0] : undefined;
 });
 
+const restoreCrashed = (dir: string, row: AgentRow) => `agent_launch ${JSON.stringify({ project: dir, action: "restore", name: row.name })}`;
+const crashAction = (dir: string, row: AgentRow) => row.state === "crashed"
+  ? `${row.events?.filter(event => event.type === "CRASH").at(-1)?.detail ?? "crashed"}; restore: ${restoreCrashed(dir, row)}` : null;
+
+/** Both passes observe Herdr; neither sends input nor closes a pane to declare a crash. */
+const observeCrash = (dir: string, row: AgentRow, pane: PaneInfo | null | undefined, act: boolean) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const agentDir = row.restore?.env.PI_CODING_AGENT_DIR || row.profile.env.PI_CODING_AGENT_DIR;
+  const files = row.machine === "local" ? localCrashFiles(env.home, row.sessionFile, agentDir)
+    : yield* must("node", ["--input-type=module", "-e", CRASH_FILES_SCRIPT, row.sessionFile ?? "", agentDir ?? ""], { cwd: "/", timeoutMs: 5_000 }).pipe(
+      Effect.flatMap(text => decodeJsonWith(decodeCrashFiles, text)), Effect.orElseSucceed(() => ({ log: "", journal: "" })));
+  const log = crashLogMatch(files.log, row);
+  const cause = pane ? "Pi exited; shell remains" : "pane gone";
+  const detail = `${cause}${log ? `; Pi crash log matched (${log.kind})` : ""}; last session entry: ${lastSessionEntry(files.journal)}`;
+  if (!act) return { row, action: `crash detected (preview; act: false): ${detail}; restore: ${restoreCrashed(dir, row)}` };
+  // The catalog transaction is the claim: only its winner may mail. Never replay an uncertain send.
+  const claim = yield* mutate<{ row: AgentRow; won: boolean }, IllegalTransition | NotFound, never>(dir, project => Effect.gen(function* () {
+    const latest = yield* findRow(project, row.name);
+    if (latest.state !== row.state || latest.sessionId !== row.sessionId || latest.sessionFile !== row.sessionFile ||
+        latest.updatedAt !== row.updatedAt || latest.owner !== row.owner || latest.machine !== row.machine ||
+        latest.pane?.terminalId !== row.pane?.terminalId) return [project, { row: latest, won: false }] as const;
+    const at = iso(env);
+    const next: AgentRow = { ...withoutSleep(latest), state: yield* stepAgent(row.name, row.state, { type: "CRASH" }),
+      pane: pane && latest.pane ? { ...latest.pane, paneId: pane.pane_id, tabId: pane.tab_id } : null,
+      events: [...(latest.events ?? []), { type: "CRASH", at, detail }], updatedAt: at };
+    return [withRow(project, next), { row: next, won: true }] as const;
+  }));
+  const action = crashAction(dir, claim.row);
+  if (!claim.won) return { row: claim.row, action };
+  const comms = yield* Comms;
+  const title = `${row.name} crashed`;
+  const delivery = yield* comms.send(row.owner, `${title}\n${detail}\nRestore: ${restoreCrashed(dir, row)}`, { wake: true, summary: title });
+  return { row: claim.row, action: `${action}${delivery.status === "delivered" || delivery.status === "accepted" ? "" : `; wake not confirmed (${delivery.status}; see Rat King)`}` };
+});
+
 const remoteStatusRow = (dir: string, project: Project, row: AgentRow, act: boolean, mtimes: Map<string, number | null>) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const machine = yield* machineConfig(row.machine);
   return yield* onRemote(row.machine, machine, Effect.gen(function* () {
     let pane = row.pane ? yield* locatePane(row.pane) : null;
     let current = row;
-    let action: string | null = null;
+    let action = crashAction(dir, row);
     const mine = row.owner === env.sessionId;
     const rebinding = yield* findRebinding(project, row, pane);
     const reAdoption = rebinding.kind === "none" && act && mine && READOPT_STATES.includes(row.state) ? yield* findReadoption(project, row) : undefined;
@@ -1421,11 +1457,13 @@ const remoteStatusRow = (dir: string, project: Project, row: AgentRow, act: bool
       current = yield* readoptRow(dir, row, reAdoption.pane, reAdoption.session);
       pane = reAdoption.pane;
       action = `re-adopted ${pane.pane_id}`;
+    } else if (row.pane && workingRow(row) && (!pane || !pane.agent)) {
+      ({ row: current, action } = yield* observeCrash(dir, row, pane, act));
     } else if (act && !pane && row.pane && PROCESS_STATES.includes(row.state) && !(yield* paneList()).some(candidate => paneProvesSession(candidate, row))) {
       current = yield* patchRow(dir, row.name, row.state, [{ type: "PANE_GONE" }], { pane: null }); action = "remote pane gone: interrupted";
     } else if (act && mine && pane && !pane.agent && PROCESS_STATES.includes(row.state)) {
       current = yield* patchRow(dir, row.name, row.state, [{ type: "PANE_GONE" }]); action = "remote agent exited: interrupted";
-    } else if (pane && row.pane && row.state !== "interrupted") {
+    } else if (pane && row.pane && row.state !== "interrupted" && row.state !== "crashed") {
       const file = pane.agent_session?.kind === "path" ? pane.agent_session.value : null;
       const matches = file !== null && (file === row.sessionFile || file.endsWith(`_${row.sessionId}.jsonl`));
       const failedModel = row.state === "failed" && row.events?.some(event => event.type === "MODEL_ERROR");
@@ -1437,7 +1475,7 @@ const remoteStatusRow = (dir: string, project: Project, row: AgentRow, act: bool
     }
     const mtime = current.sessionFile ? mtimes.get(`${row.machine}:${current.sessionFile}`) ?? null : null;
     const silent = mtime === null ? null : Math.max(0, env.now().getTime() - mtime);
-    if (rebinding.kind === "none" && !reAdoption && pane && silent !== null && ["running", "silent", "nudged", "restarted"].includes(current.state)) {
+    if (rebinding.kind === "none" && !reAdoption && (!row.pane || pane?.agent) && pane && silent !== null && ["running", "silent", "nudged", "restarted"].includes(current.state)) {
       const decision = silenceDecision(current.state, silent, silenceLimits(project.policy), pane.agent_status);
       if (decision.action === "alarm") action = `${silenceAlarm(silent)} (${row.machine})`;
       else if (decision.action !== "none") {
@@ -2704,7 +2742,7 @@ const rowHostsPi = (row: AgentRow | undefined) => !row?.pane ? Effect.succeed(fa
 const sharesPane = (binding: PaneBinding, other: PaneBinding | null) =>
   other !== null && (other.paneId === binding.paneId || other.terminalId === binding.terminalId);
 
-const blocksPane = (row: AgentRow) => !["failed", "interrupted", "closed"].includes(row.state);
+const blocksPane = (row: AgentRow) => !["failed", "interrupted", "crashed", "closed"].includes(row.state);
 
 const guardPaneBinding = (project: Project, row: AgentRow, binding: PaneBinding) => {
   const holder = project.agents.find((other) => other.machine === row.machine && other.name !== row.name && blocksPane(other) && sharesPane(binding, other.pane));
@@ -5937,7 +5975,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         const direct = byId.get(row.pane.paneId);
         pane = direct && direct.terminal_id === row.pane.terminalId ? direct : byTerminal.get(row.pane.terminalId);
       }
-      let action: string | null = null;
+      let action = crashAction(dir, row);
       let current = row;
       const idleLive = pane && pane.agent_status !== "working" && ["running", "silent", "nudged", "restarted"].includes(row.state);
       const issue = idleLive && pane ? modelOutputIssue(yield* paneRead(pane.pane_id, 20).pipe(Effect.orElseSucceed(() => ""))) : null;
@@ -5957,6 +5995,8 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         current = yield* readoptRow(dir, row, reAdoption.pane, reAdoption.session);
         pane = reAdoption.pane;
         action = `re-adopted ${pane.pane_id}`;
+      } else if (row.pane && workingRow(row) && (!pane || !pane.agent) && !panes.some(candidate => paneProvesSession(candidate, row))) {
+        ({ row: current, action } = yield* observeCrash(dir, row, pane, act));
       } else if (act && row.pane && !pane && !panes.some(candidate => paneProvesSession(candidate, row))) {
         current = yield* patchRow(dir, row.name, row.state, PROCESS_STATES.includes(row.state) ? [{ type: "PANE_GONE" }] : [], { pane: null });
         if (PROCESS_STATES.includes(row.state)) action = "pane gone: interrupted";
@@ -5998,20 +6038,15 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
             }
           }
         }
-      } else if (act && row.owner === env.sessionId && pane && !pane.agent && PROCESS_STATES.includes(row.state) && row.state !== "restoring") {
-        current = yield* patchRow(dir, row.name, row.state, [{ type: "PANE_GONE" }], { pane: { ...(row.pane as PaneBinding), paneId: pane.pane_id } }).pipe(
-          Effect.catch(() => Effect.succeed(row)),
-        );
-        action = "agent exited to its shell: interrupted";
       } else if (act && row.owner === env.sessionId && row.pane && pane && pane.pane_id !== row.pane.paneId) {
         current = yield* patchRow(dir, row.name, row.state, [], { pane: { ...row.pane, paneId: pane.pane_id, tabId: pane.tab_id } }).pipe(
           Effect.catch(() => Effect.succeed(row)),
         );
         action = `rebound moved pane to ${pane.pane_id}`;
       }
-      if (rebinding.kind === "none" && !reAdoption && !modelError && issue?.severity === "warning") action = `model warning: ${issue.line}`;
+      if (pane?.agent && rebinding.kind === "none" && !reAdoption && !modelError && issue?.severity === "warning") action = `model warning: ${issue.line}`;
       const herdrFile = pane?.agent_session?.kind === "path" ? pane.agent_session.value : null;
-      if (act && row.owner === env.sessionId && !adoptionCandidate && herdrFile && herdrFile !== current.sessionFile) {
+      if (act && row.owner === env.sessionId && current.state !== "crashed" && !adoptionCandidate && herdrFile && herdrFile !== current.sessionFile) {
         current = yield* patchRow(dir, row.name, current.state, [], {
           sessionFile: herdrFile,
           sessionId: sessionIdFromFile(herdrFile) ?? current.sessionId,
@@ -6023,7 +6058,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
       let cost = file && existsSync(file) ? yield* Effect.promise(() => readSessionCost(file, CAPTURE_REFRESH_MARK)) : null;
       // Adoption only records evidence; do not nudge, restart, or refresh the
       // live agent in the same pass, even if its session file looks stale.
-      const working = !modelError && !adoptionCandidate && ["running", "silent", "nudged", "restarted"].includes(current.state);
+      const working = !modelError && !adoptionCandidate && (!row.pane || !!pane?.agent) && workingRow(current);
 
       // A bridge lane whose wake failed prompt capture stays dead until someone
       // types to it: timer and intercom wakes skip the hook that records a prompt.
