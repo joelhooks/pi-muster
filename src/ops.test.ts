@@ -62,7 +62,7 @@ const open = (h: Harness, dir: string) =>
       sidebar: true,
       ephemeral: true,
       cadenceMinutes: 15,
-      musterExtension: "/muster",
+      musterExtension: h.root,
       deskExtension: null,
     }),
   );
@@ -93,12 +93,12 @@ async function copiedWorker(h: Harness) {
   return { dir, launched: { row }, clone: row.cwd };
 }
 
-/** Route the fake /muster install git probe to the fixture, not to real fleet code. */
+/** Route the fixture's Muster install git probe to the project repo. */
 function restartCode(h: Harness, dir: string) {
   // These rows are silent mid-turn (hung), not idle and waiting.
   h.herdr.agentStatus = "working";
   const run = h.proc.run;
-  h.proc = { run: (command, args, options) => run(command, args, command === "git" && options.cwd === "/muster" ? { ...options, cwd: dir } : options) };
+  h.proc = { run: (command, args, options) => run(command, args, command === "git" && options.cwd === h.root ? { ...options, cwd: dir } : options) };
 }
 
 function commitInClone(clone: string, file = "work.txt") {
@@ -1200,7 +1200,7 @@ describe("a lane from launch to close", () => {
     expect(launched.row.sessionFile).toMatch(/_probe_w-20260929T060000\.jsonl$/);
     expect(launched.row.pane?.openedByMuster).toBe(true);
     expect(launched.argv.filter((arg) => FORBIDDEN_FLAGS.includes(arg))).toEqual([]);
-    expect(launched.argv).toEqual(expect.arrayContaining(["-ns", "--compact-at", "200000", "--approve", "-e", "/muster"]));
+    expect(launched.argv).toEqual(expect.arrayContaining(["-ns", "--compact-at", "200000", "--approve", "-e", h.root]));
     const script = h.herdr.launcherScripts[0]!;
     expect(script).toContain(`cd '${clone}'`);
     expect(script).toContain("export MUSTER_AGENT='probe_w'");

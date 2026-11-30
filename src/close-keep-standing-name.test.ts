@@ -12,7 +12,7 @@ async function setup(refuse = false) {
   const log = join(h.root, "mailbox-args");
   mkdirSync(join(shim, ".."), { recursive: true });
   writeFileSync(shim, `printf '%s\\n' "$*" >> "${log}"\ncase "$*" in\n"role list --json") echo '{"roles":[{"name":"probe","target":"probe/desk","role":"r"}]}' ;;\nretire*) ${refuse ? 'echo "CliError: LeaseLive: probe/boss"; exit 1' : "exit 0"} ;;\nesac\nexit 0\n`);
-  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: "/m", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "probe" }));
   await runWith(h, laneOpen(dir, { slug: "other", label: "other", goal: "other" }));
   const args = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];

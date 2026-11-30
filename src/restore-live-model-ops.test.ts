@@ -1,4 +1,4 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
@@ -106,13 +106,16 @@ it("status adoption rebuilds switched restore argv", async () => {
 it("a local restore applies and saves profile overrides, so a row can move onto slim", async () => {
   const { h, dir } = await setup();
   const prompt = join(dir, "ea.md");
+  writeFileSync(prompt, "A system prompt for this test.\n");
   await runWith(h, agentClose(dir, { name: "worker" }));
-  const restored = await runWith(h, agentLaunch(dir, { action: "restore", name: "worker", slim: true, noSkills: true, extensions: ["/ext/bridge.ts", "/ext/ratking.ts", "/h/.pi/agent/extensions/herdr-agent-state.ts"], appendSystemPrompt: [prompt] }));
-  expect(restored.argv).toEqual(expect.arrayContaining(["-ne", "-nc", "-ns", "-e", "/ext/bridge.ts", "/ext/ratking.ts", "--append-system-prompt"]));
+  const extensions = ["bridge.ts", "ratking.ts", "herdr-agent-state.ts"].map(file => join(dir, file));
+  for (const file of extensions) writeFileSync(file, "");
+  const restored = await runWith(h, agentLaunch(dir, { action: "restore", name: "worker", slim: true, noSkills: true, extensions, appendSystemPrompt: [prompt] }));
+  expect(restored.argv).toEqual(expect.arrayContaining(["-ne", "-nc", "-ns", "-e", ...extensions, "--append-system-prompt"]));
   expect(restored.argv).not.toContain("--skill");
   expect(restored.argv).not.toContain("--compact-at");
   const saved = (await runWith(h, load(dir))).agents.find(row => row.name === "worker")!.profile;
-  expect(saved).toMatchObject({ slim: true, noSkills: true, skills: [], extensions: ["/ext/bridge.ts", "/ext/ratking.ts", "/h/.pi/agent/extensions/herdr-agent-state.ts"], appendSystemPrompt: [prompt] });
+  expect(saved).toMatchObject({ slim: true, noSkills: true, skills: [], extensions, appendSystemPrompt: [prompt] });
 });
 it("refuses a slim restore without herdr's integration, before starting Pi", async () => {
   const { h, dir } = await setup();

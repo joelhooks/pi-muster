@@ -164,7 +164,7 @@ describe("bounded registered results", () => {
     try {
       const h = harness();
       const dir = makeRepo(join(h.root, "large"));
-      await runWith(h, ops.projectOpen({ dir, slug: "large", outcome: "size regression", reviewTrigger: "weekly", nextAction: "measure", criticalPath: [], space: "w1", sidebar: true, ephemeral: true, cadenceMinutes: 15, musterExtension: "/muster", deskExtension: null }));
+      await runWith(h, ops.projectOpen({ dir, slug: "large", outcome: "size regression", reviewTrigger: "weekly", nextAction: "measure", criticalPath: [], space: "w1", sidebar: true, ephemeral: true, cadenceMinutes: 15, musterExtension: dir, deskExtension: null }));
       await runWith(h, ops.laneOpen(dir, { slug: "seed", label: "Seed", goal: "size regression" }));
       const brief = join(dir, "brief.md");
       writeFileSync(brief, "Measure bounded results.\n");

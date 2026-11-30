@@ -21,7 +21,7 @@ beforeAll(async () => {
   vi.stubEnv("MUSTER_FLEET_COMPUTE", "off");
   template = harness();
   templateDir = makeRepo(join(template.root, "repo"));
-  await runWith(template, projectOpen({ dir: templateDir, slug: "big", outcome: "close big clones", nextAction: "test", reviewTrigger: "weekly", space: "w1", ephemeral: true, cadenceMinutes: null, musterExtension: "/muster", deskExtension: null }));
+  await runWith(template, projectOpen({ dir: templateDir, slug: "big", outcome: "close big clones", nextAction: "test", reviewTrigger: "weekly", space: "w1", ephemeral: true, cadenceMinutes: null, musterExtension: templateDir, deskExtension: null }));
   await runWith(template, laneOpen(templateDir, { slug: "big", label: "big", goal: "close big clones" }));
   const brief = join(template.root, "brief.md");
   writeFileSync(brief, "big\n");

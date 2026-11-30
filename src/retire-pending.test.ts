@@ -16,7 +16,7 @@ async function setup() {
   mkdirSync(join(shim, ".."), { recursive: true });
   const broken = join(h.root, "mailbox-down");
   writeFileSync(shim, `printf '%s\\n' "$*" >> "${log}"\ncase "$*" in\nretire*) if [ -e "${broken}" ]; then echo "CliError: fetch failed"; exit 1; fi; if [ -e "${live}" ]; then echo "CliError: LeaseLive: probe/worker is held by a live reader until $(cat "${live}"); nothing was retired."; exit 1; fi ;;\nesac\nexit 0\n`);
-  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: "/m", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "probe" }));
   await runWith(h, agentLaunchForeground(dir, { action: "launch", name: "worker", role: "worker", lane: "work", label: "worker", cwd: dir }));
   const retires = () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(line => line.startsWith("retire ")) : [];

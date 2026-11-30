@@ -19,7 +19,7 @@ const ask = { id: "ask", kind: "decision" as const, from: "desk", title: "Ship?"
 const setup = async () => {
   const h = harness();
   const dir = makeRepo(join(h.root, "repo"));
-  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: "/m", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: dir, deskExtension: null }));
   mkdirSync(dirname(registryPath(h.home)), { recursive: true });
   writeFileSync(registryPath(h.home), `${JSON.stringify({ slug: "probe", dir, spaceId: "w1", ts: h.now.toISOString() })}\n`);
   return { h, dir };

@@ -21,7 +21,7 @@ async function launch(raw: string | undefined, options: { model?: string; thinki
   const path = join(h.home, ".local/state/muster/fleet-steer.json");
   mkdirSync(dirname(path), { recursive: true });
   if (raw !== undefined) writeFileSync(path, raw);
-  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "steer launches", reviewTrigger: "weekly", nextAction: "launch", criticalPath: [], space: "w1", ephemeral: true, cadenceMinutes: 15, musterExtension: "/muster", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "steer launches", reviewTrigger: "weekly", nextAction: "launch", criticalPath: [], space: "w1", ephemeral: true, cadenceMinutes: 15, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "probe", label: "🧪 probe", goal: "test steer" }));
   if (options.pin) await runWith(h, projectUpdate(dir, { policy: { roles: { worker: { model: options.pin } } } }));
   return runWith(h, agentLaunchForeground(dir, { action: "launch", name: "worker", role: options.role ?? "worker", lane: "probe", label: "🔨 worker", cwd: dir, ...(options.model ? { model: options.model } : {}), ...(options.thinking ? { thinking: options.thinking } : {}), ...(options.workType ? { workType: options.workType } : {}), ...(options.critical ? { critical: true } : {}) }));
@@ -131,7 +131,7 @@ describe("fleet steer work-type routes", () => {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, routed);
     vi.stubEnv("MUSTER_PROJECT", "");
-    await runWith(h, projectOpen({ dir, slug: "probe", outcome: "steer launches", reviewTrigger: "weekly", nextAction: "launch", criticalPath: [], space: "w1", ephemeral: true, cadenceMinutes: 15, musterExtension: "/muster", deskExtension: null }));
+    await runWith(h, projectOpen({ dir, slug: "probe", outcome: "steer launches", reviewTrigger: "weekly", nextAction: "launch", criticalPath: [], space: "w1", ephemeral: true, cadenceMinutes: 15, musterExtension: dir, deskExtension: null }));
     await runWith(h, laneOpen(dir, { slug: "probe", label: "🧪 probe", goal: "test steer" }));
     await runWith(h, projectUpdate(dir, { policy: { roles: { worker: { thinking: "medium" } } } }));
     const result = await runWith(h, agentLaunchForeground(dir, { action: "launch", name: "worker", role: "worker", lane: "probe", label: "🔨 worker", cwd: dir, workType: "scan" }));

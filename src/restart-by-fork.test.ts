@@ -193,7 +193,7 @@ describe("restart source proof", () => {
 });
 
 describe("distilled restart integration", () => {
-  async function configured(mode = "ok", role: "desk" | "worker" = "desk", remote = false, where: "project" | "fleet" = "project", fleet: Record<string, unknown> = {}) {
+  async function configured(mode = "ok", role: "desk" | "worker" = "desk", remote = false, where: "project" | "fleet" = "project", fleet: { minMb?: number | undefined; extension?: true } = {}) {
     const s = await setup(remote, role);
     const file = s.launch.row.sessionFile!;
     for (let i = 0; i < 12; i++) appendFileSync(file, JSON.stringify({ type: "message", id: `pad${i}`, parentId: null, message: { role: "user", content: [{ type: "text", text: "padding".repeat(200) }] } }) + "\n");
@@ -214,23 +214,26 @@ const output = kept.join('\\n') + '\\n';
 if (mode !== 'missing') fs.writeFileSync(child, output, {flag: 'wx'});
 console.log(JSON.stringify({pivotAllowed: mode !== 'pivot', parentBytes: bytes.length, childBytes: mode === 'cut' ? bytes.length : Buffer.byteLength(output), child, parentSha256: crypto.createHash('sha256').update(bytes).digest('hex')}));`);
     const policy = { command: [process.execPath, script, mode], minMb: mode === "small" ? 64 : 0 };
+    const { extension, ...settings } = fleet;
+    const extensionPath = join(s.dir, "session-ref.ts");
+    if (extension) writeFileSync(extensionPath, "");
     if (where === "project") await s.run(projectUpdate(s.dir, { policy: { distill: policy } }));
     else {
       mkdirSync(join(s.h.home, ".config/muster"), { recursive: true });
-      writeFileSync(join(s.h.home, ".config/muster/distill.json"), JSON.stringify({ ...policy, ...fleet }));
+      writeFileSync(join(s.h.home, ".config/muster/distill.json"), JSON.stringify({ ...policy, ...settings, ...(extension ? { extensions: [extensionPath] } : {}) }));
     }
-    return { ...s, oldBytes: readFileSync(file, "utf8"), file };
+    return { ...s, oldBytes: readFileSync(file, "utf8"), file, extensionPath };
   }
   // Joel, 2026-11-11: "so lets fix it and remove dupes and other bullshit and gove it a clean hostory". One fleet file
   // turns distill on for every project without its own policy.distill; the child's session_ref loads with it.
   it("applies the fleet distill file to a project without its own policy, and loads its extensions only on the child", async () => {
-    const s = await configured("ok", "desk", false, "fleet", { extensions: ["/srv/distill/session-ref.ts"] });
+    const s = await configured("ok", "desk", false, "fleet", { extension: true });
     const result = await s.run(agentLaunch(s.dir, { action: "restart", name: "worker" }));
     expect(result.argv[result.argv.indexOf("--fork") + 1]).toContain("/distilled-");
-    expect(result.argv.join(" ")).toContain("-e /srv/distill/session-ref.ts");
-    expect(result.row.profile.extensions).toContain("/srv/distill/session-ref.ts");
+    expect(result.argv.join(" ")).toContain(`-e ${s.extensionPath}`);
+    expect(result.row.profile.extensions).toContain(s.extensionPath);
     expect(readFileSync(s.file, "utf8")).toBe(s.oldBytes);
-    const fallback = await configured("pivot", "desk", false, "fleet", { extensions: ["/srv/distill/session-ref.ts"] });
+    const fallback = await configured("pivot", "desk", false, "fleet", { extension: true });
     const kept = await fallback.run(agentLaunch(fallback.dir, { action: "restart", name: "worker" }));
     expect(kept.argv.join(" ")).not.toContain("session-ref");
     expect(kept.row.profile.extensions).not.toContain("/srv/distill/session-ref.ts");
@@ -260,11 +263,11 @@ console.log(JSON.stringify({pivotAllowed: mode !== 'pivot', parentBytes: bytes.l
     expect(result.notes.join("\n")).toContain("fleet distill off:");
   });
   it("distills a standing fork's parent the same way, and never a worker fork's", async () => {
-    const s = await configured("ok", "desk", false, "fleet", { extensions: ["/srv/distill/session-ref.ts"] });
+    const s = await configured("ok", "desk", false, "fleet", { extension: true });
     const fork = await s.run(agentLaunch(s.dir, { action: "fork", name: "side", from: "worker", role: "desk", lane: "work", label: "side", slot: "split" }));
     const source = fork.argv[fork.argv.indexOf("--fork") + 1]!;
     expect(source).toContain("/distilled-fork-side-");
-    expect(fork.row.profile.extensions).toContain("/srv/distill/session-ref.ts");
+    expect(fork.row.profile.extensions).toContain(s.extensionPath);
     expect(readFileSync(s.file, "utf8")).toBe(s.oldBytes);
     const worker = await s.run(agentLaunch(s.dir, { action: "fork", name: "copy", from: "worker", role: "worker", lane: "work", label: "copy", slot: "split" }));
     expect(worker.argv[worker.argv.indexOf("--fork") + 1]).toBe(s.file);
@@ -422,28 +425,33 @@ describe("restart by fork", () => {
     const journal = join(dirname(old.sessionFile!), `fork_${restarted.row.sessionId}.jsonl`);
     writeFileSync(journal, `${JSON.stringify({ type: "session", version: 3, id: restarted.row.sessionId, parentSession: snapshot })}\n`);
     expect(JSON.parse(readFileSync(snapshot, "utf8").split("\n")[0]!).id).toBe(old.sessionId);
-    await s.run(mutate(s.dir, p => Effect.succeed([{ ...p, agents: p.agents.map(row => row.name === "worker" ? { ...row, sessionFile: journal, profile: { ...row.profile, extensions: ["/x/bridge.ts", "/x/ratking.ts"] } } : row) }, undefined] as const)));
+    const extensions = ["bridge.ts", "ratking.ts", "state.ts"].map(name => join(s.dir, name));
+    for (const name of extensions) writeFileSync(name, "");
+    await s.run(mutate(s.dir, p => Effect.succeed([{ ...p, agents: p.agents.map(row => row.name === "worker" ? { ...row, sessionFile: journal, profile: { ...row.profile, extensions: extensions.slice(0, 2) } } : row) }, undefined] as const)));
     await s.run(ops.agentClose(s.dir, { name: "worker" }));
-    const restored = await s.run(agentLaunch(s.dir, { action: "restore", name: "worker", extensions: ["/x/state.ts", "/x/ratking.ts"] }));
+    const restored = await s.run(agentLaunch(s.dir, { action: "restore", name: "worker", extensions: extensions.slice(1).reverse() }));
     const script = s.host.launcherScripts.at(-1)!;
     expect(script).toContain(`RATKING_SUCCEEDS='${s.launch.row.sessionId}'`);
     expect(restored.row.restore?.env).not.toHaveProperty("RATKING_SUCCEEDS");
-    expect(restored.row.profile.extensions).toEqual(["/x/bridge.ts", "/x/ratking.ts", "/x/state.ts"]);
+    expect(restored.row.profile.extensions).toEqual(extensions);
   });
 
   it("a restart adds named extensions and env to the row and the new pane's launch", async () => {
     const s = await setup();
     const old = s.launch.row;
-    await s.run(mutate(s.dir, p => Effect.succeed([{ ...p, agents: p.agents.map(row => row.name === old.name ? { ...row, profile: { ...row.profile, extensions: ["/x/bridge.ts"], env: { KEEP: "1" } } } : row) }, undefined] as const)));
-    const result = await s.run(agentLaunch(s.dir, { action: "restart", name: old.name, extensions: ["/x/peons", "/x/bridge.ts"], env: { PEONS_ON: "1" } }));
-    expect(result.row.profile.extensions).toEqual(["/x/bridge.ts", "/x/peons"]);
+    const bridge = join(s.dir, "bridge.ts"), peons = join(s.dir, "peons"), nested = join(peons, "extensions/pi");
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(bridge, "");
+    await s.run(mutate(s.dir, p => Effect.succeed([{ ...p, agents: p.agents.map(row => row.name === old.name ? { ...row, profile: { ...row.profile, extensions: [bridge], env: { KEEP: "1" } } } : row) }, undefined] as const)));
+    const result = await s.run(agentLaunch(s.dir, { action: "restart", name: old.name, extensions: [peons, bridge], env: { PEONS_ON: "1" } }));
+    expect(result.row.profile.extensions).toEqual([bridge, peons]);
     expect(result.row.profile.env).toEqual({ KEEP: "1", PEONS_ON: "1" });
     const script = s.host.launcherScripts.at(-1)!;
-    expect(script).toContain("/x/peons");
+    expect(script).toContain(peons);
     expect(script).toContain("PEONS_ON='1'");
-    const dropped = await s.run(agentLaunch(s.dir, { action: "restart", name: old.name, extensions: ["!/x/peons", "/x/peons/extensions/pi"] }));
-    expect(dropped.row.profile.extensions).toEqual(["/x/bridge.ts", "/x/peons/extensions/pi"]);
-    expect(s.host.launcherScripts.at(-1)!).not.toContain("'/x/peons'");
+    const dropped = await s.run(agentLaunch(s.dir, { action: "restart", name: old.name, extensions: [`!${peons}`, nested] }));
+    expect(dropped.row.profile.extensions).toEqual([bridge, nested]);
+    expect(s.host.launcherScripts.at(-1)!).not.toContain(`'${peons}'`);
   });
 
   // Switchboard, 2026-10-26: the AIH desk restarted with compactAt 400000, and the row and the new Pi kept 120000.

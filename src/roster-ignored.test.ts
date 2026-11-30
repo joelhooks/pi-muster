@@ -55,7 +55,7 @@ it("launches a worker with the same argv and env whether or not the roster sets 
     const rosterFile = join(h.home, "roster.json");
     writeFileSync(rosterFile, JSON.stringify({ version: 1, roles: { worker: { model: "opus", ...worker } } }));
     vi.stubEnv("MUSTER_ROSTER", rosterFile);
-    await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "weekly", nextAction: "n", criticalPath: [], space: "w1", ephemeral: true, musterExtension: "/muster", deskExtension: null }));
+    await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "weekly", nextAction: "n", criticalPath: [], space: "w1", ephemeral: true, musterExtension: dir, deskExtension: null }));
     await runWith(h, laneOpen(dir, { slug: "probe", label: "🧪 probe", goal: "g" }));
     const result = await runWith(h, agentLaunchForeground(dir, { action: "launch", name: "worker", role: "worker", lane: "probe", label: "🔨 worker", cwd: dir }));
     const project = await runWith(h, load(dir));

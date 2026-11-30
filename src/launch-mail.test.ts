@@ -24,7 +24,7 @@ const undelivered = (home: string, id: string) => readLaunchJob(home, id).undeli
 async function setup(withOwnerRow: boolean) {
   const h = harness();
   const dir = makeRepo(join(h.root, "repo"));
-  await runWith(h, projectOpen({ dir, slug: "mail", outcome: "mail", reviewTrigger: "weekly", nextAction: "launch", criticalPath: ["work"], space: "w1", ephemeral: true, musterExtension: "/muster", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "mail", outcome: "mail", reviewTrigger: "weekly", nextAction: "launch", criticalPath: ["work"], space: "w1", ephemeral: true, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "launch" }));
   const receipt = await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "work", label: "worker", cwd: dir, prompt: "go" }, { startupWindowMs: 10 }));
   if (!("jobId" in receipt)) throw new Error("expected job");

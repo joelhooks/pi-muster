@@ -23,7 +23,7 @@ async function fixture() {
   const repo = makeRepo(join(h.root, "source"));
   writeFileSync(join(repo, "source.txt"), "explicit source\n");
   sh(repo, "add", "source.txt"); sh(repo, "commit", "-qm", "source");
-  await runWith(h, projectOpen({ dir, slug: "repo-test", outcome: "persist source", reviewTrigger: "weekly", nextAction: "test", space: "w1", ephemeral: true, musterExtension: "/muster", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "repo-test", outcome: "persist source", reviewTrigger: "weekly", nextAction: "test", space: "w1", ephemeral: true, musterExtension: dir, deskExtension: null }));
   return { h, dir, repo };
 }
 

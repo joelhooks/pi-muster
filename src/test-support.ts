@@ -390,7 +390,7 @@ export function harness(): Harness {
           now: () => h.now,
           sessionId: h.sessionId,
           paneId: undefined,
-          musterRoot: "/muster",
+          musterRoot: root,
           workerWorktree,
           createId: () => `id${(ids.used += 1).toString().padStart(6, "0")}`,
           sleep: (ms) => Effect.sync(() => h.sleep(ms)),
