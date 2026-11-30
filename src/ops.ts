@@ -3101,6 +3101,7 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   const takeover = overrides.takeover !== undefined && (explicit || old.sessionId !== env.sessionId);
   if (old.state === "closed" || old.sessionId !== env.sessionId) yield* requireOwner(old, env.sessionId, takeover, project.slug);
   const takenFrom = takeover && old.owner !== env.sessionId ? old.owner : undefined;
+  if (!explicit && !old.sessionFile) return yield* input("restart needs a live pane and current session file");
   const panes = yield* paneList();
   let matches = panes.filter(pane => paneProvesSession(pane, old));
   let scopedPane: PaneInfo | undefined;
