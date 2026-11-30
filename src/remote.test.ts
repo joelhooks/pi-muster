@@ -1887,7 +1887,7 @@ describe("remote owner operations", () => {
     const s = setup(); await s.open();
     s.remote.startSessions = false;
     s.setBefore((command, args) => {
-      if (command !== "ssh" || !args.at(-1)?.includes("muster launch log") || !s.remote.launcherScripts.length) return undefined;
+      if (command !== "ssh" || !args.at(-1)?.includes("muster start probe") || !s.remote.launcherScripts.length) return undefined;
       const script = s.remote.launcherScripts.at(-1)!;
       const id = /'--session-id' '([^']+)'/.exec(script)?.[1] ?? /--session-id ([^ ]+)/.exec(script)?.[1];
       const cwd = /^cd '([^']*)'/m.exec(script)![1]!;
@@ -1965,7 +1965,7 @@ describe("remote owner operations", () => {
     let looks = 0;
     const original = s.proc.run;
     vi.spyOn(s.proc, "run").mockImplementation((command, args, options) => {
-      if (command === "ssh" && args.at(-1)?.includes("muster launch log") && looks++ === 0) return Effect.succeed({ code: 255, stdout: "", stderr: "connection reset" });
+      if (command === "ssh" && args.at(-1)?.includes("muster start probe") && looks++ === 0) return Effect.succeed({ code: 255, stdout: "", stderr: "connection reset" });
       return original(command, args, options);
     });
     const second = await s.launch("blind");
