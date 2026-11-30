@@ -110,7 +110,7 @@ export interface CommsShape {
   readonly status?: () => Effect.Effect<ReturnType<typeof import("./domain.ts").decodeRatkingStatus> | undefined>;
   readonly mode?: () => Effect.Effect<"intercom" | "network" | "ratking", CommsError>;
   readonly postOwner?: (to: string, item: import("./domain.ts").OwnerItem) => Effect.Effect<CommsDelivery>;
-  readonly send: (to: CommsTarget, message: string, options?: { readonly wake: true }) => Effect.Effect<CommsDelivery>;
+  readonly send: (to: CommsTarget, message: string, options?: { readonly wake: true; readonly summary?: string }) => Effect.Effect<CommsDelivery>;
   readonly ask: (to: CommsTarget, message: string, options: { readonly timeoutMs: number }) => Effect.Effect<CommsDelivery, CommsError>;
   readonly reply: (id: string, message: string) => Effect.Effect<CommsDelivery, CommsError>;
   readonly wake: (to: CommsTarget) => Effect.Effect<{ readonly woke: boolean; readonly reason?: string }, CommsError>;

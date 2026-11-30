@@ -166,6 +166,7 @@ export const AgentState = Schema.Literals([
   "landed",
   "closed",
   "interrupted",
+  "crashed",
   "asleep",
   "restoring",
   "failed",
@@ -258,6 +259,14 @@ export const decodeSleepJournalEntry = Schema.decodeUnknownSync(Schema.Struct({
   type: Schema.String, id: Schema.optional(Schema.String), timestamp: Schema.optional(Schema.String),
   customType: Schema.optional(Schema.String), data: Schema.optional(Schema.Unknown),
 }));
+// Only the facts needed to correlate Pi's crash log; never copy its message or stack to mail.
+export const decodePiCrashes = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({
+  timestamp: Iso,
+  kind: Schema.Literals(["uncaught_exception", "fatal_error"]),
+  sessionFile: Schema.NullOr(Schema.String),
+})));
+export const decodePiProcessVerdict = Schema.decodeUnknownSync(Schema.Literals(["live", "absent", "unverified"]));
+export const decodeCrashFiles = Schema.decodeUnknownSync(Schema.Struct({ log: Schema.String, journal: Schema.String }));
 export const decodeReaderExit = Schema.decodeUnknownSync(Schema.Struct({ reason: Schema.String }));
 export const decodeSleepWatch = Schema.decodeUnknownSync(Schema.Struct({ id: Schema.String, label: Schema.optional(Schema.String) }));
 export const decodeWakeAttempts = Schema.decodeUnknownSync(Schema.Array(Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0))));

@@ -668,12 +668,12 @@ describe("remote owner operations", () => {
     const second = await s.run(projectStatus(s.dir, { act: true }).pipe(asNew));
     expect(JSON.stringify(second)).not.toContain("stale remote binding");
   });
-  it("non-owner status interrupts a gone remote pane without touching live panes", async () => {
+  it("non-owner status records a gone remote pane as crashed without touching live panes", async () => {
     const s = setup(); await s.open(); const { row } = await s.launch();
     s.remote.panes.delete(row.pane!.paneId);
     const boundary = s.remote.calls.length;
     await s.run(projectStatus(s.dir, { act: true }).pipe(Effect.provideService(MusterEnv, { ...s.env, sessionId: "other-owner" })));
-    expect((await s.run(load(s.dir))).agents[0]).toMatchObject({ state: "interrupted", pane: null, owner: row.owner });
+    expect((await s.run(load(s.dir))).agents[0]).toMatchObject({ state: "crashed", pane: null, owner: row.owner });
     expect(s.remote.calls.slice(boundary).some(call => ["pane.close", "agent.prompt", "pane.send_input"].includes(call.method))).toBe(false);
   });
   // Bravestarr, 2026-10-10: close removed the row's brief copy, so restore failed with ENOENT on it.

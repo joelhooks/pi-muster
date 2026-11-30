@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Effect } from "effect";
@@ -7,12 +8,12 @@ import { decodeMachines } from "./domain.ts";
 import { agentLaunchForeground as agentLaunch, laneOpen, projectOpen, projectStatus } from "./ops.ts";
 import { Comms, Herdr, MusterEnv, Proc, liveProc, noEmitPaneClose, type EnvShape, type ProcShape } from "./runtime.ts";
 import { FakeHerdr, harness, makeRepo, sh } from "./test-support.ts";
-import { load } from "./store.ts";
+import { load, mutate } from "./store.ts";
 
 beforeEach(() => { vi.stubEnv("MUSTER_FLEET_COMPUTE", "off"); vi.stubEnv("MUSTER_MACHINE", ""); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
-async function setup(options: { error?: string; paneTail?: string; readyAfterWaits?: number; logUnreadable?: boolean; env?: Record<string, string> } = {}) {
+async function setup(options: { error?: string; paneTail?: string; readyAfterWaits?: number; logUnreadable?: boolean; failProcessProbe?: boolean; env?: Record<string, string> } = {}) {
   const h = harness();
   const dir = makeRepo(join(h.root, "source"));
   const bin = join(h.root, "bin"); mkdirSync(bin);
@@ -42,6 +43,7 @@ async function setup(options: { error?: string; paneTail?: string; readyAfterWai
     if (name !== "ssh") return h.proc.run(name, args, opts);
     const script = args.at(-1)!;
     if (script.includes("muster-prerequisites")) return Effect.succeed({ code: 0, stdout: "", stderr: "" });
+    if (options.failProcessProbe && script.includes("muster Pi process probe")) return Effect.succeed({ code: 255, stdout: "", stderr: "SSH unavailable" });
     if (options.logUnreadable && script.includes("'tail'")) return Effect.succeed({ code: 1, stdout: "", stderr: "unreadable" });
     return liveProc.run("sh", ["-c", script], { cwd: h.home, timeoutMs: opts.timeoutMs, input: opts.input });
   } };
@@ -110,14 +112,59 @@ describe("remote launch failure evidence", () => {
     expect((await s.row()).events?.find(event => event.type === "LAUNCH_FAILED")?.detail).not.toContain("old evidence");
   });
 
-  it("keeps a slow healthy launch ready and normal pane loss interrupted", async () => {
-    const s = await setup({ readyAfterWaits: 2, paneTail: "Creating a new session..." });
+  it("keeps a slow healthy launch ready, then reads crash evidence on the remote worker host", async () => {
+    const probeHome = harness().home;
+    const s = await setup({ readyAfterWaits: 2, paneTail: "Creating a new session...", env: { PI_CODING_AGENT_DIR: probeHome } });
     const launched = await s.launch(); expect(launched.row.state).toBe("running");
     expect(s.readinessWaits()).toBe(2);
     expect(launched.row.events?.some(event => event.type === "LAUNCH_FAILED")).not.toBe(true);
     expect(s.command()).toMatch(/^exec sh '/);
+    writeFileSync(join(probeHome, "crashes.json"), JSON.stringify([{ timestamp: new Date(s.h.now.getTime() + 1).toISOString(), kind: "fatal_error", sessionFile: launched.row.sessionFile }]));
     s.remote.panes.delete(launched.row.pane!.paneId);
-    await s.run(projectStatus(s.dir, { act: true })); expect((await s.row()).state).toBe("interrupted");
+    await s.run(projectStatus(s.dir, { act: true }));
+    expect(await s.row()).toMatchObject({ state: "crashed", pane: null, events: expect.arrayContaining([
+      expect.objectContaining({ type: "CRASH", detail: expect.stringContaining("Pi crash log matched (fatal_error)") }),
+    ]) });
+  });
+
+  it.each(["pane", "session"])("keeps a wrapped Pi live by %s even without reliable Herdr identity", async evidence => {
+    const s = await setup({ readyAfterWaits: 2, paneTail: "Creating a new session..." });
+    const { row } = await s.launch();
+    const bound = row.pane!;
+    const pane = s.remote.panes.get(bound.paneId)!;
+    const paneId = `p-wrap-${process.pid}`;
+    s.remote.panes.delete(bound.paneId);
+    pane.pane_id = paneId;
+    delete pane.agent_session;
+    if (evidence === "pane") delete pane.agent;
+    else pane.agent = "claude";
+    s.remote.panes.set(paneId, pane);
+    await s.run(mutate(s.dir, p => Effect.succeed([{ ...p, agents: p.agents.map(a => ({ ...a, pane: { ...bound, paneId } })) }, null] as const)));
+    const env = { ...process.env, HERDR_PANE_ID: evidence === "pane" ? `${pane.workspace_id}:${paneId}` : "",
+      MUSTER_REMOTE_ROW: evidence === "session" ? JSON.stringify({ sessionId: row.sessionId }) : "" };
+    // The child rewrites argv, as Pi does. The probe runs over the fixture's SSH path on the worker side.
+    const child = spawn(process.execPath, ["-e", "process.title='pi'; console.log('ready'); setInterval(()=>{},1000)"], { env, stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      await once(child.stdout!, "data");
+      const status = await s.run(projectStatus(s.dir));
+      expect(status.agents[0]).toMatchObject({ state: "running", action: "Pi process live (not identified by Herdr)" });
+      expect((await s.row()).sessionId).toBe(row.sessionId);
+      expect(s.h.sent.some(mail => mail.message.includes("crashed"))).toBe(false);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const ended = once(child, "exit"); child.kill(); await ended;
+      }
+    }
+  });
+
+  it("does not declare a crash when the worker's process probe cannot run over SSH", async () => {
+    const s = await setup({ readyAfterWaits: 2, paneTail: "Creating a new session...", failProcessProbe: true });
+    const { row } = await s.launch();
+    delete s.remote.panes.get(row.pane!.paneId)!.agent;
+    const status = await s.run(projectStatus(s.dir));
+    expect(status.agents[0]).toMatchObject({ state: "running", action: "Pi process unverified; row unchanged" });
+    expect((await s.row()).state).toBe("running");
+    expect(s.h.sent.some(mail => mail.message.includes("crashed"))).toBe(false);
   });
 
   // Barnum and KITT, 2026-10-20: a start still pending after its budget is a delay, not a failure.

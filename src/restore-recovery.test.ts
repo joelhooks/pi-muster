@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { Effect } from "effect";
 import { HerdrApiError } from "@joelhooks/pi-bellwether/herdr-client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -36,16 +37,47 @@ async function setup() {
   return { h, dir, row: launched.row };
 }
 
-it.each([true, false])("non-owner status only interrupts a gone pane with act:%s", async act => {
+it.each([true, false])("non-owner status only records the crash of a gone pane with act:%s", async act => {
   const { h, dir, row } = await setup();
   h.herdr.panes.delete(row.pane!.paneId); h.sessionId = "other-owner";
   const boundary = h.herdr.calls.length;
   await runWith(h, projectStatus(dir, { act }));
   const current = (await runWith(h, load(dir))).agents[0]!;
-  expect(current.state).toBe(act ? "interrupted" : "running");
+  expect(current.state).toBe(act ? "crashed" : "running");
   expect(current.pane).toEqual(act ? null : row.pane);
   expect(current.owner).toBe(row.owner);
   expect(h.herdr.calls.slice(boundary).some(call => ["pane.close", "pane.send_input", "agent.prompt"].includes(call.method))).toBe(false);
+});
+
+it("records a shell-left-behind crash and sends its owner one wake with bounded journal evidence", async () => {
+  const { h, dir, row } = await setup();
+  const journal = row.sessionFile!;
+  const agentDir = join(h.home, ".pi", "agent");
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(join(agentDir, "crashes.json"), JSON.stringify([
+    { timestamp: new Date(h.now.getTime() + 1).toISOString(), kind: "uncaught_exception", sessionFile: journal, message: "private crash detail" },
+  ]));
+  writeFileSync(journal, JSON.stringify({ type: "message", id: "entry-abcd", timestamp: h.now.toISOString(), message: "private transcript" }) + '\n{"partial":');
+  // A journal record alone is history; the same session can already be live again.
+  expect((await runWith(h, projectStatus(dir))).agents[0]?.state).toBe("running");
+  const pane = h.herdr.panes.get(row.pane!.paneId)!;
+  delete pane.agent;
+  h.sessionId = "other-owner";
+  const command = `agent_launch ${JSON.stringify({ project: dir, action: "restore", name: row.name })}`;
+  const preview = await runWith(h, projectStatus(dir, { act: false }));
+  expect(preview.agents[0]?.action).toContain("Pi crash log matched (uncaught_exception)");
+  expect((await runWith(h, load(dir))).agents[0]?.state).toBe("running");
+  expect(h.sent.filter(mail => mail.message.includes("crashed"))).toHaveLength(0);
+  const boundary = h.herdr.calls.length;
+  for (let pass = 0; pass < 2; pass++) {
+    const status = await runWith(h, projectStatus(dir));
+    expect(status.agents[0]).toMatchObject({ state: "crashed", pane: pane.pane_id, action: expect.stringContaining(command) });
+  }
+  const mails = h.sent.filter(mail => mail.message.includes("worker crashed"));
+  expect(mails).toEqual([{ to: row.owner, message: `worker crashed\nPi exited; shell remains; Pi crash log matched (uncaught_exception); last session entry: message id=entry-abcd ${h.now.toISOString()}\nRestore: ${command}` }]);
+  expect(h.herdr.calls.slice(boundary).some(call => ["pane.close", "pane.send_input", "agent.prompt"].includes(call.method))).toBe(false);
+  h.sessionId = row.owner;
+  expect((await runWith(h, agentLaunchForeground(dir, { action: "restore", name: row.name }))).row.state).toBe("running");
 });
 
 it("another live pane proving the session vetoes interruption and duplicate restore", async () => {
