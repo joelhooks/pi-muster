@@ -16,7 +16,7 @@ async function setup(mailbox: string, slug = "probe") {
   const shim = join(h.home, ".config/muster/fleet-mailbox.sh");
   mkdirSync(join(shim, ".."), { recursive: true });
   writeFileSync(shim, `printf '%s\\n' "$*" >> "${h.root}/mailbox-args"; ${mailbox}\n`);
-  await runWith(h, projectOpen({ dir, slug, outcome: "Run the probe desk. Then more words.", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: "/m", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug, outcome: "Run the probe desk. Then more words.", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "probe" }));
   const args = () => existsSync(join(h.root, "mailbox-args")) ? readFileSync(join(h.root, "mailbox-args"), "utf8").trim().split("\n") : [];
   const launch = (name: string, role: "desk" | "worker") => runWith(h, agentLaunchForeground(dir, { action: "launch", name, role, lane: role === "desk" ? "desk" : "work", label: name, cwd: dir }));

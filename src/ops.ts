@@ -553,16 +553,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
 
       const wait = yield* waitForSession(binding.paneId, null, () => null, undefined, probe, hostLoad);
       if (wait.state !== "ready") {
-        const logTail = yield* must("tail", ["-n", "12", launchLog], { cwd, timeoutMs: 10_000 }).pipe(Effect.orElseSucceed(() => ""));
-        // Classify before redacting: a short env value can also occur in a model error code.
-        const evidence = stripVTControlCharacters(logTail.trim() ? logTail : wait.tail)
-          .split(/\r?\n/).filter(line => !/\bexport\s|MUSTER_REMOTE_ROW/.test(line))
-          .slice(-12).join("\n");
-        const redact = (text: string) => Object.values(remoteProfile.env).filter(value => value.length > 0)
-          .reduce((safe, value) => safe.replaceAll(value, "[remote env redacted]"), text);
-        const tail = redact(evidence).trim().slice(-1500) || "(launch tail unavailable)";
-        const issue = modelOutputIssue(evidence);
-        const modelLine = issue ? redact(issue.line) : "";
+        const { tail, issue, modelLine } = yield* launchFailureTail(launchLog, cwd, wait.tail, remoteProfile.env, "remote");
         // Barnum and KITT, 2026-10-20: a slow start is a delay, not a failure. Keep the row launching with its pane, as a
         // local launch does; the owner pass or an adopt binds the session once it appears.
         if (issue?.severity !== "error" && (wake || wait.state === "pending" || (yield* paneHostsPi(binding)) === true)) {
@@ -1516,6 +1507,44 @@ const iso = (env: { now: () => Date }) => env.now().toISOString();
 
 
 const input = (message: string) => new InputError({ message });
+
+const requireLocalPath = (field: string, path: string, fix: string, resolved = path, kind?: "directory" | "file") => Effect.gen(function* () {
+  const found = yield* Effect.try({
+    try: () => statSync(resolved, { throwIfNoEntry: false }),
+    catch: error => input(`${field} ${path} could not be checked on this host: ${String(error)}; ${fix}`),
+  });
+  if (!found) return yield* input(`${field} ${path} does not exist on this host; ${fix}`);
+  if (kind && !(kind === "directory" ? found.isDirectory() : found.isFile())) return yield* input(`${field} ${path} is not a ${kind} on this host; ${fix}`);
+});
+const requireLocalCwd = (cwd: string) => requireLocalPath("row cwd", cwd, "pass cwd for a fresh clone or fix the row's checkout", cwd, "directory");
+const requireLocalProjectDir = (project: Project) => requireLocalPath("project dir", project.dir, "fix the project file or open the project on this host", project.dir, "directory");
+
+/** Check what Pi will actually load, not unused settings (e.g. the Muster extension of a slim row). */
+const requireLocalArgvPaths = (project: Project, row: AgentRow, profile: LaunchProfile, argv: readonly string[]) => Effect.gen(function* () {
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i];
+    if (flag === "--") break;
+    if (flag !== "-e" && flag !== "--append-system-prompt") continue;
+    const path = argv[++i]!; // buildArgv emits a value for both flags.
+    if (flag === "-e") {
+      const field = !profile.slim && path === project.musterExtension ? "musterExtension" : row.role === "desk" && path === project.deskExtension ? "deskExtension" : null;
+      const source = field ? `project ${field}` : "profile extensions";
+      const fix = field ? `fix the project file or run project_open with ${field}` : "fix the row or launch extensions";
+      // Named Pi package sources are not paths on this host. Pi still owns their resolution.
+      const spec = path.trim();
+      if (!field && /^(?:npm|git|github|https?|ssh):/.test(spec)) continue;
+      const home = profile.env.HOME ?? homedir();
+      const local = yield* Effect.try({
+        try: () => resolve(row.cwd, spec.startsWith("file://") ? fileURLToPath(spec) : spec === "~" ? home : spec.startsWith("~/") ? join(home, spec.slice(2)) : spec),
+        catch: () => input(`${source} ${path} is not a valid path; ${fix}`),
+      });
+      yield* requireLocalPath(source, path, fix, local);
+    } else {
+      const field = profile.policy?.appendSystemPrompt?.includes(path) ? `policy.roles.${row.role}.appendSystemPrompt` : "profile appendSystemPrompt";
+      yield* requireLocalPath(field, path, `fix ${field}`, resolve(row.cwd, path), "file");
+    }
+  }
+});
 
 export function findRow(project: Project, name: string) {
   const row = project.agents.find((agent) => agent.name === name);
@@ -2663,7 +2692,24 @@ const remoteStartProbe = (options: { dirs: readonly string[]; sessionId: string;
 });
 
 /** Shared launch/restart wait: budget → evidenced extension → ready, missing or pending. hostLoad is the row's host when remote. */
-const waitForSession = (paneId: string, previous: string | null, fallback: () => string | null = () => null, launchCommand?: string, probe?: StartProbe, hostLoad?: HostLoad) =>
+const readLaunchStderr = (log: string, cwd: string) =>
+  must("tail", ["-n", "12", log], { cwd, timeoutMs: 10_000 }).pipe(Effect.orElseSucceed(() => ""));
+
+const launchFailureTail = (log: string, cwd: string, paneTail: string, environment: Readonly<Record<string, string>>, host: "local" | "remote") => Effect.gen(function* () {
+  const stderr = yield* readLaunchStderr(log, cwd);
+  const source = stderr.trim() ? "stderr" : "pane";
+  // Classify before redacting: a short env value can also occur in a model error code.
+  const evidence = stripVTControlCharacters(source === "stderr" ? stderr : paneTail)
+    .split(/\r?\n/).filter(line => !/\bexport\s|MUSTER_REMOTE_ROW/.test(line))
+    .slice(-12).join("\n");
+  const redact = (text: string) => Object.values(environment).filter(value => value.length > 0)
+    .reduce((safe, value) => safe.replaceAll(value, `[${host} env redacted]`), text);
+  const logIssue = modelOutputIssue(evidence);
+  const issue = host === "local" && source === "stderr" && logIssue?.severity !== "error" ? modelOutputIssue(paneTail) ?? logIssue : logIssue;
+  return { source, issue, modelLine: issue ? redact(issue.line) : "", tail: redact(evidence).trim().slice(-1500) || "(launch tail unavailable)" };
+});
+
+const waitForSession = (paneId: string, previous: string | null, fallback: () => string | null = () => null, launchCommand?: string, probe?: StartProbe, hostLoad?: HostLoad, localLog?: string) =>
   Effect.gen(function* () {
     const env = yield* MusterEnv;
     const sample = env.startupLoad?.() ?? hostLoad ?? { load: loadavg()[0] ?? 0, cpus: availableParallelism() };
@@ -2692,7 +2738,8 @@ const waitForSession = (paneId: string, previous: string | null, fallback: () =>
         }
         const tail = yield* paneRead(paneId, 12).pipe(Effect.orElseSucceed(() => "(pane unreadable)"));
         // Off-pane evidence buys time only while the pane lives: once it closes, its Pi has exited.
-        if (modelOutputIssue(tail)?.severity === "error" || !((starting && pane !== null) || piStarting(tail, launchCommand))) {
+        const stderr = localLog && pane ? yield* readLaunchStderr(localLog, "/") : "";
+        if (modelOutputIssue(tail)?.severity === "error" || modelOutputIssue(stderr)?.severity === "error" || !((starting && pane !== null) || piStarting(tail, launchCommand) || piStarting(stderr))) {
           return { state: "missing" as const, tail, elapsed, load };
         }
         if (elapsed >= 120_000) return { state: "pending" as const, tail, elapsed, load };
@@ -3079,24 +3126,32 @@ export function openUntilWatches(journal: string, now = Date.now(), all = false)
   return [...byLabel.values()].slice(-12);
 }
 
-/** Move every row `from` owns in other registered catalogs to `to`, with a scoped owner forward per project.
- * Never fails the restart: the row is already rebound; a failure is a note naming the catalog to repair. */
+const causeMessage = (cause: Cause.Cause<unknown>) => {
+  const error = Cause.squash(cause);
+  return error instanceof Error ? error.message : String(error);
+};
+
+/** Move rows `from` owns in other catalogs to `to`. The replacement is already rebound, so each catalog failure is a repair note. */
 const moveOwnedRows = (dir: string, from: string, to: string) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const notes: string[] = [];
   const touched: string[] = [dir];
   const entries = yield* Effect.sync(() => { try { return [...readRegistry(env.home).values()].filter(entry => resolve(entry.dir) !== resolve(dir)); } catch { return []; } });
   for (const entry of entries) {
+    if (!existsSync(entry.dir)) {
+      notes.push(`owner handover in ${entry.slug} skipped: ${entry.dir} does not exist on this host`);
+      continue;
+    }
     const moved = yield* mutate(entry.dir, current => Effect.sync(() => {
       const owned = current.agents.filter(other => other.owner === from && other.state !== "closed");
       if (!owned.length) return [current, 0] as const;
       const next = { ...current, agents: current.agents.map(other => other.owner === from && other.state !== "closed" ? ownerSynced({ ...other, owner: to, updatedAt: iso(env) }) : other) };
       return [next, owned.length] as const;
-    })).pipe(Effect.result);
-    if (moved._tag === "Failure") { notes.push(`owner handover in ${entry.slug} needs repair: ${moved.failure.message}; run project_status takeover: true there`); continue; }
-    if (moved.success === 0) continue;
+    })).pipe(Effect.exit);
+    if (moved._tag === "Failure") { notes.push(`owner handover in ${entry.slug} needs repair: ${causeMessage(moved.cause)}; run project_status takeover: true there`); continue; }
+    if (moved.value === 0) continue;
     touched.push(entry.dir);
-    notes.push(`moved ${moved.success} row(s) in ${entry.slug} to the new owner`);
+    notes.push(`moved ${moved.value} row(s) in ${entry.slug} to the new owner`);
   }
   notes.push(...yield* pushRemoteBindings(touched));
   return notes;
@@ -3106,11 +3161,11 @@ const moveOwnedRows = (dir: string, from: string, to: string) => Effect.gen(func
 const pushRemoteBindings = (dirs: readonly string[]) => Effect.gen(function* () {
   const notes: string[] = [];
   for (const dir of dirs) {
-    const current = yield* load(dir).pipe(Effect.result);
-    if (current._tag === "Failure") continue;
-    for (const row of current.success.agents.filter(row => row.machine !== "local" && row.state !== "closed")) {
-      const pushed = yield* pushRemoteBinding(current.success, row).pipe(Effect.result);
-      if (pushed._tag === "Failure") notes.push(`binding ${row.name}: ${pushed.failure.message}`);
+    const current = yield* load(dir).pipe(Effect.exit);
+    if (current._tag === "Failure") { notes.push(`bindings in ${dir} need repair: ${causeMessage(current.cause)}`); continue; }
+    for (const row of current.value.agents.filter(row => row.machine !== "local" && row.state !== "closed")) {
+      const pushed = yield* Effect.suspend(() => pushRemoteBinding(current.value, row)).pipe(Effect.exit);
+      if (pushed._tag === "Failure") notes.push(`binding ${row.name}: ${causeMessage(pushed.cause)} (catalog ${dir})`);
     }
   }
   return notes;
@@ -3144,6 +3199,10 @@ export const restartLockName = (project: string, row: string) =>
 const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: Pick<AgentLaunchInput, "model" | "thinking" | "extensions" | "env" | "compactAt" | "noSkills" | "sleepMinutes" | "pane" | "session"> & { takeover?: { reason: string } } = {}) => withMachineLaunchLock(restartLockName(project.slug, old.name), Effect.gen(function* () {
   const env = yield* MusterEnv;
   const recorded = old;
+  if (old.machine === "local") {
+    yield* requireLocalProjectDir(project);
+    yield* requireLocalCwd(old.cwd);
+  }
   const explicit = overrides.pane !== undefined || overrides.session !== undefined;
   if (explicit && (old.state !== "closed" || !overrides.pane || !overrides.session)) return yield* input("restart with pane and session is only for a closed row; supply both, or adopt the live Pi first");
   const takeover = overrides.takeover !== undefined && (explicit || old.sessionId !== env.sessionId);
@@ -3207,6 +3266,11 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
     ...(overrides.noSkills !== undefined ? { noSkills: overrides.noSkills } : {}) }, project, old.role, old.lane, machine ? path => mapWorkerPath(path, machine) : undefined);
   const selected = yield* sessionRestore(requested, old.sessionFile, project, old.role, (yield* loadRoster).roster, {
     ...(overrides.model !== undefined ? { model: overrides.model } : {}), ...(overrides.thinking !== undefined ? { thinking: overrides.thinking } : {}) }, remote);
+  if (!remote) {
+    const profile = extensionsFor(project, { ...old, profile: selected.profile });
+    const argv = buildArgv({ kind: "fork", sessionId: old.sessionId, sessionFile: null, parentSessionFile: liveSessionFile, profile, musterExtension: project.musterExtension });
+    yield* requireLocalArgvPaths(project, old, profile, argv);
+  }
   const notes = [...selected.notes];
   if (scoped) notes.push(`restart source proven by worker scope and pane binding: ${pane.pane_id}/${pane.terminal_id}`);
   const modelNote = yield* checkRunnableModel(selected.profile.model, old.cwd, { tokens: selected.live.contextTokens });
@@ -3319,6 +3383,7 @@ try {
   const gate = join(launchDir, `restart-${row.sessionId}.ready`);
   environment.MUSTER_RESTART_GATE = gate;
   const argv = buildArgv({ kind: "fork", sessionId: row.sessionId, sessionFile: null, parentSessionFile: forkSource, profile: forkProfile, musterExtension: launchProject.musterExtension, prompt });
+  if (!remote && distilled.extensions?.length) yield* requireLocalArgvPaths(project, row, forkProfile, argv);
   const receipt = env.createId();
   const spawnEnv = row.sleep ? { ...environment, [DRAIN_ENV]: String(row.sleep.minutes) } : environment;
   // A desk replacement is also a split in its own tab, never a fresh desk tab.
@@ -3331,14 +3396,18 @@ try {
       if (machine) spawnEnv.MUSTER_REMOTE_ROW = JSON.stringify({ ...row, pane: binding });
       else if (wrap.length) Object.assign(spawnEnv, localScopeEnv(project, { ...row, pane: binding }));
       // MUSTER_START marks this start's Pi for remoteStartProbe; launcher only, never the row's restore env.
-      const script = yield* writeLaunchFile(launchDir, `#!/bin/sh\nset -e\n${shellPrelude(old.cwd, { ...spawnEnv, MUSTER_START: receipt }, environment.PATH === undefined ? bin : undefined)}${piReceiptSuffix(receipt)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")}`);
+      const log = remote ? undefined : yield* writeLaunchFile(launchDir, "", "stderr.log");
+      const script = yield* writeLaunchFile(launchDir, `#!/bin/sh\nset -e\n${shellPrelude(old.cwd, { ...spawnEnv, MUSTER_START: receipt }, environment.PATH === undefined ? bin : undefined)}${piReceiptSuffix(receipt)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")}${log ? ` 2> ${shellQuote(log)}` : ""}`);
       yield* guardLaunchShell(binding.paneId, sleeping ? binding.terminalId : undefined);
       // fleet desk, 2026-11-30: on pennywise Herdr registered replacements late and the fork's history hid Pi's start line,
       // so restart closed live replacements at 11 s. A remote row reads its start evidence on its own machine.
       const started = remote ? yield* remoteStartProbe({ dirs: [sessionDirFor(row.cwd, remoteHome!), dirname(liveSessionFile)], sessionId: row.sessionId, nonce: receipt }) : null;
       yield* paneRun(binding.paneId, `exec sh ${shellQuote(script)}`);
-      const wait = yield* waitForSession(binding.paneId, null, remote ? undefined : () => findSessionFile(row.cwd, row.sessionId, env.home), `exec sh ${shellQuote(script)}`, started?.probe, started?.load);
-      if (wait.state !== "ready") return yield* input(`restart failed before rebind: discovery timeout: replacement session ${wait.state}; old agent untouched; inspect the replacement launch before retrying`);
+      const wait = yield* waitForSession(binding.paneId, null, remote ? undefined : () => findSessionFile(row.cwd, row.sessionId, env.home), `exec sh ${shellQuote(script)}`, started?.probe, started?.load, log);
+      if (wait.state !== "ready") {
+        const detail = log ? yield* launchFailureTail(log, "/", wait.tail, row.profile.env, "local") : null;
+        return yield* input(`restart failed before rebind: discovery timeout: replacement session ${wait.state}; old agent untouched; inspect the replacement launch before retrying${detail ? `\n${detail.source} tail (UNTRUSTED):\n${detail.tail}` : ""}`);
+      }
       const id = sessionIdFromFile(wait.sessionFile);
       if (!id || id === old.sessionId || wait.sessionFile === old.sessionFile) return yield* input("restart failed before rebind: wrong boundary: replacement did not prove a new session; old agent untouched");
       let proof: Proof = yield* proveStartedPrompt(wait.sessionFile, prompt, inherited, prompt, false, true, paneWorking(binding.paneId));
@@ -3388,12 +3457,8 @@ try {
         return rebound;
       })));
       phase = "rebound";
-      // Rows this session owns in other registered catalogs move too, before any mail can name the old owner.
-      notes.push(...yield* moveOwnedRows(dir, old.sessionId, id));
-      if (!sleeping && takenFrom !== undefined) notes.push(yield* tellTakenOwner(project, old, takenFrom, overrides.takeover!.reason));
-
-      // Activation is host-local, including remote hosts without the owner's catalog.
-      // Never roll back a committed catalog or claim the old agent is untouched here.
+      // Activate on the successor's host as soon as the row is authoritative. An unrelated catalog or binding
+      // failure must not leave the rebound Pi behind its gate. Never roll back the committed catalog here.
       const gateExit = { unpublished: 3, exists: 4, published: 5 };
       const activate = yield* must("node", ["-e", `
 const fs = require('node:fs');
@@ -3439,6 +3504,10 @@ try {
       // Under pi-ratking both Pis answer to one name and the old one holds its lease until it quits: a
       // continuation sent now would reach the old Pi. The argv continuation above is the proven brief.
       if (activate._tag === "Success") notes.push("ratking: no mailbox continuation; the replacement's reader takes the name when the old Pi quits");
+      // Move other owned rows before releasing the old reader's lease, but never before activating the successor.
+      notes.push(...yield* moveOwnedRows(dir, old.sessionId, id).pipe(Effect.catchCause(cause =>
+        Effect.succeed([`owner handover needs repair: ${causeMessage(cause)}; run project_status takeover: true in affected projects`]))));
+      if (!sleeping && takenFrom !== undefined) notes.push(yield* tellTakenOwner(project, old, takenFrom, overrides.takeover!.reason));
       if (proof.state !== "proven") {
         row = { ...row, delivery: "unproven" };
         yield* mutate(dir, current => Effect.gen(function* () {
@@ -3692,7 +3761,7 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
     if (machine !== "local") {
       yield* machineConfig(machine);
       if (params.side || params.pane) return yield* input("remote launch does not adopt supplied panes or side desks");
-    }
+    } else yield* requireLocalProjectDir(project);
     const side = params.side ? yield* sideParent(project, params.from, env.sessionId) : null;
     if (params.action === "restore") {
       if (!existing) return yield* input(`no row ${params.name} to restore`);
@@ -3711,10 +3780,7 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
     const cwd = params.cwd ?? parent?.cwd ?? existing?.cwd ?? lane.repo ?? project.dir;
     yield* requireAbsolute("cwd", cwd);
     yield* guardDurable(project, "cwd", cwd);
-    if (machine === "local" && !params.clone) {
-      const readable = yield* Effect.try({ try: () => existsSync(cwd) && statSync(cwd).isDirectory(), catch: error => new InputError({ message: `cwd ${cwd}: ${String(error)}` }) });
-      if (!readable) return yield* input(`cwd ${cwd} does not exist`);
-    }
+    if (machine === "local" && !params.clone) yield* requireLocalCwd(cwd);
     if (!params.cwd && !parent?.cwd && !existing?.cwd && !params.clone) return yield* input("a new agent needs cwd or clone: true");
     // Clones come from the lane repo or, as in the launch path itself, the project dir.
     if (params.clone && !(lane.repo ?? project.dir)) return yield* input("clone: true needs a lane repo or project dir");
@@ -4038,6 +4104,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       if (wake) return yield* new WakeRestoreStop({ result: "failed", message: "row moved during local wake" });
       return yield* remoteLaunch(dir, project, { ...params, action: params.action }, machine, jobId);
     }
+    yield* requireLocalProjectDir(project).pipe(Effect.mapError(markBeforeTyping(jobId)));
     if (params.side && params.action !== "fork") return yield* input("side: true requires action: fork or adopt");
     const side = params.side ? yield* sideParent(project, params.from, env.sessionId) : null;
     let existing = project.agents.find((agent) => agent.name === name);
@@ -4061,9 +4128,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     if (params.action === "restore") {
       if (!existing) return yield* new NotFound({ kind: "agent", id: name, message: `no row ${name} to restore` });
       const cwd = params.cwd ? yield* requireAbsolute("cwd", params.cwd) : existing.cwd;
-      if (!existsSync(cwd)) {
-        return yield* new GuardFailed({ guard: "cwd", message: `${cwd} is gone (a removed clone?). Pass cwd for a fresh clone, or fork from this row.` });
-      }
+      yield* requireLocalCwd(cwd).pipe(Effect.mapError(markBeforeTyping(jobId)));
       const sessionFile = existing.sessionFile ?? findSessionFile(existing.cwd, existing.sessionId, env.home);
       if (!sessionFile) return yield* new GuardFailed({ guard: "session", message: `row ${name} has no session file to restore; use launch` });
       // Harm: two Pis appending to one session file. Bastion, 2026-10-28: close left a Pi Muster did not open running on it.
@@ -4138,7 +4203,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
         clone = { source, branch: allocated.branch, base: allocated.base };
       }
       if (!cwd) return yield* input("a new agent needs cwd or clone: true");
-      if (!existsSync(cwd)) return yield* input(`cwd ${cwd} does not exist`);
+      yield* requireLocalCwd(cwd).pipe(Effect.mapError(markBeforeTyping(jobId)));
       yield* guardDurable(project, "cwd", cwd);
       if (params.brief) {
         yield* requireAbsolute("brief", params.brief);
@@ -4224,6 +4289,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       musterExtension: project.musterExtension,
       ...message,
     });
+    yield* requireLocalArgvPaths(project, row, launchProfile, argv).pipe(Effect.mapError(markBeforeTyping(jobId)));
     const wrap = yield* localWorkerWrap(row);
     const succeeds = kind === "restore" ? resumeSuccession(row.sessionFile) : null;
     const agentEnvironment: Record<string, string> = { ...agentEnv(project, row), ...(wrap.length ? localScopeEnv(project, row) : {}), ...(succeeds ? { RATKING_SUCCEEDS: succeeds } : {}) };
@@ -4282,7 +4348,9 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     const launched = yield* Effect.gen(function* () {
       if (wrap.length) Object.assign(agentEnvironment, localScopeEnv(project, { ...row, pane: binding }));
       const spawnEnv = wake && row.sleep ? { ...agentEnvironment, [DRAIN_ENV]: String(row.sleep.minutes) } : agentEnvironment;
-      const script = yield* writeLaunchFile(join(env.home, ".pi/agent"), `#!/bin/sh\nset -e\n${shellPrelude(row.cwd, spawnEnv, pathPrepend)}${piReceiptSuffix(piReceiptId)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")}`);
+      const launchDir = join(env.home, ".pi/agent");
+      const log = yield* writeLaunchFile(launchDir, "", "stderr.log");
+      const script = yield* writeLaunchFile(launchDir, `#!/bin/sh\nset -e\n${shellPrelude(row.cwd, spawnEnv, pathPrepend)}${piReceiptSuffix(piReceiptId)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")} 2> ${shellQuote(log)}`);
       if (wake && wakeSnapshot) {
         const checked = yield* inspectWakeRestore(project, wakeSnapshot);
         if ((checked.shell?.terminal_id ?? null) !== (wakeShell?.terminal_id ?? null)) return yield* boundWakeUncertain();
@@ -4301,23 +4369,22 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       yield* paneRun(binding.paneId, `exec sh ${shellQuote(script)}`);
       typed = true;
 
-      const wait = yield* waitForSession(binding.paneId, null, () => findSessionFile(row.cwd, row.sessionId, env.home));
+      const wait = yield* waitForSession(binding.paneId, null, () => findSessionFile(row.cwd, row.sessionId, env.home), undefined, undefined, undefined, log);
       const sessionFile = wait.state === "ready" ? wait.sessionFile : null;
       if (wait.state === "ready" && wait.slow) skillNotes.push(slowStartNote(wait));
       if (wait.state === "pending") skillNotes.push(`slow start: Pi still starting after 120 s in ${binding.paneId}; delivery: none (pending). The start argv already carries any work message; inspect the session before any explicit re-prompt.`);
       if (wait.state === "missing") {
-        const tail = wait.tail;
-        const issue = modelOutputIssue(tail);
+        const { source, tail, issue, modelLine } = yield* launchFailureTail(log, "/", wait.tail, { ...row.profile.policy?.env, ...row.profile.env }, "local");
         if (issue?.severity === "error") {
           yield* patchRow(dir, row.name, row.state, [{ type: "LAUNCH_FAILED" }], {
-            delivery: "unproven", events: [...(row.events ?? []), { type: "MODEL_ERROR", at: iso(env), detail: issue.line }],
+            delivery: "unproven", events: [...(row.events ?? []), { type: "MODEL_ERROR", at: iso(env), detail: modelLine.slice(-1500) }],
           });
           if (wake) return yield* new WakeRestoreStop({ result: "failed", message: WAKE_MODEL_ERROR, pane: binding.paneId });
-          return yield* new GuardFailed({ guard: "model-proof", message: `pane ${binding.paneId}: delivery: unproven (model error: ${issue.line})` });
+          return yield* new GuardFailed({ guard: "model-proof", message: `pane ${binding.paneId}: delivery: unproven (model error: ${modelLine.slice(-1500)})${source === "stderr" ? `\nstderr tail (UNTRUSTED):\n${tail}` : ""}` });
         }
         return yield* new GuardFailed({
           guard: "launch",
-          message: `Herdr started ${row.name} but no Pi session appeared in ${binding.paneId}. Pane tail (UNTRUSTED):\n${tail.trim().slice(-1500)}`,
+          message: `Herdr started ${row.name} but no Pi session appeared in ${binding.paneId}. ${source} tail (UNTRUSTED):\n${tail}`,
         });
       }
       let agent = null;

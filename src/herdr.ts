@@ -256,7 +256,7 @@ export const proveStartedPrompt = (path: string, prompt: string, inheritedEntrie
   );
 
 /** Save privately on the provided Proc (SSH-backed remotely), then verify exact bytes and mode. */
-export const writeLaunchFile = (dir: string, script: string, suffix: "launch.sh" | "prompt.txt" = "launch.sh") => Effect.gen(function* () {
+export const writeLaunchFile = (dir: string, script: string, suffix: "launch.sh" | "prompt.txt" | "stderr.log" = "launch.sh") => Effect.gen(function* () {
   const path = `${dir}/m-${randomUUID()}.${suffix}`;
   const proc = yield* Proc;
   const saved = yield* proc.run("node", ["-e", `const fs=require('node:fs');fs.mkdirSync(process.argv[1],{recursive:true});const p=process.argv[2];fs.writeFileSync(p,process.argv[3],{mode:0o600,flag:'wx'});if(fs.readFileSync(p,'utf8')!==process.argv[3]||(fs.statSync(p).mode&0o777)!==0o600)process.exit(1)`, dir, path, script], { cwd: "/", timeoutMs: 10_000 });

@@ -17,7 +17,7 @@ afterEach(() => { vi.unstubAllEnvs(); });
 
 async function open(h: ReturnType<typeof harness>) {
   const dir = makeRepo(join(h.root, "repo"));
-  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "bare commands", reviewTrigger: "weekly", nextAction: "launch", criticalPath: [], space: "w1", sidebar: false, ephemeral: true, cadenceMinutes: 15, musterExtension: "/muster", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "bare commands", reviewTrigger: "weekly", nextAction: "launch", criticalPath: [], space: "w1", sidebar: false, ephemeral: true, cadenceMinutes: 15, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "bare commands" }));
   return dir;
 }
@@ -34,18 +34,18 @@ describe("Muster CLI launch PATH", () => {
     const result = action === "launch" ? parent : await runWith(h, agentLaunch(dir, action === "fork"
       ? { action, name: "second", from: "first", label: "second" }
       : { action, name: "first" }));
-    expect(result.row.restore?.env.PATH).toBe("/muster/bin:/profile/bin:/usr/bin");
-    expect(h.herdr.launcherScripts.some(script => script.includes("export PATH='/muster/bin:/profile/bin:/usr/bin'"))).toBe(true);
+    expect(result.row.restore?.env.PATH).toBe(`${h.root}/bin:/profile/bin:/usr/bin`);
+    expect(h.herdr.launcherScripts.some(script => script.includes(`export PATH='${h.root}/bin:/profile/bin:/usr/bin'`))).toBe(true);
   });
 
   it("prepends the bin to the pane's own PATH instead of typing a long owner PATH", async () => {
-    const long = ["/muster/bin", ...Array.from({ length: 60 }, (_, i) => `/owner/tool-${i}/bin`), process.env.PATH ?? "", "/muster/bin"].join(delimiter);
-    vi.stubEnv("PATH", long);
     const h = harness();
+    const long = [`${h.root}/bin`, ...Array.from({ length: 60 }, (_, i) => `/owner/tool-${i}/bin`), process.env.PATH ?? "", `${h.root}/bin`].join(delimiter);
+    vi.stubEnv("PATH", long);
     const dir = await open(h);
     const result = await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "work", label: "worker", cwd: dir }));
     const typed = h.herdr.calls.filter(call => call.method === "pane.send_input").map(call => String(call.params.text)).join("\n");
-    expect(h.herdr.launcherScripts.join("\n")).toContain(`export PATH='/muster/bin':"$PATH"`);
+    expect(h.herdr.launcherScripts.join("\n")).toContain(`export PATH='${h.root}/bin':"$PATH"`);
     expect(typed).toMatch(/^exec sh '/);
     expect(typed).not.toContain("/owner/tool-0/bin");
     expect(result.row.restore?.env.PATH).toBeUndefined();
@@ -54,8 +54,8 @@ describe("Muster CLI launch PATH", () => {
   it("drops duplicate bin entries from a profile PATH", async () => {
     const h = harness();
     const dir = await open(h);
-    const result = await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "work", label: "worker", cwd: dir, env: { PATH: "/muster/bin:/profile/bin:/muster/bin:/usr/bin" } }));
-    expect(result.row.restore?.env.PATH).toBe("/muster/bin:/profile/bin:/usr/bin");
+    const result = await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "work", label: "worker", cwd: dir, env: { PATH: `${h.root}/bin:/profile/bin:${h.root}/bin:/usr/bin` } }));
+    expect(result.row.restore?.env.PATH).toBe(`${h.root}/bin:/profile/bin:/usr/bin`);
   });
 
   it.each([undefined, "/profile/bin:/usr/bin", "/configured/bin:/usr/bin"])("uses the remote install and remote PATH (%s)", async configuredPath => {

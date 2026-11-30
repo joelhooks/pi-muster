@@ -12,7 +12,7 @@ import { MusterEnv, Proc, type EnvShape, type ProcShape } from "./runtime.ts";
 async function setup(collision = false) {
   const h = harness();
   const dir = makeRepo(join(h.root, "repo"));
-  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "remote delivery", reviewTrigger: "weekly", nextAction: "launch", criticalPath: [], space: "w1", sidebar: false, ephemeral: true, cadenceMinutes: 15, musterExtension: "/muster", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "remote delivery", reviewTrigger: "weekly", nextAction: "launch", criticalPath: [], space: "w1", sidebar: false, ephemeral: true, cadenceMinutes: 15, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "remote delivery" }));
   const remote = new FakeHerdr(h.home);
   const holder = collision ? remote.addPane("w1", "t-holder", dir) : null;

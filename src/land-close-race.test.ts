@@ -16,7 +16,7 @@ async function verifiedWorker() {
   vi.stubEnv("MUSTER_FLEET_COMPUTE", "off");
   const h = harness(); // Injected clock and no-op sleeps; no wall-clock waits.
   const dir = makeRepo(join(h.root, "repo"));
-  await runWith(h, projectOpen({ dir, slug: "race", outcome: "land and close once", nextAction: "launch worker", reviewTrigger: "weekly", space: "w1", ephemeral: true, cadenceMinutes: null, musterExtension: "/muster", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "race", outcome: "land and close once", nextAction: "launch worker", reviewTrigger: "weekly", space: "w1", ephemeral: true, cadenceMinutes: null, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "race", label: "🏁 race", goal: "land and close once" }));
   const brief = join(h.root, "brief.md");
   writeFileSync(brief, "one packet\n");

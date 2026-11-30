@@ -23,7 +23,7 @@ async function setup(ratking: string | null, shimPresent = true) {
     writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${selfLog}"\n${ratking}\n`);
     chmodSync(bin, 0o755);
   }
-  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: "/m", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "probe" }));
   await runWith(h, agentLaunchForeground(dir, { action: "launch", name: "worker", role: "worker", lane: "work", label: "worker", cwd: dir }));
   const lines = (path: string) => existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(line => line.startsWith("retire")) : [];

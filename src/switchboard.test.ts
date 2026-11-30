@@ -163,7 +163,7 @@ describe("desk_answer", () => {
   it("resolves the item in its own queue and nudges the project's Muster desk", async () => {
     const h = harness();
     const dir = makeRepo(join(h.root, "repo"));
-    await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", sidebar: true, ephemeral: true, desk: true, musterExtension: "/m", deskExtension: null }));
+    await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", sidebar: true, ephemeral: true, desk: true, musterExtension: dir, deskExtension: null }));
     await runWith(h, agentLaunch(dir, { action: "launch", name: "desk", role: "desk", lane: "desk", label: "💬 desk", cwd: dir }));
     mkdirSync(join(h.home, ".local", "state", "muster"), { recursive: true });
     writeFileSync(registryPath(h.home), `${JSON.stringify({ slug: "probe", dir, spaceId: "w1", ts: at(1) })}\n`);

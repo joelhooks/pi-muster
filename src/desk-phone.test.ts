@@ -31,7 +31,7 @@ function setup() {
 describe("desk phone over pi-ratking records", () => {
   it("sends once, resolves through deskAnswer, nudges owner and closes with a record receipt", async () => {
     const s = setup(); const dir = makeRepo(join(s.h.root, "rats-nest"));
-    await runWith(s.h, projectOpen({ dir, slug: "rats-nest", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: "/m", deskExtension: null }));
+    await runWith(s.h, projectOpen({ dir, slug: "rats-nest", outcome: "o", reviewTrigger: "r", nextAction: "n", space: "w1", ephemeral: true, desk: true, musterExtension: dir, deskExtension: null }));
     privateFile(registryPath(s.h.home), { slug: "rats-nest", dir, spaceId: "w1", ts: s.h.now.toISOString() });
     await runWith(s.h, agentLaunchForeground(dir, { action: "launch", name: "desk", role: "desk", lane: "desk", label: "desk", cwd: dir }));
     const desk = (await runWith(s.h, load(dir))).agents.find(row => row.name === "desk")!; s.h.live = [desk.sessionId];

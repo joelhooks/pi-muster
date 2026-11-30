@@ -18,7 +18,7 @@ afterEach(() => { vi.unstubAllEnvs(); for (const h of homes.splice(0)) rmSync(h.
 async function fixture() {
   const h = harness(); homes.push(h);
   const dir = makeRepo(join(h.root, "repo"));
-  await runWith(h, projectOpen({ dir, slug: "trace", outcome: "trace facts", reviewTrigger: "weekly", nextAction: "observe", criticalPath: [], space: "w1", sidebar: true, ephemeral: true, musterExtension: "/muster", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "trace", outcome: "trace facts", reviewTrigger: "weekly", nextAction: "observe", criticalPath: [], space: "w1", sidebar: true, ephemeral: true, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "task", label: "task", goal: "one task" }));
   const brief = join(dir, "brief.md"); writeFileSync(brief, "trace\n");
   const launched = await runWith(h, agentLaunchForeground(dir, { action: "launch", name: "worker", role: "worker", lane: "task", label: "worker", clone: true, brief }));

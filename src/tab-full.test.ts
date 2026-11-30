@@ -14,7 +14,7 @@ it("refuses a full local lane tab before allocating a clone, and names the next 
   vi.stubEnv("MUSTER_FLEET_COMPUTE", "off");
   const h = harness();
   const dir = makeRepo(join(h.root, "repo"));
-  await runWith(h, projectOpen({ dir, slug: "full", outcome: "fill a tab", nextAction: "test", reviewTrigger: "weekly", space: "w1", ephemeral: true, cadenceMinutes: null, musterExtension: "/muster", deskExtension: null }));
+  await runWith(h, projectOpen({ dir, slug: "full", outcome: "fill a tab", nextAction: "test", reviewTrigger: "weekly", space: "w1", ephemeral: true, cadenceMinutes: null, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "full", label: "🧱 full", goal: "fill a tab" }));
   const brief = join(h.root, "brief.md");
   writeFileSync(brief, "fill\n");
