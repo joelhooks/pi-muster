@@ -12,6 +12,8 @@ import type { Role } from "./domain.ts";
  * turns, never mid-turn.
  */
 const ENTRY_TYPE = "compact-at";
+// Leave near-line crossings to Pi; a completed run farther past the line should not wait indefinitely.
+const PI_AUTO_SLACK_TOKENS = 16_384;
 
 /**
  * agent_ends that stay over the threshold after a landed compaction before compact-at tries again. A kept tail that is
@@ -36,7 +38,7 @@ export interface PiCompaction { readonly enabled: boolean; readonly reserveToken
 
 /**
  * Pi compacts on its own, inside the run, above `contextWindow - reserveTokens`. When that is at or below compactAt,
- * compact-at only duplicates it, and its `ctx.compact()` aborts the run and leaves the session idle mid-summary: a wake
+ * compact-at defers near that line to avoid duplicating Pi. Its `ctx.compact()` aborts the run and leaves the session idle mid-summary: a wake
  * then starts a turn on the old context and Pi starts a second compaction (drovr-desk-2, 2026-10-17, MacLeod).
  */
 export function piCompactsFirst(threshold: number, contextWindow: number, settings: PiCompaction | undefined): number | null {
@@ -45,22 +47,30 @@ export function piCompactsFirst(threshold: number, contextWindow: number, settin
   return auto <= threshold ? auto : null;
 }
 
-/** Pi 1.3 resolves reserveTokens per model (compaction.modelOverrides); 0.79 ignores the argument. Unreadable settings keep compact-at on. */
-const readPiCompaction = (cwd: string, model?: unknown): PiCompaction | undefined => {
+type PiCompactionLookup = (model?: unknown) => PiCompaction | undefined;
+
+// Snapshot at session_start: a disk edit must not move the estimated auto line of an already-running Pi.
+// Resolve the active model against that same snapshot (Pi 0.79 ignores the model argument).
+const snapshotPiCompaction = (cwd: string): PiCompactionLookup | undefined => {
   try {
     const settings = SettingsManager.create(cwd);
-    return (settings.getCompactionSettings as (model?: unknown) => PiCompaction).call(settings, model);
+    return (model) => {
+      try {
+        return (settings.getCompactionSettings as PiCompactionLookup).call(settings, model);
+      } catch { return undefined; }
+    };
   } catch { return undefined; }
 };
 
-export function registerCompaction(pi: ExtensionAPI, env: Readonly<Record<string, string | undefined>>, piCompaction: (cwd: string, model?: unknown) => PiCompaction | undefined = readPiCompaction) {
+export function registerCompaction(pi: ExtensionAPI, env: Readonly<Record<string, string | undefined>>, snapshot: (cwd: string) => PiCompactionLookup | undefined = snapshotPiCompaction) {
   pi.registerFlag("compact-at", {
     description: "Compact at agent_end when context tokens exceed this count, or 'off'. Muster sets it per role as a cache-cost policy.",
     type: "string",
   });
 
   let threshold: number | null = null;
-  let armed = true;
+  let phase: "armed" | "waiting-for-pi" | "handled" | "retrying-fallback" = "armed";
+  let piCompaction: PiCompactionLookup | undefined;
   let cooldown = 0;
 
   const restore = (ctx: ExtensionContext) => {
@@ -76,14 +86,17 @@ export function registerCompaction(pi: ExtensionAPI, env: Readonly<Record<string
       }
     }
     threshold = value ?? null;
-    armed = true;
+    phase = "armed";
   };
 
-  pi.on("session_start", (_event, ctx) => restore(ctx));
+  pi.on("session_start", (_event, ctx) => {
+    piCompaction = snapshot(ctx.cwd);
+    restore(ctx);
+  });
   // MacLeod, 2026-10-26: a run that grew from the kept tail past the threshold before its first agent_end never saw
   // tokens at or below it, so a landed compaction left compact-at disarmed for good (flowing-pi ccanary: 238K, 276K,
   // 284K, no compaction). Any landed compaction, ours or Pi's, starts a new crossing.
-  pi.on("session_compact", () => { armed = true; cooldown = COOLDOWN_ENDS; });
+  pi.on("session_compact", () => { phase = "armed"; cooldown = COOLDOWN_ENDS; });
 
   pi.on("agent_end", (_event, ctx) => {
     if (threshold === null) return;
@@ -91,24 +104,28 @@ export function registerCompaction(pi: ExtensionAPI, env: Readonly<Record<string
     const tokens = usage?.tokens;
     if (tokens === null || tokens === undefined) return;
     if (tokens <= threshold) {
-      armed = true;
+      phase = "armed";
       cooldown = 0;
       return;
     }
-    if (!armed) return;
+    if (phase === "handled") return;
     if (cooldown > 0) {
       // Limits alarm; they don't loop. Say it once per landed compaction, with the numbers.
       if (cooldown === COOLDOWN_ENDS && ctx.hasUI) ctx.ui.notify(`compact-at: still ${tokens} > ${threshold} tokens after a compaction; trying again in ${COOLDOWN_ENDS} turns. If it repeats, the kept tail exceeds the threshold: raise /compact-at`, "warning");
       cooldown -= 1;
       return;
     }
-    armed = false;
-    const auto = piCompactsFirst(threshold, usage?.contextWindow ?? 0, piCompaction(ctx.cwd, ctx.model));
-    if (auto !== null) {
-      if (ctx.hasUI) ctx.ui.notify(`compact-at: Pi compacts this model at ${auto} tokens, inside the run; standing down at ${threshold}`, "info");
+    const auto = piCompactsFirst(threshold, usage?.contextWindow ?? 0, piCompaction?.(ctx.model));
+    if (auto !== null && tokens <= auto + PI_AUTO_SLACK_TOKENS) {
+      if (phase === "armed" && ctx.hasUI) ctx.ui.notify(`compact-at: Pi compacts this model at ${auto} tokens, inside the run; standing down at ${threshold}`, "info");
+      phase = "waiting-for-pi";
       return;
     }
-    if (ctx.hasUI) ctx.ui.notify(`compact-at: ${tokens} > ${threshold} tokens, compacting`, "info");
+    if (ctx.hasUI) {
+      if (auto === null) ctx.ui.notify(`compact-at: ${tokens} > ${threshold} tokens, compacting`, "info");
+      else if (phase !== "retrying-fallback") ctx.ui.notify(`compact-at: Pi's line ${auto} passed with no compaction; compacting at ${tokens}`, "warning");
+    }
+    phase = "handled";
     ctx.compact({
       onError: (error) => {
         // Pi 1.3.0-p4 refuses a manual compaction while its own runs (MacLeod, 2026-10-17). Pi's brings the context
@@ -117,7 +134,7 @@ export function registerCompaction(pi: ExtensionAPI, env: Readonly<Record<string
           if (ctx.hasUI) ctx.ui.notify("compact-at: Pi is already compacting; standing down", "info");
           return;
         }
-        armed = true;
+        phase = auto === null ? "armed" : "retrying-fallback";
         if (ctx.hasUI) ctx.ui.notify(`compact-at: compaction failed: ${error.message}`, "error");
       },
     });
@@ -137,7 +154,7 @@ export function registerCompaction(pi: ExtensionAPI, env: Readonly<Record<string
         return;
       }
       threshold = value;
-      armed = true;
+      phase = "armed";
       pi.appendEntry(ENTRY_TYPE, { threshold: value === null ? "off" : value });
       ctx.ui.notify(`compact-at: ${value ?? "off"}`, "info");
     },
