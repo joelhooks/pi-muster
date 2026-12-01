@@ -335,6 +335,21 @@ export const LaunchJob = Schema.Struct({
 export type LaunchJob = typeof LaunchJob.Type;
 export const decodeLaunchJob = Schema.decodeUnknownSync(LaunchJob);
 
+export const LaunchFile = Schema.Struct({
+  path: Schema.String.check(Schema.isPattern(/^\/.*\/m-[a-f0-9-]{36}\.(?:launch\.sh|(?:context\.)?prompt\.txt|stderr\.log)$/)),
+  dev: Schema.String.check(Schema.isPattern(/^\d+$/)),
+  ino: Schema.String.check(Schema.isPattern(/^\d+$/)),
+});
+export type LaunchFile = typeof LaunchFile.Type;
+export const decodeLaunchFile = Schema.decodeUnknownSync(LaunchFile);
+/** Private host-local disposition receipts, not part of the shared project catalog. */
+const RetainedLaunchFile = Schema.Struct({
+  file: LaunchFile, nonce: LaunchJobId, pane: PaneBinding, machine: Schema.String,
+  kind: Schema.Literals(["stderr", "system-prompt"]),
+});
+export type RetainedLaunchFile = typeof RetainedLaunchFile.Type;
+export const decodeRetainedLaunchFiles = Schema.decodeUnknownSync(Schema.Array(RetainedLaunchFile));
+
 export const AgentRow = Schema.Struct({
   machine: Schema.String.pipe(Schema.withDecodingDefaultKey(Effect.succeed("local"))),
   intercomAddress: Schema.optionalKey(Schema.String),

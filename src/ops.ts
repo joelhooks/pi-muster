@@ -32,7 +32,7 @@ import {
 import type { LaunchKind, ProfileInput } from "./argv.ts";
 import { appendDesk, deskRecord, queuePath, readDesk } from "./desk.ts";
 import { AUTOLAND_CAP, autolandDue, autolandEligible, findLanding, landingEvidence } from "./autoland.ts";
-import type { LaunchJob, AgentRow, CheckOutcome, DeskItem, DeskKind, Lane, LaunchProfile, Mode, Packet, PacketGate, PeonPacketSource, PeonExportReceipt, PaneBinding, Project, RestoreCommand, Role, Thinking } from "./domain.ts";
+import type { LaunchJob, RetainedLaunchFile, AgentRow, CheckOutcome, DeskItem, DeskKind, Lane, LaunchProfile, Mode, Packet, PacketGate, PeonPacketSource, PeonExportReceipt, PaneBinding, Project, RestoreCommand, Role, Thinking } from "./domain.ts";
 import { decodeWatchdogProbes, decodeWatchdogTails, decodePacketCorrection, decodePacketReportText, decodePeonIntake, GateReceipt, Project as ProjectSchema, SessionId, CACHE_WARM_CADENCE_MINUTES, MAX_CADENCE_MINUTES, TERMINAL_PACKET_STATES, decodeAgentName, decodeDeployLevel, decodeDeployRule, DEPLOY_RULE_CAPS, decodePolicy, decodeSlug, effectivePolicy, isTempPath, mergePolicy, policyComms, silenceLimits, unknownCommsNote } from "./domain.ts";
 import { GuardFailed, IllegalTransition, InputError, NotFound, PacketCheckFailed, ProcError, StoreError } from "./errors.ts";
 import { busyQueue, gatesLine } from "./fleet.ts";
@@ -44,6 +44,8 @@ import {
   proveStartedPrompt,
   paneWorking,
   writeLaunchFile,
+  retireLaunchFile,
+  settleLauncher,
   paneClose,
   paneGet,
   paneList,
@@ -74,14 +76,14 @@ import { DEFAULT_GENERATED, isGenerated, isTranscriptPath, transcriptRescueScrip
 
 import { localWakeRefusal, localWorkerWrap, wrapForName, savedMachines, remotePullReceipt, sidecarRoots, sidecarRootsScript, cleanupRemoteBrief, cloneUrl, transferredBriefSource, decodeRemoteNote, defaultCloneMachine, machineConfig, mapPath, mapWorkerPath, onRemote, prerequisites, readyForRemoteLaunch, remoteNode, sshProc, syncRemoteBrief, withMachineLaunchLock, launchReservationKey, liveLaunchReservations, reserveLaunch } from "./remote.ts";
 import { DEFAULT_GATE_TIMEOUT_MIN, placeAgent, codemodeNote, laneLaunchPolicy, badToolNames, decodeCallsignClaim, decodeCallsignRelease, decodeToolLoadout, withRoleLaunch } from "./domain.ts";
-import { decodeAgentRow, decodeRemotePacket, decodeAgentLaunchRequest, decodeLaunchJob, decodeLaunchJobId, decodeWakeIdentity, decodeCrashFiles, decodePiProcessVerdict } from "./domain.ts";
+import { decodeAgentRow, decodeRemotePacket, decodeAgentLaunchRequest, decodeLaunchJob, decodeLaunchJobId, decodeRetainedLaunchFiles, decodeWakeIdentity, decodeCrashFiles, decodePiProcessVerdict } from "./domain.ts";
 import { remoteCommsEnvironment } from "./comms.ts";
 import { OWNER_ALIASES, ownerName, ownerSelfName, registeredCatalogs, subscribedSwitchboards } from "./comms-ratking.ts";
 import { type LaunchMailResult, launchOwnerRatkingName, ratkingCliPath, sendLaunchMail } from "./launch-mail.ts";
 import { BOT_EMAIL, BOT_NAME, Comms, MusterEnv, Proc, git, must, type ProcShape } from "./runtime.ts";
 import { CACHE_TTL_MS, readSessionCost, sessionMtimeMs } from "./session-file.ts";
 import type { SessionCost } from "./session-file.ts";
-import { CRASH_FILES_SCRIPT, PI_PROCESS_SCAN, PI_PROCESS_SCRIPT, crashLogMatch, lastSessionEntry, localCrashFiles } from "./pane-crash.ts";
+import { CRASH_FILES_SCRIPT, PI_ATTEMPT_SCRIPT, PI_PROCESS_SCAN, PI_PROCESS_SCRIPT, crashLogMatch, lastSessionEntry, localCrashFiles } from "./pane-crash.ts";
 import { nudgeSwitchboards } from "./switchboard-ops.ts";
 import { deliverOwnerItem } from "./owner-queue.ts";
 import { probeOrder, reusableJudgment, watchdogHead, remoteWatchdogScript, artifactMtime, judgeProgress, previousJudgment, progressFlags, sessionProgress, watchdogFingerprint, watchdogLimits, watchdogTail, workingRow, type WatchdogJudge } from "./watchdog.ts";
@@ -124,7 +126,7 @@ const gateTimedOut = (project: Project) => (error: { readonly message: string })
   : null;
 const CLOSE_READ_LINES = 40;
 /** Pi expands @files before its first message; extra instructions travel in one complete file. */
-const startPrompt = (row: AgentRow, prompt: string | undefined, dir: string) => Effect.gen(function* () {
+const startPrompt = (row: AgentRow, prompt: string | undefined, dir: string, attempt: string) => Effect.gen(function* () {
   let text = workPrompt(row, prompt);
   if (!text) return { expected: undefined };
   if (row.brief) {
@@ -133,8 +135,9 @@ const startPrompt = (row: AgentRow, prompt: string | undefined, dir: string) => 
     text = `${text}\n\n<file name="${row.brief}">\n${contents}\n</file>`;
   }
   if (text.length > 800 || text.includes("\n") || text.startsWith("@")) {
-    const path = yield* writeLaunchFile(dir, text, "prompt.txt");
-    return { promptFile: path, expected: `<file name="${path}">\n${text}\n</file>\n`, repairPrompt: `Read the complete work prompt at ${path}. Do the work it describes.` };
+    const allocation = yield* writeLaunchFile(dir, text, "prompt.txt", attempt);
+    const path = allocation.path;
+    return { allocation, promptFile: path, expected: `<file name="${path}">\n${text}\n</file>\n`, repairPrompt: `Read the complete work prompt at ${path}. Do the work it describes.` };
   }
   return { prompt: text, expected: text, repairPrompt: text };
 });
@@ -194,8 +197,8 @@ export function scratchCleanupNote(scratch: string): string {
   return `Your scratch path is ${scratch}. This row owns it. Clean your disposable scratch before close with \`gio trash <path>\` on Linux or \`trash <path>\` on macOS: it is reversible and dcg allows it. Never use \`rm -rf\` or \`find -delete\`. Report anything that must survive. Close removes the directory only if empty. If dcg refuses cleanup, stop and report the path and size; do not try a second destructive command.`;
 }
 
-/** Muster's own per-attempt scratch note (writeLaunchFile's m-<uuid>.prompt.txt in the launch dir), not a caller prompt. */
-export const isScratchNote = (path: string, promptDir: string) => dirname(path) === promptDir && /^m-[0-9a-f-]{36}\.prompt\.txt$/.test(basename(path));
+/** Current and legacy scratch note paths. This filters profile inputs; it does not authorize deletion. */
+export const isScratchNote = (path: string, promptDir: string) => dirname(path) === promptDir && /^m-[0-9a-f-]{36}\.(?:context\.)?prompt\.txt$/.test(basename(path));
 
 /** A brief written in the same tool batch can land a moment after the launch reads it; wait briefly before refusing. */
 export const readableBrief = (brief: string) => Effect.gen(function* () {
@@ -441,11 +444,12 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
       .pipe(Effect.orElseSucceed(() => join(cwd, ".pi/muster")))).trim();
     yield* must("mkdir", ["-p", scratch], { cwd, timeoutMs: 10_000 });
     const scratchNote = `${scratchCleanupNote(scratch)}${syncedBrief ? `\n${syncedBrief.note}` : ""}`;
-    const contextFile = yield* writeLaunchFile(promptDir, scratchNote, "prompt.txt");
+    const piReceiptId = randomUUID();
+    const contextFile = yield* writeLaunchFile(promptDir, scratchNote, "context.prompt.txt", piReceiptId);
     // A retried or restored row inherits the last attempt's scratch note; replace it, never stack another.
-    row = { ...row, profile: { ...row.profile, appendSystemPrompt: [...row.profile.appendSystemPrompt.filter(path => !isScratchNote(path, promptDir)), contextFile] } };
+    row = { ...row, profile: { ...row.profile, appendSystemPrompt: [...row.profile.appendSystemPrompt.filter(path => !isScratchNote(path, promptDir)), contextFile.path] } };
     const launchProfile = extensionsFor({ ...project, musterExtension: machine.musterExtension, deskExtension: project.deskExtension ? mapPath(project.deskExtension, machine) : null }, row);
-    const message = wake ? { prompt: WAKE_PROMPT, expected: undefined } : params.action === "restore" && params.prompt === undefined && params.brief === undefined ? { expected: undefined } : yield* startPrompt(row, params.prompt, promptDir);
+    const message = wake ? { prompt: WAKE_PROMPT, expected: undefined } : params.action === "restore" && params.prompt === undefined && params.brief === undefined ? { expected: undefined } : yield* startPrompt(row, params.prompt, promptDir, piReceiptId);
     cloneNotes.push(scratchNote);
     const inheritedEntries = message.expected ? yield* inheritedStartEntries(params.action === "fork" ? parentSessionFile : params.action === "restore" ? sessionFile : existing?.cwd === cwd ? existing.sessionFile : null) : 1;
     const argv = buildArgv({ kind: params.action === "adopt" ? "launch" : params.action, sessionId: row.sessionId, sessionFile, parentSessionFile, profile: launchProfile, musterExtension: machine.musterExtension, ...message });
@@ -535,11 +539,10 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
       const logDir = promptDir;
       yield* must("mkdir", ["-p", logDir], { cwd, timeoutMs: 10_000 });
       const launchLog = (yield* must("mktemp", [join(logDir, `launch-${name}-XXXXXXXX`)], { cwd, timeoutMs: 10_000 })).trim();
-      const piReceiptId = env.createId();
       if (params.action !== "restore") yield* guardLaunchShell(binding.paneId);
       const spawnEnv = wake ? { ...agentEnvironment, MUSTER_OWNER: row.owner, [DRAIN_ENV]: String(row.sleep?.minutes ?? wake.minutes) } : agentEnvironment;
       // MUSTER_START marks this start's Pi for remoteStartProbe; launcher only, never the row's restore env.
-      const script = yield* writeLaunchFile(logDir, `#!/bin/sh\nset -e\n${shellPrelude(cwd, { ...spawnEnv, MUSTER_START: piReceiptId })}${piReceiptSuffix(piReceiptId)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")} 2> ${shellQuote(launchLog)}`);
+      const script = yield* writeLaunchFile(logDir, `#!/bin/sh\nset -e\n${shellPrelude(cwd, { ...spawnEnv, MUSTER_START: piReceiptId })}${piReceiptSuffix(piReceiptId)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")} 2> ${shellQuote(launchLog)}`, "launch.sh", piReceiptId);
       // The pane never shows Pi's start line (stderr goes to launchLog) and the session file is on the remote, so read both.
       // A restore's file predates this start: only one that grew since the baseline is evidence. Growth cannot come from a
       // second Pi on the same session because restore refuses first while any pane on this machine still runs it: the
@@ -568,7 +571,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
         wake.onInput(row);
         typed = true;
       }
-      yield* paneRun(binding.paneId, `exec sh ${shellQuote(script)}`);
+      yield* paneRun(binding.paneId, `exec sh ${shellQuote(script.path)}`);
       typed = true;
 
       const wait = yield* waitForSession(binding.paneId, null, () => null, undefined, probe, hostLoad);
@@ -622,7 +625,13 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
         return yield* new GuardFailed({ guard: "tool-loadout", message: `machine ${nameOfMachine}: pane ${binding.paneId}: ${loadout.failure}. Its Pi is still running; ${toolLoadoutNext(project, row)}` });
       }
       const repair = proof?.state === "unproven" ? { tool: "herdr_agent", args: { action: "prompt", target: binding.paneId, prompt: proof.repairPrompt ?? prompt } } : null;
-      const piReceipt = yield* readPiReceipt(wait.sessionFile.split("/.pi/agent/sessions/")[0]!, piReceiptId);
+      const receiptHome = agentEnvironment.HOME ?? remoteHome;
+      let piReceipt: string;
+      if (proof?.state !== "unproven" && (yield* launchReadProven(binding, wait.sessionFile))) {
+        yield* settlePriorLaunchFiles(dir, row, { kind: "system-prompt", file: contextFile, pane: binding, nonce: piReceiptId, machine: row.machine });
+        if ("allocation" in message && message.allocation) yield* retireLaunchFile(message.allocation);
+        piReceipt = yield* settleLauncher(script, receiptHome, piReceiptId);
+      } else piReceipt = yield* readPiReceipt(receiptHome, piReceiptId);
       return { row, argv, readiness: "proven", proof, ...(repair ? { repair } : {}), sessionIdMatched: actual === requestedId, notes: [...resolved.notes, ...cloneNotes, ...restoreNotes, piReceipt, ...remotePullReceipt(policyComms(project.policy)), ...(repair ? [`delivery: unproven: ${proof?.state === "unproven" ? proof.detail : ""}; inspect before repair: ${JSON.stringify(repair)}`] : [])] };
     });
     // A later error leaves a row whose pane already hosts a Pi launching, not failed: its Pi is starting or running.
@@ -1374,6 +1383,56 @@ const crashAction = (dir: string, row: AgentRow) => row.state === "crashed"
 const probePiProcess = (sessionId: string, ...paneIds: string[]) =>
   must("node", ["-e", PI_PROCESS_SCRIPT, sessionId, ...paneIds], { cwd: "/", timeoutMs: 5_000 }).pipe(
     Effect.flatMap(text => decodeJsonWith(decodePiProcessVerdict, text)), Effect.orElseSucceed(() => "unverified" as const));
+
+/** A pre-existing restore journal (or cached path) alone cannot prove sh has read this attempt's launcher. */
+const launchReadProven = (binding: PaneBinding, sessionFile: string) => paneGet(binding.paneId).pipe(
+  Effect.map(pane => pane?.terminal_id === binding.terminalId && pane.agent === "pi" &&
+    pane.agent_session?.kind === "path" && pane.agent_session.value === sessionFile), Effect.orElseSucceed(() => false));
+
+const referencedLaunchFile = (project: Project, machine: string, path: string) => project.agents.some(row => row.machine === machine && (
+  row.brief === path || row.profile.appendSystemPrompt.includes(path) || row.profile.policy?.appendSystemPrompt?.includes(path) ||
+  row.restore?.argv.some(arg => arg === path || arg === `@${path}`)));
+
+/** Existing launch/close hands settle exact receipts. Older catalog writers need not know about this private sidecar. */
+const settlePriorLaunchFiles = (dir: string, row: AgentRow, added?: RetainedLaunchFile) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const path = join(env.home, ".local/state/muster/launch-files", createHash("sha256").update(dir).digest("hex"), `${row.name}.json`);
+  const read = () => existsSync(path) ? decodeRetainedLaunchFiles(JSON.parse(readFileSync(path, "utf8"))) : [];
+  const write = (files: readonly RetainedLaunchFile[]) => {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const temp = `${path}.${randomUUID()}.tmp`;
+    writeFileSync(temp, JSON.stringify(files), { mode: 0o600, flag: "wx" });
+    try { renameSync(temp, path); } finally { if (existsSync(temp)) unlinkSync(temp); }
+  };
+  const sameRow = (project: Project) => project.agents.some(agent => agent.name === row.name && agent.machine === row.machine &&
+    agent.sessionId === row.sessionId && agent.pane?.terminalId === row.pane?.terminalId);
+  const files = yield* mutate(dir, project => Effect.try({
+    try: () => {
+      const files = read();
+      if (!sameRow(project)) return [project, []] as const;
+      if (added) write([...files, added]);
+      return [project, files] as const;
+    }, catch: () => input("launch file receipts unavailable"),
+  }));
+  const retired = new Set<string>();
+  for (const item of files) {
+    if (item.machine !== row.machine) continue;
+    const project = yield* load(dir);
+    if (!sameRow(project) || referencedLaunchFile(project, row.machine, item.file.path)) continue;
+    const location = yield* locatePane(item.pane).pipe(Effect.result);
+    if (location._tag === "Failure" || (location.success && !idleRestoreShell(location.success))) continue;
+    const verdict = yield* must("node", ["-e", PI_ATTEMPT_SCRIPT, item.nonce], { cwd: "/", timeoutMs: 5000 }).pipe(
+      Effect.flatMap(text => decodeJsonWith(decodePiProcessVerdict, text)), Effect.orElseSucceed(() => "unverified" as const));
+    if (verdict !== "absent") continue;
+    const latest = yield* load(dir);
+    if (!sameRow(latest) || referencedLaunchFile(latest, row.machine, item.file.path)) continue;
+    if (yield* retireLaunchFile(item.file)) retired.add(item.nonce);
+  }
+  if (retired.size) yield* mutate(dir, project => Effect.try({
+    try: () => { write(read().filter(item => !retired.has(item.nonce))); return [project, undefined] as const; },
+    catch: () => input("launch file receipts unavailable"),
+  }));
+}).pipe(Effect.catch(() => Effect.sync(() => console.error("muster: could not settle launch-file receipts; files kept when unverified"))));
 
 /** Both passes observe Herdr; neither sends input nor closes a pane to declare a crash. */
 const observeCrash = (dir: string, row: AgentRow, pane: PaneInfo | null | undefined, act: boolean) => Effect.gen(function* () {
@@ -3444,7 +3503,7 @@ try {
   environment.MUSTER_RESTART_GATE = gate;
   const argv = buildArgv({ kind: "fork", sessionId: row.sessionId, sessionFile: null, parentSessionFile: forkSource, profile: forkProfile, musterExtension: launchProject.musterExtension, prompt });
   if (!remote && distilled.extensions?.length) yield* requireLocalArgvPaths(project, row, forkProfile, argv);
-  const receipt = env.createId();
+  const receipt = randomUUID();
   const spawnEnv = row.sleep ? { ...environment, [DRAIN_ENV]: String(row.sleep.minutes) } : environment;
   // A desk replacement is also a split in its own tab, never a fresh desk tab.
   // The root binding transfers with the row so closing the old root cannot strand the lane.
@@ -3456,16 +3515,17 @@ try {
       if (machine) spawnEnv.MUSTER_REMOTE_ROW = JSON.stringify({ ...row, pane: binding });
       else if (wrap.length) Object.assign(spawnEnv, localScopeEnv(project, { ...row, pane: binding }));
       // MUSTER_START marks this start's Pi for remoteStartProbe; launcher only, never the row's restore env.
-      const log = remote ? undefined : yield* writeLaunchFile(launchDir, "", "stderr.log");
-      const script = yield* writeLaunchFile(launchDir, `#!/bin/sh\nset -e\n${shellPrelude(old.cwd, { ...spawnEnv, MUSTER_START: receipt }, environment.PATH === undefined ? bin : undefined)}${piReceiptSuffix(receipt)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")}${log ? ` 2> ${shellQuote(log)}` : ""}`);
+      const log = remote ? undefined : yield* writeLaunchFile(launchDir, "", "stderr.log", receipt);
+      const script = yield* writeLaunchFile(launchDir, `#!/bin/sh\nset -e\n${shellPrelude(old.cwd, { ...spawnEnv, MUSTER_START: receipt }, environment.PATH === undefined ? bin : undefined)}${piReceiptSuffix(receipt)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")}${log ? ` 2> ${shellQuote(log.path)}` : ""}`, "launch.sh", receipt);
       yield* guardLaunchShell(binding.paneId, sleeping ? binding.terminalId : undefined);
       // fleet desk, 2026-11-30: on pennywise Herdr registered replacements late and the fork's history hid Pi's start line,
       // so restart closed live replacements at 11 s. A remote row reads its start evidence on its own machine.
       const started = remote ? yield* remoteStartProbe({ dirs: [sessionDirFor(row.cwd, remoteHome!), dirname(liveSessionFile)], sessionId: row.sessionId, nonce: receipt }) : null;
-      yield* paneRun(binding.paneId, `exec sh ${shellQuote(script)}`);
-      const wait = yield* waitForSession(binding.paneId, null, remote ? undefined : () => findSessionFile(row.cwd, row.sessionId, env.home), `exec sh ${shellQuote(script)}`, started?.probe, started?.load, log);
+      const launchCommand = `exec sh ${shellQuote(script.path)}`;
+      yield* paneRun(binding.paneId, launchCommand);
+      const wait = yield* waitForSession(binding.paneId, null, remote ? undefined : () => findSessionFile(row.cwd, row.sessionId, env.home), launchCommand, started?.probe, started?.load, log?.path);
       if (wait.state !== "ready") {
-        const detail = log ? yield* launchFailureTail(log, "/", wait.tail, row.profile.env, "local") : null;
+        const detail = log ? yield* launchFailureTail(log.path, "/", wait.tail, row.profile.env, "local") : null;
         return yield* input(`restart failed before rebind: discovery timeout: replacement session ${wait.state}; old agent untouched; inspect the replacement launch before retrying${detail ? `\n${detail.source} tail (UNTRUSTED):\n${detail.tail}` : ""}`);
       }
       const id = sessionIdFromFile(wait.sessionFile);
@@ -3589,6 +3649,10 @@ try {
         if (sleeping && takenFrom !== undefined) notes.push(yield* tellTakenOwner(project, old, takenFrom, overrides.takeover!.reason));
       }
       yield* paneRename(binding.paneId, row.profile.label).pipe(Effect.catch(() => Effect.void));
+      if (proof.state === "proven") {
+        yield* settlePriorLaunchFiles(dir, row, log ? { kind: "stderr", file: log, nonce: receipt, pane: binding, machine: row.machine } : undefined);
+        notes.push(yield* settleLauncher(script, spawnEnv.HOME ?? remoteHome ?? env.home, receipt));
+      }
       return { row, argv, readiness: proof.state === "proven" ? "proven" : "rebound; delivery unproven", proof, sessionIdMatched: argv.includes(id), notes, ...(self ? { endSession: { oldPane, replacementPane: binding, name: old.name } } : {}) };
     }),
     fresh => phase === "rebound" ? Effect.void : closeOwnedPane({ paneId: fresh.pane_id, terminalId: fresh.terminal_id, tabId: fresh.tab_id, openedByMuster: true }, dir, "failed restart replacement").pipe(Effect.catch(() => Effect.void)),
@@ -3677,11 +3741,13 @@ const reconcileLocalDeskSleep = (dir: string, row: AgentRow, act: boolean, snaps
   const env = yield* MusterEnv;
   const asleep: AgentRow = { ...row, state: yield* stepAgent(row.name, row.state, { type: "DRAINED" }), updatedAt: iso(env) };
   if (!act) return asleep;
-  return yield* mutate(dir, current => Effect.gen(function* () {
+  const saved = yield* mutate(dir, current => Effect.gen(function* () {
     const latest = yield* findRow(current, row.name);
     if (!sameSleepRow(latest, row)) return yield* input("desk changed during sleep reconciliation; recheck next pass");
     return [withRow(current, asleep), asleep] as const;
   }));
+  yield* settlePriorLaunchFiles(dir, saved);
+  return saved;
 });
 
 /** Record manual resumption without directing any input to its pane. */
@@ -4338,7 +4404,8 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     if (modelNote) skillNotes.push(modelNote);
     const kind: LaunchKind = params.action;
     const launchProfile = extensionsFor(project, row);
-    const message = wake ? { prompt: WAKE_PROMPT, expected: undefined } : kind === "restore" && params.prompt === undefined && params.brief === undefined ? { expected: undefined } : yield* startPrompt(row, params.prompt, join(env.home, ".pi/agent"));
+    const piReceiptId = randomUUID();
+    const message = wake ? { prompt: WAKE_PROMPT, expected: undefined } : kind === "restore" && params.prompt === undefined && params.brief === undefined ? { expected: undefined } : yield* startPrompt(row, params.prompt, join(env.home, ".pi/agent"), piReceiptId);
     const inheritedEntries = message.expected ? yield* inheritedStartEntries(kind === "fork" ? row.parentSessionFile : kind === "restore" ? row.sessionFile : existing?.cwd === row.cwd ? existing.sessionFile ?? findSessionFile(row.cwd, row.sessionId, env.home) : null) : 1;
     const argv = buildArgv({
       kind,
@@ -4364,7 +4431,6 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       agentEnvironment.PATH = [musterBin, ...agentEnvironment.PATH.split(":").filter(path => path && path !== musterBin)].join(":");
     }
     const pathPrepend = agentEnvironment.PATH === undefined ? musterBin : undefined;
-    const piReceiptId = env.createId();
     const prepareLocal = mutate(dir, (current) => Effect.gen(function* () {
       const previous = current.agents.find(agent => agent.name === row.name);
       if (wake && (!wakeSnapshot || current.agents.filter(agent => agent.name === row.name).length !== 1 ||
@@ -4410,8 +4476,8 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       if (wrap.length) Object.assign(agentEnvironment, localScopeEnv(project, { ...row, pane: binding }));
       const spawnEnv = wake && row.sleep ? { ...agentEnvironment, [DRAIN_ENV]: String(row.sleep.minutes) } : agentEnvironment;
       const launchDir = join(env.home, ".pi/agent");
-      const log = yield* writeLaunchFile(launchDir, "", "stderr.log");
-      const script = yield* writeLaunchFile(launchDir, `#!/bin/sh\nset -e\n${shellPrelude(row.cwd, spawnEnv, pathPrepend)}${piReceiptSuffix(piReceiptId)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")} 2> ${shellQuote(log)}`);
+      const log = yield* writeLaunchFile(launchDir, "", "stderr.log", piReceiptId);
+      const script = yield* writeLaunchFile(launchDir, `#!/bin/sh\nset -e\n${shellPrelude(row.cwd, { ...spawnEnv, MUSTER_START: piReceiptId }, pathPrepend)}${piReceiptSuffix(piReceiptId)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")} 2> ${shellQuote(log.path)}`, "launch.sh", piReceiptId);
       if (wake && wakeSnapshot) {
         const checked = yield* inspectWakeRestore(project, wakeSnapshot);
         if ((checked.shell?.terminal_id ?? null) !== (wakeShell?.terminal_id ?? null)) return yield* boundWakeUncertain();
@@ -4427,15 +4493,15 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
         wake.onInput({ ...row, pane: binding });
         typed = true; // Herdr may accept input even if the request times out.
       }
-      yield* paneRun(binding.paneId, `exec sh ${shellQuote(script)}`);
+      yield* paneRun(binding.paneId, `exec sh ${shellQuote(script.path)}`);
       typed = true;
 
-      const wait = yield* waitForSession(binding.paneId, null, () => findSessionFile(row.cwd, row.sessionId, env.home), undefined, undefined, undefined, log);
+      const wait = yield* waitForSession(binding.paneId, null, () => findSessionFile(row.cwd, row.sessionId, env.home), undefined, undefined, undefined, log.path);
       const sessionFile = wait.state === "ready" ? wait.sessionFile : null;
       if (wait.state === "ready" && wait.slow) skillNotes.push(slowStartNote(wait));
       if (wait.state === "pending") skillNotes.push(`slow start: Pi still starting after 120 s in ${binding.paneId}; delivery: none (pending). The start argv already carries any work message; inspect the session before any explicit re-prompt.`);
       if (wait.state === "missing") {
-        const { source, tail, issue, modelLine } = yield* launchFailureTail(log, "/", wait.tail, { ...row.profile.policy?.env, ...row.profile.env }, "local");
+        const { source, tail, issue, modelLine } = yield* launchFailureTail(log.path, "/", wait.tail, { ...row.profile.policy?.env, ...row.profile.env }, "local");
         if (issue?.severity === "error") {
           yield* patchRow(dir, row.name, row.state, [{ type: "LAUNCH_FAILED" }], {
             delivery: "unproven", events: [...(row.events ?? []), { type: "MODEL_ERROR", at: iso(env), detail: modelLine.slice(-1500) }],
@@ -4455,7 +4521,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
         agent = named.agent;
       }
       yield* paneRename(binding.paneId, row.profile.label).pipe(Effect.catch(() => Effect.void));
-      return { binding, agent, sessionFile, pending: wait.state === "pending" };
+      return { binding, agent, sessionFile, pending: wait.state === "pending", script, log };
     }).pipe(Effect.tapError(() => failLaunch()), Effect.mapError(error => typed ? error : markBeforeTyping(jobId)(error)));
 
     const actualId = launched.sessionFile ? sessionIdFromFile(launched.sessionFile) : null;
@@ -4496,7 +4562,12 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       running = yield* patchRow(dir, row.name, running.state, [{ type: "FAIL" }], { events: [...(running.events ?? []), { type: "TOOLS_MISSING", at: iso(env), detail: loadout.failure }] });
       return yield* new GuardFailed({ guard: "tool-loadout", message: `pane ${launched.binding.paneId}: ${loadout.failure}. Its Pi is still running; ${toolLoadoutNext(project, running)}` });
     }
-    skillNotes.push(yield* readPiReceipt(agentEnvironment.HOME ?? env.home, piReceiptId));
+    const receiptHome = agentEnvironment.HOME ?? env.home;
+    if (launched.sessionFile && proof?.state !== "unproven" && (yield* launchReadProven(launched.binding, launched.sessionFile))) {
+      yield* settlePriorLaunchFiles(dir, running, { kind: "stderr", file: launched.log, nonce: piReceiptId, pane: launched.binding, machine: running.machine });
+      if ("allocation" in message && message.allocation) yield* retireLaunchFile(message.allocation);
+      skillNotes.push(yield* settleLauncher(launched.script, receiptHome, piReceiptId));
+    } else skillNotes.push(yield* readPiReceipt(receiptHome, piReceiptId));
     const tokens = yield* publishTokens(yield* load(dir));
     return {
       row: running,
@@ -4864,6 +4935,7 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
     const localWrap = row.machine === "local" ? yield* localWorkerWrap(row).pipe(Effect.orElseSucceed(() => [])) : [];
     if (row.state === "closed") {
       const scope = yield* stopWorkerScope(project, row, localWrap);
+      if (row.machine === "local") yield* settlePriorLaunchFiles(dir, row);
       const retirement = yield* retireClone(dir, row, params.force === true, params.takeover);
       const latest = (yield* load(dir)).agents.find(agent => agent.name === row.name)!;
       return { row: latest, restore: latest.restore ?? { cwd: row.cwd, argv: [], env: {} }, cloneError: retirement.cloneError, notes: [...scope, ...retirement.notes, ...(retirement.cloneError ? [retirement.cloneError] : [])] };
@@ -4925,6 +4997,7 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
     }));
 
     notes.push(...yield* stopWorkerScope(project, row, localWrap));
+    yield* settlePriorLaunchFiles(dir, closed);
     const retirement = yield* retireClone(dir, closed, params.force === true, params.takeover);
     notes.push(...retirement.notes);
     if (retirement.cloneError) notes.push(retirement.cloneError);

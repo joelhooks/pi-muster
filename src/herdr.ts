@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { Effect } from "effect";
-import { decodeFirstTurnEntry, decodeSessionSlice, decodeSessionEntryCount } from "./domain.ts";
+import { decodeFirstTurnEntry, decodeLaunchFile, decodeLaunchJobId, decodeSessionSlice, decodeSessionEntryCount, decodeWatchdogEntry, type LaunchFile } from "./domain.ts";
 import {
   HERDR_TRANSPORT_GRACE_MS,
   type HerdrError,
@@ -127,12 +127,36 @@ export const FIRST_TURN_MS = 90_000;
  */
 export const FIRST_TURN_WORKING_MAX_MS = 15 * 60_000;
 
-/** Short shell probe runs in the pane's actual PATH; it never changes launch argv. */
-export const piReceiptSuffix = (id: string) => ` && { (umask 077; { command -v pi; pi --version; } >~/.pi/agent/m-${id}.pi) & }`;
-export const readPiReceipt = (home: string, id: string) => sessionSlice(`${home}/.pi/agent/m-${id}.pi`, 0).pipe(
-  Effect.map(slice => `Pi binary: ${slice.text.trim().split("\n")[0] || "unknown"}; pi version: ${slice.text.trim().split("\n").slice(1).join(" ") || "unknown"}`),
-  Effect.catch(() => Effect.succeed("Pi binary: unknown; pi version: unknown")),
-);
+/** Publish only after closing the writer. If the successful attempt already retired its launcher ($0),
+ * this late writer retires its own receipt. Failed/uncertain attempts leave $0 available for recovery. */
+export const piReceiptSuffix = (id: string) => ` && { (umask 077; receipt=~/.pi/agent/m-${id}.pi;
+  temp=$(mktemp "$receipt.XXXXXXXX") || exit;
+  trap 'rm -f "$temp"' EXIT;
+  { command -v pi && pi --version; } >"$temp" && ln "$temp" "$receipt" && {
+    [ -e "$0" ] || { [ "$temp" -ef "$receipt" ] && rm -f "$receipt"; };
+  }
+) </dev/null >/dev/null 2>&1 & }`;
+export const readPiReceipt = (home: string, id: string, retire = false) => Effect.gen(function* () {
+  const unknown = "Pi binary: unknown; pi version: unknown";
+  if (!/^[a-zA-Z0-9-]+$/.test(id)) return unknown;
+  const proc = yield* Proc;
+  const result = yield* proc.run("node", ["-e", `const fs = require('node:fs');
+const [file, retire] = process.argv.slice(1);
+const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+try {
+  const s = fs.fstatSync(fd,{bigint:true});
+  if (!s.isFile() || s.uid !== BigInt(process.getuid()) || (s.mode & 0o777n) !== 0o600n || s.size > 8192n) process.exit(2);
+  const text = fs.readFileSync(fd, 'utf8');
+  if (retire === 'retire') {
+    const now = fs.lstatSync(file,{bigint:true});
+    if (now.ino === s.ino && now.dev === s.dev) fs.unlinkSync(file);
+  }
+  process.stdout.write(text);
+} finally { fs.closeSync(fd); }`, join(home, ".pi/agent", `m-${id}.pi`), retire ? "retire" : "keep"], { cwd: "/", timeoutMs: 5000 });
+  if (result.code !== 0) return unknown;
+  const [binary, ...version] = result.stdout.trim().split("\n");
+  return `Pi binary: ${binary || "unknown"}; pi version: ${version.join(" ") || "unknown"}`;
+}).pipe(Effect.orElseSucceed(() => "Pi binary: unknown; pi version: unknown"));
 // Below Pi's paste-collapse threshold. A file pointer avoids terminal paste semantics.
 const INLINE_PROMPT_MAX = 800;
 const sessionSlice = (path: string, offset: number, skipEntries = 0, timeoutMs = FIRST_TURN_MS) => Effect.gen(function* () {
@@ -255,14 +279,38 @@ export const proveStartedPrompt = (path: string, prompt: string, inheritedEntrie
     Effect.map(proof => proof.state === "unproven" ? { ...proof, repairPrompt } : proof),
   );
 
-/** Save privately on the provided Proc (SSH-backed remotely), then verify exact bytes and mode. */
-export const writeLaunchFile = (dir: string, script: string, suffix: "launch.sh" | "prompt.txt" | "stderr.log" = "launch.sh") => Effect.gen(function* () {
-  const path = `${dir}/m-${randomUUID()}.${suffix}`;
+/** The allocation receipt—not the filename pattern—is deletion authority. Proc runs on the writer's host. */
+export const writeLaunchFile = (dir: string, script: string, suffix: "launch.sh" | "prompt.txt" | "context.prompt.txt" | "stderr.log" = "launch.sh", attempt: string = randomUUID()) => Effect.gen(function* () {
+  const refusal = () => new HerdrFailure({ operation: "launch-script", code: null, message: "private launcher could not be copied and verified; no launch typed" });
+  const id = yield* Effect.try({ try: () => decodeLaunchJobId(attempt), catch: refusal });
+  const path = join(dir, `m-${id}.${suffix}`);
   const proc = yield* Proc;
-  const saved = yield* proc.run("node", ["-e", `const fs=require('node:fs');fs.mkdirSync(process.argv[1],{recursive:true});const p=process.argv[2];fs.writeFileSync(p,process.argv[3],{mode:0o600,flag:'wx'});if(fs.readFileSync(p,'utf8')!==process.argv[3]||(fs.statSync(p).mode&0o777)!==0o600)process.exit(1)`, dir, path, script], { cwd: "/", timeoutMs: 10_000 });
-  if (saved.code !== 0) return yield* new HerdrFailure({ operation: "launch-script", code: null, message: "private launcher could not be copied and verified; no launch typed" });
-  return path;
+  const saved = yield* proc.run("node", ["-e", `const fs=require('node:fs');fs.mkdirSync(process.argv[1],{recursive:true});const p=process.argv[2];const fd=fs.openSync(p,'wx+',0o600);
+try { fs.writeFileSync(fd,process.argv[3]); const s=fs.fstatSync(fd,{bigint:true});
+if(fs.readFileSync(p,'utf8')!==process.argv[3]||(s.mode&0o777n)!==0o600n)process.exitCode=1;
+else process.stdout.write(JSON.stringify({path:p,dev:String(s.dev),ino:String(s.ino)})); } finally { fs.closeSync(fd); }`, dir, path, script], { cwd: "/", timeoutMs: 10_000 });
+  if (saved.code !== 0) return yield* refusal();
+  return yield* Effect.try({ try: () => {
+    const file = decodeLaunchFile(JSON.parse(saved.stdout));
+    if (file.path !== path) throw new Error("launch allocation path mismatch");
+    return file;
+  }, catch: refusal });
 });
+
+export const retireLaunchFile = (file: LaunchFile) => Effect.gen(function* () {
+  const proc = yield* Proc;
+  const result = yield* proc.run("node", ["-e", `const fs=require('node:fs');const [file,dev,ino]=process.argv.slice(1);
+try { const s=fs.lstatSync(file,{bigint:true});
+  if(!s.isFile() || s.uid!==BigInt(process.getuid()) || (s.mode&0o777n)!==0o600n || String(s.dev)!==dev || String(s.ino)!==ino) process.exit(2);
+  fs.unlinkSync(file);
+} catch(error) { if(error.code!=='ENOENT') process.exit(3); }`, file.path, file.dev, file.ino], { cwd: "/", timeoutMs: 5_000 });
+  return result.code === 0;
+}).pipe(Effect.orElseSucceed(() => false));
+
+/** Unlink the launcher first, then consume the atomically published receipt. A later writer sees no launcher and cleans itself. */
+export const settleLauncher = (file: LaunchFile, home: string, receiptId: string) => retireLaunchFile(file).pipe(
+  Effect.flatMap(removed => readPiReceipt(home, receiptId, removed)),
+);
 
 const waitWorking = (paneId: string, timeoutMs: number) =>
   call({
@@ -298,24 +346,51 @@ export const agentReadinessRefusal = (agent: AgentInfo, expectedName?: string) =
 
 export const agentReady = (agent: AgentInfo) => agent.agent_status === "idle" || agent.agent_status === "done";
 
+/** The pointer in a user entry proves delivery, not consumption. Only a complete matching read result counts. */
+function promptFileRead(journal: string, file: string, expected: string) {
+  const calls = new Set<string>();
+  for (const line of journal.split("\n").slice(0, -1)) {
+    if (!line.trim()) continue;
+    let message;
+    try { message = decodeWatchdogEntry(JSON.parse(line)).message; } catch { return false; }
+    if (!message) continue;
+    if (message.role === "assistant" && Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (part.type === "toolCall" && part.name === "read" && part.arguments?.path === file && part.id) calls.add(part.id);
+      }
+    }
+    if (message.role === "toolResult" && message.toolName === "read" && message.isError === false && message.toolCallId && calls.has(message.toolCallId) &&
+        Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === "text" && message.content[0].text === expected) return true;
+  }
+  return false;
+}
+
 export const promptWithProof = (paneId: string, text: string): Effect.Effect<Proof, HerdrFailure, Herdr | MusterEnv | Proc> =>
   Effect.gen(function* () {
     const env = yield* MusterEnv;
     const initial = yield* agentGet(paneId);
     const path = initial.agent_session?.kind === "path" ? initial.agent_session.value : null;
     const snapshot = path ? yield* sessionSlice(path, -1).pipe(Effect.catch(() => Effect.succeed(null))) : null;
+    const contents = text;
+    let allocation: LaunchFile | undefined;
     if (text.length > INLINE_PROMPT_MAX || text.includes("\n")) {
       if (!path || !snapshot) return { state: "unproven", submission: "uncertain", detail: "long work prompt cannot be saved without session state; no text typed" } satisfies Proof;
       const sessionsAt = path.indexOf("/.pi/agent/sessions/");
       const stateDir = sessionsAt >= 0 ? `${path.slice(0, sessionsAt)}/.pi/agent` : dirname(path);
-      const file = `${stateDir}/m-${randomUUID()}.prompt.txt`;
-      const proc = yield* Proc;
-      const saved = yield* proc.run("node", ["-e", `const fs=require('node:fs');fs.writeFileSync(process.argv[1],process.argv[2],{mode:0o600,flag:'wx'});if(fs.readFileSync(process.argv[1],'utf8')!==process.argv[2])process.exit(1)`, file, text], { cwd: dirname(path), timeoutMs: 10_000 }).pipe(Effect.catch(() => Effect.succeed(null)));
-      if (!saved || saved.code !== 0) return { state: "unproven", submission: "uncertain", detail: "long work prompt file could not be copied and verified; no text typed" } satisfies Proof;
-      text = `Read the complete work prompt at ${file}. Do the work it describes.`;
-      if (text.length > INLINE_PROMPT_MAX) return { state: "unproven", submission: "uncertain", detail: "work prompt pointer exceeds safe inline length; no text typed" } satisfies Proof;
+      const saved = yield* writeLaunchFile(stateDir, text, "prompt.txt").pipe(Effect.orElseSucceed(() => null));
+      if (!saved) return { state: "unproven", submission: "uncertain", detail: "long work prompt file could not be copied and verified; no text typed" } satisfies Proof;
+      allocation = saved;
+      text = `Read the complete work prompt at ${saved.path}. Do the work it describes.`;
+      if (text.length > INLINE_PROMPT_MAX) {
+        yield* retireLaunchFile(saved); // No pointer was typed or returned for repair.
+        return { state: "unproven", submission: "uncertain", detail: "work prompt pointer exceeds safe inline length; no text typed" } satisfies Proof;
+      }
     }
-    const finish = (proof: Proof) => (path && snapshot ? proveFirstTurn(path, snapshot.size, text, proof) : Effect.succeed<Proof>(proof.state === "proven" ? { state: "unproven", submission: "submitted", firstTurn: true, detail: "first turn not checked: session file unavailable" } : proof)).pipe(Effect.map(result => result.state === "unproven" ? { ...result, repairPrompt: text } : result));
+    const finish = (proof: Proof) => (path && snapshot ? proveFirstTurn(path, snapshot.size, text, proof) : Effect.succeed<Proof>(proof.state === "proven" ? { state: "unproven", submission: "submitted", firstTurn: true, detail: "first turn not checked: session file unavailable" } : proof)).pipe(Effect.map(result => result.state === "unproven" ? { ...result, repairPrompt: text } : result), Effect.tap(result => Effect.gen(function* () {
+      if (result.state !== "proven" || !allocation || !path || !snapshot) return;
+      const journal = yield* sessionSlice(path, snapshot.size, 0, 5000).pipe(Effect.orElseSucceed(() => null));
+      if (journal && promptFileRead(journal.text, allocation.path, contents)) yield* retireLaunchFile(allocation);
+    })));
     const started = env.now().getTime();
     let slept = 0;
     const remaining = () => Math.max(0, PROOF_OF_LIFE_MS - Math.max(slept, env.now().getTime() - started));
