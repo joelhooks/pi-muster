@@ -50,6 +50,7 @@ export type AgentEvent =
   | { type: "ADOPT" }
   | { type: "REBIND" }
   | { type: "LAUNCH_FAILED" }
+  | { type: "CLONE_TARGET_GONE" }
   | { type: "SILENT" }
   | { type: "NUDGE" }
   | { type: "RESTART" }
@@ -85,7 +86,7 @@ const reportWhilePaneLive = ({ event }: { event: AgentEvent }) =>
   event.type === "REPORT" && event.paneLive === true ? to("reported") : undefined;
 
 export const agentMachine = createMachine({
-  schemas: { events: eventSchemas<AgentEvent>("QUEUE_RESTORE", "LAUNCH", "STARTED", "ADOPT", "REBIND", "LAUNCH_FAILED", "SILENT", "NUDGE", "RESTART",
+  schemas: { events: eventSchemas<AgentEvent>("QUEUE_RESTORE", "LAUNCH", "STARTED", "ADOPT", "REBIND", "LAUNCH_FAILED", "CLONE_TARGET_GONE", "SILENT", "NUDGE", "RESTART",
     "RESTARTED", "ACTIVE", "REPORT", "VERIFY", "REWORK", "LAND", "PANE_GONE", "CRASH", "DRAINED", "RESTORE", "CLOSE", "FAIL") },
   id: "agent",
   initial: "planned",
@@ -104,7 +105,7 @@ export const agentMachine = createMachine({
     asleep: { on: { QUEUE_RESTORE: to("launching"), RESTORE: to("restoring"), ADOPT: to("running"), PANE_GONE: to("interrupted"), ...CLOSABLE } },
     restoring: { on: { STARTED: to("running"), LAUNCH_FAILED: to("failed"), PANE_GONE: to("interrupted"), DRAINED: to("asleep") } },
     failed: { on: { QUEUE_RESTORE: to("launching"), LAUNCH: to("launching"), RESTORE: to("restoring"), ADOPT: to("running"), ...CLOSABLE } },
-    closed: { on: { QUEUE_RESTORE: to("launching"), RESTORE: to("restoring"), REBIND: to("running") } },
+    closed: { on: { QUEUE_RESTORE: to("launching"), RESTORE: to("restoring"), REBIND: to("running"), CLONE_TARGET_GONE: to("failed") } },
   },
 });
 
