@@ -620,7 +620,7 @@ describe("lane clone base", () => {
     expect(error.message).toContain(`lane probe clone HEAD ${initial}`);
     expect(error.message).toContain(wrong);
     expect(h.herdr.calls.some((call) => call.method === "agent.start")).toBe(false);
-    expect((await runWith(h, load(dir))).agents).toHaveLength(0);
+    expect((await runWith(h, load(dir))).agents).toMatchObject([{ name: "probe_w", state: "failed", pane: null, clone: { source: dir } }]);
   });
 
   it("refuses an old script with no base line and names the script", async () => {
