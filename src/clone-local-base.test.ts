@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,6 +21,8 @@ async function fixture(mode: Mode = "rift-merge", base?: string, remote = false,
   const receipts = join(h.home, ".local/state/muster/clone-receipts");
   const codeRoot = join(h.root, "code");
   vi.stubEnv("CODE_ROOT", codeRoot);
+  const injectCreateFailure = join(h.root, "fail-create");
+  if (failure === "create") writeFileSync(injectCreateFailure, "fail after allocation\n");
   const target = failure === "create" ? join(codeRoot, ".worktrees", "other", remote ? "remote-source" : "source", "worker") : join(h.root, "clone");
   // Match the real script's fetch/default behavior, not test-support's source-HEAD default.
   writeFileSync(h.workerWorktree, `#!/bin/sh
@@ -40,7 +42,7 @@ if [ "\${4:-}" = --base ]; then base="$5"; fi
 sha=$(git -C "$source" rev-parse "$base^{commit}")
 mkdir -p "$(dirname "$target")"
 git clone -q "$source" "$target"
-${failure === "create" ? "echo 'injected create failure' >&2; exit 1" : ""}
+if [ -e ${shellQuote(injectCreateFailure)} ]; then echo 'injected create failure' >&2; exit 1; fi
 git -C "$target" checkout -q -b "worker/$3" "$sha"
 printf 'worktree: %s\\nbranch: worker/%s\\nbase: %s %s\\n' "$target" "$3" "$base" "$sha"
 `);
@@ -100,7 +102,14 @@ fi\n`, { flag: "a" });
     sh(repo, "add", "landed"); sh(repo, "commit", "-qm", "owner lands locally");
     return sh(repo, "rev-parse", "HEAD").trim();
   };
-  return { dir, source: remoteSource, origin, initial, calls, launch, commit, target, receipts, status: () => run(projectStatus(dir, { act: false })), close: () => run(agentClose(dir, { name: "worker" })) };
+  const createCalls = () => calls.filter(args => args[0] === "ssh" ? args[1]?.includes("'create'") : args.includes("create"));
+  return { dir, source: remoteSource, origin, initial, calls, createCalls, launch, commit, target, receipts, status: () => run(projectStatus(dir, { act: false })), close: () => run(agentClose(dir, { name: "worker" })),
+    repair: async () => {
+      const removed = await run(h.proc.run(h.workerWorktree, ["remove", target], { cwd: remoteSource }));
+      expect(removed.code).toBe(0);
+      renameSync(injectCreateFailure, `${injectCreateFailure}.cleared`);
+    },
+  };
 }
 
 describe.each([false, true])("clone local base (remote=%s)", remote => {
@@ -130,7 +139,7 @@ describe.each([false, true])("clone local base (remote=%s)", remote => {
     const row = (await s.status()).project.agents.find(row => row.name === "worker");
     expect(row).toMatchObject({ cwd: s.target, state: "failed", pane: null, clone: { source: s.dir, branch: "worker/worker", base: { ref: "main", sha: s.initial } } });
     await expect(s.launch(options)).rejects.toThrow(/agent_close/);
-    expect(s.calls.filter(args => args.join(" ").includes("create")).length).toBe(1);
+    expect(s.createCalls()).toHaveLength(1);
     if (failure === "hydrate") {
       expect((await s.close()).cloneError).toBeNull();
       expect(existsSync(s.target)).toBe(false);
@@ -144,17 +153,22 @@ describe.each([false, true])("clone local base (remote=%s)", remote => {
     expect((await s.status()).project.agents).toMatchObject([{ name: "worker", state: "failed", cwd: s.target, clone: { source: s.dir, base: { sha: s.initial } } }]);
     expect(readdirSync(s.receipts)).toEqual([]);
   });
-  it("names the checkout intent even if create fails before it prints a receipt", async () => {
+  it.each([false, true])("keeps an uncertified target visible, then relaunches after guarded removal (close first=%s)", async closeFirst => {
     const s = await fixture("rift-merge", undefined, remote, "create");
     const recovery = `uncertified clone target ${s.target}`;
     await expect(s.launch()).rejects.toThrow(recovery);
     expect(existsSync(s.target)).toBe(true);
     expect((await s.status()).project.agents).toMatchObject([{ name: "worker", state: "failed", cwd: s.target, clone: null }]);
     await expect(s.launch()).rejects.toThrow(recovery);
-    expect(s.calls.filter(args => args.join(" ").includes("create"))).toHaveLength(1);
-    expect((await s.close()).notes.join("\n")).toContain(recovery);
+    expect(s.createCalls()).toHaveLength(1);
+    if (closeFirst) expect((await s.close()).notes.join("\n")).toContain(recovery);
     expect(existsSync(s.target)).toBe(true);
     expect(readdirSync(s.receipts)).toEqual([]);
+    await s.repair();
+    const launched = await s.launch();
+    expect(launched.row).toMatchObject({ name: "worker", state: "running", cwd: s.target, clone: { source: s.dir } });
+    expect(s.createCalls()).toHaveLength(2);
+    expect((await s.close()).notes.join("\n")).not.toContain(recovery);
   });
   it("lets an explicit lane base win", async () => {
     const s = await fixture("rift-merge", "origin/main", remote);

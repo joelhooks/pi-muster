@@ -2613,12 +2613,38 @@ const recordedClone = (source: string, allocation: CloneAllocation) => allocatio
 const allocationAudit = (prior: AgentRow | undefined, allocation: CloneAllocation, at: string) => allocation.kind === "uncertified"
   ? { events: [...(prior?.events ?? []), { type: "CLONE_UNCERTIFIED", at, detail: allocation.detail }] }
   : prior?.events ? { events: prior.events } : {};
-const uncertifiedClone = (row: AgentRow) => row.events?.find(event => event.type === "CLONE_UNCERTIFIED")?.detail;
+const cloneSetupEvent = (row: AgentRow, ...types: string[]) => row.events?.filter(event => types.includes(event.type) || event.type === "CLONE_SETUP_CLEARED").at(-1);
+const uncertifiedClone = (row: AgentRow) => {
+  const event = cloneSetupEvent(row, "CLONE_UNCERTIFIED");
+  return event?.type === "CLONE_UNCERTIFIED" ? event.detail : undefined;
+};
 
 const cloneCloseNote = (row: AgentRow) => uncertifiedClone(row) ??
   `clone kept at ${row.cwd} on ${row.machine}; retire through agent_close ${JSON.stringify({ name: row.name })}`;
 
-const incompleteClone = (row: AgentRow) => row.events?.some(event => event.type === "CLONE_SETUP_FAILED" || event.type === "CLONE_UNCERTIFIED");
+const incompleteClone = (row: AgentRow) => {
+  const event = cloneSetupEvent(row, "CLONE_SETUP_FAILED", "CLONE_UNCERTIFIED");
+  return event !== undefined && event.type !== "CLONE_SETUP_CLEARED";
+};
+
+/** A retry may proceed only on positive absence from the original host. A broken symlink, SSH
+ * failure or inaccessible path is not absence. This never removes a checkout. */
+const recoverRemovedClone = (project: Project, row: AgentRow) => Effect.gen(function* () {
+  if (!incompleteClone(row) || !["failed", "closed", "interrupted"].includes(row.state) || row.pane || row.sessionFile) return row;
+  const env = yield* MusterEnv;
+  yield* requireOwner(row, env.sessionId, false, project.slug, false);
+  const local = yield* Proc;
+  const proc = row.machine === "local" ? local : sshProc(row.machine, yield* machineConfig(row.machine), local, env.home);
+  const probe = `try { require('node:fs').lstatSync(process.argv[1]); process.exit(1) } catch (error) { process.exit(error.code === 'ENOENT' ? 0 : 2) }`;
+  const gone = yield* proc.run("node", ["-e", probe, row.cwd], { cwd: "/", timeoutMs: 10_000 }).pipe(Effect.map(result => result.code === 0), Effect.orElseSucceed(() => false));
+  if (!gone) return yield* input(cloneCloseNote(row));
+  const state = row.state === "closed" ? yield* stepAgent(row.name, row.state, { type: "CLONE_TARGET_GONE" }) : row.state;
+  if (row.state === "closed") yield* retireRatkingName(project, row, "unretire");
+  const { retirePending: _retired, ...rest } = row;
+  const at = iso(env);
+  return { ...rest, clone: null, state, restore: null, updatedAt: at,
+    events: [...(row.events ?? []), { type: "CLONE_SETUP_CLEARED", at, detail: `cleared clone setup failure after verifying ${row.cwd} is absent on ${row.machine}` }] };
+});
 const ownsCloneCheckpoint = (latest: AgentRow | undefined, checkpoint: AgentRow): latest is AgentRow =>
   latest?.state === "launching" && latest.owner === checkpoint.owner && latest.sessionId === checkpoint.sessionId && latest.cwd === checkpoint.cwd;
 
@@ -3851,6 +3877,7 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
     if (params.side && params.action !== "fork") return yield* input("side: true requires action: fork or adopt");
     let existing = project.agents.find(row => row.name === params.name);
     if (params.action === "restore" && existing) existing = yield* recoverRestoreOnMachine(existing);
+    if (params.action !== "restore" && existing) existing = yield* recoverRemovedClone(project, existing);
     const parent = params.action === "fork" ? yield* forkParent(project, params) : null;
     const previous = parent ?? existing;
     if (params.action === "launch" && params.machine !== undefined && existing && params.machine !== existing.machine) return yield* input(`explicit machine ${params.machine} differs from row ${existing.name}'s ${existing.machine}; cross-machine relaunch cannot reuse its cwd, clone or session. Choose a new row name on ${params.machine}; the old row is unchanged`);
@@ -4093,7 +4120,16 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     const env = yield* MusterEnv;
     if (params.at !== undefined && params.action !== "fork") return yield* input("at is only valid with action fork");
     const name = yield* decodeWith(decodeAgentName, params.name);
-    const catalog = yield* load(dir);
+    let catalog = yield* load(dir);
+    if (!jobId && (params.action === "launch" || params.action === "fork") && catalog.agents.some(row => row.name === name && incompleteClone(row))) {
+      yield* guardSideDesk(catalog, env.sessionId, "agent_launch");
+      catalog = yield* mutate(dir, current => Effect.gen(function* () {
+        const latest = yield* findRow(current, name);
+        const recovered = yield* recoverRemovedClone(current, latest);
+        const next = recovered === latest ? current : withRow(current, recovered);
+        return [next, next] as const;
+      }));
+    }
     const job = jobId ? yield* readJob(env.home, jobId) : undefined;
     const jobRow = job ? catalog.agents.find(row => row.name === name && row.sessionId === job.sessionId) : undefined;
     if (job && (!jobRow || jobRow.state === "closed" || job.outcome || job.project !== catalog.slug)) return yield* input("launch job is stale or already finished");
