@@ -915,18 +915,46 @@ describe("pane binding safety", () => {
     h.herdr.panes.delete(row.pane!.paneId);
     await runWith(h, projectStatus(dir));
     h.herdr.calls.length = 0;
-    const restored = await runWith(h, agentLaunch(dir, { action: "restore", name: "first", slot: "root" }));
+    const restored = await runWith(h, agentLaunch(dir, { action: "restore", name: "first" }));
     const project = await runWith(h, load(dir));
+    expect([...h.herdr.panes.values()].filter(pane => pane.workspace_id === project.spaceId).map(pane => pane.pane_id)).toEqual([restored.row.pane!.paneId]);
+    expect(project.lanes.find(lane => lane.slug === "probe")?.root).toEqual(restored.row.pane);
     expect(project.spaceId).not.toBe(dead);
     expect(h.herdr.workspaces.has(project.spaceId!)).toBe(true);
     expect(h.herdr.calls.filter(call => call.method === "workspace.create")).toHaveLength(1);
     expect(h.herdr.calls.find(call => call.method === "tab.create")?.params).toMatchObject({ workspace_id: project.spaceId });
     expect(restored.row.state).toBe("running");
     expect(restored.notes.join("\n")).toContain(`space ${dead} was gone; rebuilt as ${project.spaceId}`);
+    h.herdr.panes.delete(restored.row.pane!.paneId);
+    const again = await runWith(h, agentLaunch(dir, { action: "restore", name: "first" }));
+    expect([...h.herdr.panes.values()].filter(pane => pane.workspace_id === project.spaceId).map(pane => pane.pane_id)).toEqual([again.row.pane!.paneId]);
     // A second open finds the rebuilt space live and creates nothing.
     h.herdr.calls.length = 0;
     await runWith(h, laneOpen(dir, { slug: "probe", label: "🧪 probe", goal: "one packet" }));
     expect(h.herdr.calls.filter(call => call.method === "workspace.create")).toHaveLength(0);
+  });
+
+  it.each(["terminal changed", "agent registered"])("does not close a restore bootstrap shell when %s", async change => {
+    const { h, dir, row } = await rootWorker();
+    h.herdr.workspaces.delete((await runWith(h, load(dir))).spaceId!);
+    h.herdr.panes.delete(row.pane!.paneId);
+    const handle = h.herdr.handle.bind(h.herdr);
+    let bootstrapId: string | undefined;
+    vi.spyOn(h.herdr, "handle").mockImplementation((method, params) => {
+      const result = handle(method, params);
+      if (method === "workspace.create") bootstrapId = [...h.herdr.panes.keys()].at(-1);
+      if (method === "pane.send_input" && bootstrapId) {
+        const pane = h.herdr.panes.get(bootstrapId)!;
+        if (change === "terminal changed") pane.terminal_id = "replacement-terminal";
+        else { pane.agent = "pi"; pane.agent_status = "working"; }
+      }
+      return result;
+    });
+    const restored = await runWith(h, agentLaunch(dir, { action: "restore", name: "first" }));
+    expect(restored.row.state).toBe("running");
+    expect(bootstrapId).toBeDefined();
+    expect(h.herdr.panes.has(bootstrapId!)).toBe(true);
+    expect(h.herdr.calls.some(call => call.method === "pane.close")).toBe(false);
   });
 
   it("finds a moved terminal without opening another tab", async () => {
