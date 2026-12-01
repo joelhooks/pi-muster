@@ -1,7 +1,9 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { Effect } from "effect";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { agentLaunchForeground as agentLaunch, laneOpen, projectOpen } from "./ops.ts";
+import { agentClose, agentLaunchForeground as agentLaunch, laneOpen, projectOpen } from "./ops.ts";
+import { PI_ATTEMPT_SCRIPT } from "./pane-crash.ts";
 import { harness, makeRepo, runWith } from "./test-support.ts";
 
 async function setup() {
@@ -11,7 +13,7 @@ async function setup() {
   await runWith(h, projectOpen({ dir, slug: "proof", outcome: "prove launch", reviewTrigger: "weekly", nextAction: "launch", criticalPath: ["proof"], space: "w1", ephemeral: true, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "proof", label: "📬 proof", goal: "deliver prompt" }));
   const launch = (prompt = "do the work") => runWith(h, agentLaunch(dir, { action: "launch", name: "proof", role: "worker", lane: "proof", cwd: dir, label: "📬 proof", prompt }));
-  return { h, launch };
+  return { h, dir, launch };
 }
 
 describe("launch first-turn proof", () => {
@@ -40,7 +42,8 @@ describe("launch first-turn proof", () => {
   });
 
   it("delivers long text intact via a private @file in the start argv", async () => {
-    const { h, launch } = await setup();
+    const { h, dir, launch } = await setup();
+    const agentDir = join(h.home, ".pi/agent");
     const prompt = "Read this complete task.\n" + "work ".repeat(1000);
     const result = await launch(prompt);
     expect(result.row.delivery).toBe("proven");
@@ -48,6 +51,40 @@ describe("launch first-turn proof", () => {
     expect(h.herdr.initialPrompts[0]).toContain(prompt);
     const path = result.argv.at(-1)?.slice(1);
     expect(path).toBeDefined();
-    expect(readFileSync(path!, "utf8")).toBe(prompt);
+    expect(existsSync(path!)).toBe(false);
+    const attemptFiles = () => readdirSync(agentDir).filter(file => file.startsWith("m-"));
+    expect(attemptFiles()).toEqual([expect.stringMatching(/\.stderr\.log$/)]);
+    await runWith(h, agentClose(dir, { name: "proof" }));
+    expect(attemptFiles()).toEqual([]);
+  });
+
+  it("keeps even a closed attempt's stderr while its Pi is live, and leaves unrelated files alone", async () => {
+    const { h, dir, launch } = await setup();
+    await launch();
+    const agentDir = join(h.home, ".pi/agent");
+    const stderr = join(agentDir, readdirSync(agentDir).find(file => file.endsWith(".stderr.log"))!);
+    const unrelated = join(agentDir, "m-aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa.stderr.log");
+    writeFileSync(unrelated, "not this attempt", { mode: 0o600 });
+    const runner = h.proc;
+    let verdict = "live";
+    h.proc = { run: (command, args, options) => args[1] === PI_ATTEMPT_SCRIPT
+      ? Effect.succeed({ code: 0, stdout: JSON.stringify(verdict), stderr: "" }) : runner.run(command, args, options) };
+    await runWith(h, agentClose(dir, { name: "proof" }));
+    expect(existsSync(stderr)).toBe(true);
+    verdict = "absent";
+    await runWith(h, agentClose(dir, { name: "proof" }));
+    expect(existsSync(stderr)).toBe(false);
+    expect(readFileSync(unrelated, "utf8")).toBe("not this attempt");
+  });
+
+  it("keeps an unproven attempt's exact prompt for repair", async () => {
+    const { h, launch } = await setup();
+    h.herdr.firstTurn = "error";
+    const prompt = "Read this complete task.\n" + "work ".repeat(1000);
+    const result = await launch(prompt);
+    const path = result.argv.at(-1)!.slice(1);
+    expect(result.proof).toMatchObject({ state: "unproven", repairPrompt: expect.stringContaining(path) });
+    expect(readFileSync(path, "utf8")).toBe(prompt);
+    expect(readdirSync(join(h.home, ".pi/agent")).filter(file => file.startsWith("m-"))).toHaveLength(4);
   });
 });

@@ -74,6 +74,11 @@ console.log(JSON.stringify(scanPiEnv((has, remoteRow) => {
  return !!binding && !!sessionId && JSON.parse(binding)?.sessionId === sessionId;
 })));`;
 
+export const PI_ATTEMPT_SCRIPT = `// muster Pi attempt process probe
+const fs = require('node:fs'), path = require('node:path'), { execFileSync } = require('node:child_process');
+${PI_PROCESS_SCAN}
+console.log(JSON.stringify(scanPiEnv(has => has('MUSTER_START=' + process.argv[1]))));`;
+
 export function crashLogMatch(log: string, row: Pick<AgentRow, "sessionFile" | "sessionId" | "updatedAt">) {
   try {
     return decodePiCrashes(JSON.parse(log)).filter(record => record.sessionFile &&

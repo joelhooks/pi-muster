@@ -1,7 +1,10 @@
-import { appendFileSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { Effect } from "effect";
-import { describe, expect, it } from "vitest";
-import { firstTurnDetail, piReceiptSuffix, promptWithProof, readPiReceipt } from "./herdr.ts";
+import { describe, expect, it, vi } from "vitest";
+import { firstTurnDetail, piReceiptSuffix, promptWithProof, readPiReceipt, settleLauncher, writeLaunchFile } from "./herdr.ts";
 import { decodeMachines } from "./domain.ts";
 import { sshProc } from "./remote.ts";
 import { liveProc, Proc, type ProcShape } from "./runtime.ts";
@@ -69,10 +72,34 @@ describe("first-turn journal boundary", () => {
     expect(firstTurnWaits).toBe(1);
     expect(result).toMatchObject({ state: "unproven", detail: "first assistant error: new turn failed" });
   });
-  it("keeps the probe suffix below 120 typed characters, and probe failure is unknown", async () => {
-    expect(piReceiptSuffix("00000000-0000-0000-0000-000000000000").length).toBeLessThan(120);
+  it.each(["completed", "late"])("settles a %s atomic Pi receipt without racing its writer", async order => {
     const { h } = setup();
-    expect(await runWith(h, readPiReceipt(h.home, "missing"))).toBe("Pi binary: unknown; pi version: unknown");
+    const dir = join(h.home, ".pi/agent");
+    const nonce = randomUUID();
+    const receipt = join(dir, `m-${nonce}.pi`);
+    const bin = join(h.root, "bin");
+    const entered = join(h.root, "version-started"), release = join(h.root, "release-version");
+    mkdirSync(bin);
+    const pi = join(bin, "pi");
+    writeFileSync(pi, `#!${process.execPath}\nconst fs=require('node:fs');fs.writeFileSync(${JSON.stringify(entered)},''); const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(t);console.log('1.0.3')}},10);setTimeout(()=>process.exit(),3500).unref();\n`);
+    chmodSync(pi, 0o700);
+    const launcher = await runWith(h, writeLaunchFile(dir, `true${piReceiptSuffix(nonce)}\nexec true\n`));
+    execFileSync("sh", [launcher.path], { env: { ...process.env, HOME: h.home, PATH: `${bin}:${process.env.PATH}` } });
+    try {
+      await vi.waitFor(() => expect(existsSync(entered)).toBe(true));
+      expect(existsSync(receipt)).toBe(false);
+      expect(await runWith(h, readPiReceipt(h.home, nonce))).toContain("pi version: unknown");
+      expect(readdirSync(dir).some(file => file.startsWith(`m-${nonce}.pi.`))).toBe(true);
+      if (order === "completed") {
+        writeFileSync(release, "");
+        await vi.waitFor(() => expect(existsSync(receipt)).toBe(true));
+        expect(await runWith(h, settleLauncher(launcher, h.home, nonce))).toBe(`Pi binary: ${pi}; pi version: 1.0.3`);
+      } else {
+        expect(await runWith(h, settleLauncher(launcher, h.home, nonce))).toContain("pi version: unknown");
+        expect(readdirSync(dir).some(file => file.startsWith(`m-${nonce}.pi.`))).toBe(true);
+      }
+    } finally { writeFileSync(release, ""); }
+    await vi.waitFor(() => expect(readdirSync(dir).filter(file => file.startsWith("m-"))).toEqual([]));
   });
   it("reads the remote session and writes a verified private remote prompt through SSH", async () => {
     const { h, pane } = setup();
@@ -92,6 +119,26 @@ describe("first-turn journal boundary", () => {
     const file = /Read the complete work prompt at (.+)\. Do the work/.exec(h.herdr.typedPrompts[0]!)![1]!;
     expect(readFileSync(file, "utf8")).toBe(prompt);
     expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+  it.each([true, false])("only retires a proven pointer if its read was complete (%s)", async complete => {
+    const { h, pane, file } = setup();
+    const prompt = "Read the whole brief\n" + "work ".repeat(500);
+    h.herdr.firstTurn = "missing";
+    let pointer: string | undefined;
+    const handle = h.herdr.handle.bind(h.herdr);
+    vi.spyOn(h.herdr, "handle").mockImplementation((method, params) => {
+      const result = handle(method, params);
+      if (method === "agent.prompt") {
+        pointer = /Read the complete work prompt at (.+)\. Do the work/.exec(String(params.text))![1]!;
+        expect(readFileSync(pointer, "utf8")).toBe(prompt);
+        appendFileSync(file, assistant({ content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: pointer } }] }) +
+          JSON.stringify({ type: "message", message: { role: "toolResult", toolName: "read", toolCallId: "read-1", isError: false, content: [{ type: "text", text: complete ? prompt : "Read the whole brief\n[truncated]" }] } }) + "\n");
+      }
+      return result;
+    });
+    expect(await runWith(h, promptWithProof(pane.pane_id, prompt))).toMatchObject({ state: "proven" });
+    expect(pointer).toBeDefined();
+    expect(existsSync(pointer!)).toBe(!complete);
   });
   it("keeps the short file pointer in the repair when readiness never arrives", async () => {
     const { h, pane } = setup();

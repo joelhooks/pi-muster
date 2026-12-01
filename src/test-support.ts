@@ -193,7 +193,7 @@ export class FakeHerdr {
         }
         const cd = /^cd '([^']*)'/m.exec(text);
         if (cd?.[1]) pane.cwd = cd[1];
-        const receipt = />~\/\.pi\/agent\/(m-[a-zA-Z0-9-]+\.pi)/.exec(text)?.[1];
+        const receipt = /receipt=~\/\.pi\/agent\/(m-[a-zA-Z0-9-]+\.pi)/.exec(text)?.[1];
         if (receipt) {
           mkdirSync(join(this.home, ".pi/agent"), { recursive: true });
           writeFileSync(join(this.home, ".pi/agent", receipt), "/fake/bin/pi\n1.0.3\n", { mode: 0o600 });

@@ -1,4 +1,4 @@
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { Effect } from "effect";
@@ -35,6 +35,15 @@ async function setup(collision = false) {
   return { h, dir, remote, holder, launch, proc };
 }
 
+function onLauncher(host: FakeHerdr, visit: (line: string) => void) {
+  const handle = host.handle.bind(host);
+  host.handle = (method, params) => {
+    const result = handle(method, params);
+    if (method === "pane.send_input" && String(params.text).startsWith("exec sh ")) visit(String(params.text));
+    return result;
+  };
+}
+
 describe("remote launch argv delivery", () => {
   it("delivers by argv and names the detected Pi for watches without typing a prompt", async () => {
     const s = await setup();
@@ -66,16 +75,25 @@ describe("remote launch argv delivery", () => {
   it("copies a complete long prompt and launcher privately; the typed line stays short", async () => {
     const s = await setup();
     const prompt = "A complete task.\n" + "quote ' $ ; --tools @file work ".repeat(500);
+    const checked: string[] = [];
+    onLauncher(s.remote, input => {
+      const script = /^exec sh '(.+)'$/.exec(input)![1]!;
+      expect(statSync(script).mode & 0o777).toBe(0o600);
+      const file = /'@(\/[^']+)'/.exec(readFileSync(script, "utf8"))![1]!;
+      expect(readFileSync(file, "utf8")).toBe(prompt);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      checked.push(script, file);
+    });
     const result = await s.launch({ prompt });
-    const fileArg = result.argv.at(-1)!;
-    expect(fileArg).toMatch(/^@\//);
-    expect(readFileSync(fileArg.slice(1), "utf8")).toBe(prompt);
-    expect(statSync(fileArg.slice(1)).mode & 0o777).toBe(0o600);
+    expect(result.argv.at(-1)).toBe(`@${checked[1]}`);
+    expect(checked).toHaveLength(2);
+    for (const file of checked) expect(existsSync(file)).toBe(false);
+    const context = result.row.profile.appendSystemPrompt.at(-1)!;
+    expect(readFileSync(context, "utf8")).toContain("Your scratch path is");
+    expect(result.row.restore?.argv).toContain(context);
     expect(s.remote.initialPrompts[0]).toContain(prompt);
     expect(result.row.delivery).toBe("proven");
     const input = String(s.remote.calls.find(call => call.method === "pane.send_input")?.params.text);
-    const script = /^exec sh '(.+)'$/.exec(input)![1]!;
-    expect(statSync(script).mode & 0o777).toBe(0o600);
     expect(input.length).toBeLessThan(800);
     expect(input).not.toContain("export");
     expect(s.remote.typedPrompts).toEqual([]);
@@ -109,16 +127,35 @@ describe("remote launch argv delivery", () => {
     expect(result.argv.slice(-2)).toEqual(["--", `@${result.row.brief}`]);
   });
 
-  it("retains an extra prompt and the brief in one complete private prompt file", async () => {
+  it("delivers an extra prompt and the brief together, then retires only the generated copy", async () => {
     const s = await setup();
     const brief = join(s.dir, "brief.md");
     writeFileSync(brief, "Original brief contents.");
     const result = await s.launch({ brief, prompt: "Extra instructions." });
     const file = result.argv.at(-1)!.slice(1);
     expect(file).not.toBe(brief);
-    expect(readFileSync(file, "utf8")).toContain("Extra instructions.");
-    expect(readFileSync(file, "utf8")).toContain("Original brief contents.");
+    expect(s.remote.initialPrompts[0]).toContain("Extra instructions.");
+    expect(s.remote.initialPrompts[0]).toContain("Original brief contents.");
+    expect(existsSync(file)).toBe(false);
+    expect(readFileSync(brief, "utf8")).toBe("Original brief contents.");
     expect(result.row.delivery).toBe("proven");
+  });
+
+  it.each([false, true])("keeps the old remote context only if a row still references it (%s)", async referenced => {
+    const s = await setup();
+    const first = await s.launch();
+    const old = first.row.profile.appendSystemPrompt.at(-1)!;
+    if (referenced) {
+      await s.launch({ action: "fork", from: first.row.name, name: "sibling", prompt: "Other work." });
+      await runWith(s.h, mutate(s.dir, project => Effect.succeed([{ ...project, agents: project.agents.map(row => row.name === "sibling"
+        ? { ...row, profile: { ...row.profile, appendSystemPrompt: [...row.profile.appendSystemPrompt, old] } } : row) }, null] as const)));
+    }
+    s.remote.panes.delete(first.row.pane!.paneId);
+    const restored = await s.launch({ action: "restore", name: first.row.name, prompt: undefined });
+    const current = restored.row.profile.appendSystemPrompt.at(-1)!;
+    expect(current).not.toBe(old);
+    expect(existsSync(current)).toBe(true);
+    expect(existsSync(old)).toBe(referenced);
   });
 
   it("forks with an initial message but restores with no message or post-start typing", async () => {
@@ -233,13 +270,14 @@ describe("remote launch argv delivery", () => {
     chmodSync(executable, 0o700);
     const prompt = "Exact quote ' dollar $ and newline\n" + "work ".repeat(200);
     const value = "spaces ' quotes $ and ;";
+    const fake = machine === "remote" ? s.remote : s.h.herdr;
+    onLauncher(fake, line => execFileSync("sh", ["-c", line], { stdio: "pipe" }));
     const result = machine === "remote" ? await s.launch({ prompt, env: { PATH: `${bin}:${process.env.PATH}`, HOME: s.h.home, TEST_LAUNCH_VALUE: value } }) : await runWith(s.h, agentLaunch(s.dir, {
       action: "launch", name: "local-worker", role: "worker", lane: "work", label: "local worker", cwd: s.dir, noSkills: true, prompt,
       env: { PATH: `${bin}:${process.env.PATH}`, HOME: s.h.home, TEST_LAUNCH_VALUE: value },
     }));
-    const fake = machine === "remote" ? s.remote : s.h.herdr;
     const typed = String(fake.calls.find(call => call.method === "pane.send_input")!.params.text);
-    execFileSync("sh", ["-c", typed], { stdio: "pipe" });
+    expect(existsSync(/^exec sh '(.+)'$/.exec(typed)![1]!)).toBe(false);
     expect(JSON.parse(readFileSync(record, "utf8"))).toEqual({ argv: result.argv, cwd: s.dir, secret: value });
     expect(result.row.delivery).toBe("proven");
     expect(fake.typedPrompts).toEqual([]);
