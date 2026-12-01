@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -6,17 +6,19 @@ import type { Mode } from "./domain.ts";
 import { MusterEnv } from "./runtime.ts";
 import { agentClose, agentLaunchForeground as agentLaunch, laneOpen, projectOpen, projectStatus } from "./ops.ts";
 import { shellQuote } from "./argv.ts";
+import { ProcError } from "./errors.ts";
 import { runWith, harness, makeRepo, sh } from "./test-support.ts";
 
 afterEach(() => vi.unstubAllEnvs());
 
-async function fixture(mode: Mode = "rift-merge", base?: string, remote = false, failure?: "head" | "hydrate" | "create") {
+async function fixture(mode: Mode = "rift-merge", base?: string, remote = false, failure?: "head" | "hydrate" | "create" | "transport") {
   vi.stubEnv("MUSTER_FLEET_COMPUTE", "off");
   const h = harness();
   const origin = makeRepo(join(h.root, "origin"));
   const dir = join(h.root, "source");
   sh(h.root, "clone", "-q", origin, dir);
   const initial = sh(dir, "rev-parse", "HEAD").trim();
+  const receipts = join(h.home, ".local/state/muster/clone-receipts");
   const codeRoot = join(h.root, "code");
   vi.stubEnv("CODE_ROOT", codeRoot);
   const target = failure === "create" ? join(codeRoot, ".worktrees", "other", remote ? "remote-source" : "source", "worker") : join(h.root, "clone");
@@ -43,26 +45,32 @@ git -C "$target" checkout -q -b "worker/$3" "$sha"
 printf 'worktree: %s\\nbranch: worker/%s\\nbase: %s %s\\n' "$target" "$3" "$base" "$sha"
 `);
   if (failure === "hydrate") writeFileSync(h.workerWorktree, `if [ "\${6:-}" = --hydrate ]; then
-  grep -qFx "worktree: $target" ${shellQuote(join(h.home, ".local/state/muster/clone-receipts"))}/*.clone-receipt
-  grep -qFx "base: $base $sha" ${shellQuote(join(h.home, ".local/state/muster/clone-receipts"))}/*.clone-receipt
+  grep -qFx "worktree: $target" ${shellQuote(receipts)}/*.clone-receipt
+  grep -qFx "base: $base $sha" ${shellQuote(receipts)}/*.clone-receipt
+  node -e 'const s = require("node:fs").statSync; if ((s(process.argv[1]).mode & 0o777) !== 0o700 || (s(process.argv[2]).mode & 0o777) !== 0o600) process.exit(1)' ${shellQuote(receipts)} ${shellQuote(receipts)}/*.clone-receipt
   echo 'injected hydrate failure' >&2
   exit 1
 fi\n`, { flag: "a" });
   chmodSync(h.workerWorktree, 0o755);
   const calls: Array<readonly string[]> = [];
   const proc = h.proc;
+  const dropCreateResult = () => new ProcError({ command: h.workerWorktree, code: null, stderr: "", message: "injected loss of create output" });
   h.proc = { run: (command, args, options) => {
     if (command === h.workerWorktree || args.includes(h.workerWorktree)) calls.push(args);
     // SSH is simulated by executing its quoted command against separate source paths.
     if (command === "ssh") {
       const script = args.at(-1)!;
-      if (script.includes(h.workerWorktree)) calls.push(["ssh", script]);
+      if (script.includes(h.workerWorktree)) {
+        calls.push(["ssh", script]);
+        if (failure === "transport" && script.includes("'create'")) return proc.run("sh", ["-c", script], { ...options, cwd: h.home }).pipe(Effect.andThen(dropCreateResult));
+      }
       if (failure === "head" && script.includes(target) && script.includes("'rev-parse' 'HEAD'")) return Effect.succeed({ code: 1, stdout: "", stderr: "injected HEAD failure" });
       if (script.includes("muster-prerequisites")) return Effect.succeed({ code: 0, stdout: "", stderr: "" });
       return proc.run("sh", ["-c", script], { ...options, cwd: h.home });
     }
     if (failure === "head" && options.cwd === target && command === "git" && args.join(" ") === "rev-parse HEAD") return Effect.succeed({ code: 1, stdout: "", stderr: "injected HEAD failure" });
-    return proc.run(command, args, options);
+    const result = proc.run(command, args, options);
+    return failure === "transport" && args.includes(h.workerWorktree) && args.includes("create") ? result.pipe(Effect.andThen(dropCreateResult)) : result;
   } };
   const remoteSource = remote ? join(h.root, "remote-source") : dir;
   if (remote) {
@@ -92,7 +100,7 @@ fi\n`, { flag: "a" });
     sh(repo, "add", "landed"); sh(repo, "commit", "-qm", "owner lands locally");
     return sh(repo, "rev-parse", "HEAD").trim();
   };
-  return { dir, source: remoteSource, origin, initial, calls, launch, commit, target, status: () => run(projectStatus(dir, { act: false })), close: () => run(agentClose(dir, { name: "worker" })) };
+  return { dir, source: remoteSource, origin, initial, calls, launch, commit, target, receipts, status: () => run(projectStatus(dir, { act: false })), close: () => run(agentClose(dir, { name: "worker" })) };
 }
 
 describe.each([false, true])("clone local base (remote=%s)", remote => {
@@ -127,15 +135,26 @@ describe.each([false, true])("clone local base (remote=%s)", remote => {
       expect((await s.close()).cloneError).toBeNull();
       expect(existsSync(s.target)).toBe(false);
       expect(existsSync(`${s.target}.trashed`)).toBe(true);
+      expect(readdirSync(s.receipts)).toEqual([]);
     }
+  });
+  it("recovers the certified allocation when the helper's output is lost", async () => {
+    const s = await fixture("rift-merge", undefined, remote, "transport");
+    await expect(s.launch()).rejects.toThrow(/injected loss of create output.*agent_close/s);
+    expect((await s.status()).project.agents).toMatchObject([{ name: "worker", state: "failed", cwd: s.target, clone: { source: s.dir, base: { sha: s.initial } } }]);
+    expect(readdirSync(s.receipts)).toEqual([]);
   });
   it("names the checkout intent even if create fails before it prints a receipt", async () => {
     const s = await fixture("rift-merge", undefined, remote, "create");
-    await expect(s.launch()).rejects.toThrow(`allocation target ${s.target} (checkout unproven)`);
+    const recovery = `uncertified clone target ${s.target}`;
+    await expect(s.launch()).rejects.toThrow(recovery);
     expect(existsSync(s.target)).toBe(true);
-    expect((await s.status()).project.agents).toHaveLength(0);
-    await expect(s.launch()).rejects.toThrow();
+    expect((await s.status()).project.agents).toMatchObject([{ name: "worker", state: "failed", cwd: s.target, clone: null }]);
+    await expect(s.launch()).rejects.toThrow(recovery);
+    expect(s.calls.filter(args => args.join(" ").includes("create"))).toHaveLength(1);
+    expect((await s.close()).notes.join("\n")).toContain(recovery);
     expect(existsSync(s.target)).toBe(true);
+    expect(readdirSync(s.receipts)).toEqual([]);
   });
   it("lets an explicit lane base win", async () => {
     const s = await fixture("rift-merge", "origin/main", remote);
