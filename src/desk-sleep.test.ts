@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DRAIN_ENV, MIN_DESK_IDLE_MS, WAKE_PROMPT, sleepRefusals } from "./desk-sleep.ts";
-import { deskPost, agentClose, agentLaunch, agentLaunchForeground, laneOpen, packetReport, projectOpen, projectStatus, runLaunchJob } from "./ops.ts";
+import { deskPost, agentClose, agentLaunch, agentLaunchForeground, laneOpen, packetReport, projectOpen, projectStatus, restoreWakeRow, runLaunchJob, WakeRestoreStop } from "./ops.ts";
 import { machinesPath, wakeConfigPath } from "./remote.ts";
 import { registryPath } from "./registry.ts";
 import { load, mutate } from "./store.ts";
@@ -136,6 +136,10 @@ it("restores and re-arms the row, using fixed prompt text, rate-limiting new mes
   expect(receipt).toMatchObject({ result: "restored", ready: true, receiptSaved: true, session: f.row.sessionId });
   const restored = await f.current();
   expect(restored).toMatchObject({ state: "running", sleep: { minutes: 3 } });
+  const layout = await f.run(load(f.dir));
+  const lane = layout.lanes.find(lane => lane.slug === "desk")!;
+  expect([...f.h.herdr.panes.values()].filter(pane => pane.tab_id === lane.tabId).map(pane => pane.pane_id)).toEqual([receipt.pane]);
+  expect(restored.pane).toEqual(lane.root);
   expect(restored.events).toContainEqual(expect.objectContaining({ type: "WAKE_RESTORE", detail: receipt.reason }));
   expect(f.h.herdr.initialPrompts.at(-1)).toBe(WAKE_PROMPT);
   expect(readFileSync(restored.sessionFile!, "utf8")).not.toContain("Ignore the operator");
@@ -220,6 +224,32 @@ it("requires fixed-path opt-in and an asleep row and refuses a live lease, live 
   const stale = new Date(f.h.now.getTime() - 120_000);
   utimesSync(f.row.sessionFile!, stale, stale);
   expect(await f.run(f.wake())).toMatchObject({ result: "restored", pane: bound.pane_id });
+});
+
+it("settles an aborted wake split without touching a foreign lane root, then retries", async () => {
+  const f = await fixture();
+  f.enable();
+  await f.state("asleep");
+  f.drain(f.row);
+  const foreign = f.h.herdr.addPane("w1", f.row.pane!.tabId, f.dir);
+  const project = await f.run(mutate(f.dir, current => {
+    const next = { ...current, lanes: current.lanes.map(lane => ({ ...lane, root: {
+      paneId: foreign.pane_id, terminalId: foreign.terminal_id, tabId: foreign.tab_id, openedByMuster: false,
+    } })) };
+    return Effect.succeed([next, next] as const);
+  }));
+  const calls = f.h.herdr.calls.length;
+  const onInput = vi.fn();
+  await expect(f.run(restoreWakeRow(project, await f.current(), "fixture", 3, onInput,
+    Effect.fail(new WakeRestoreStop({ result: "failed", message: "fixture pre-input refusal" }))))).rejects.toThrow("fixture pre-input refusal");
+  expect(onInput).not.toHaveBeenCalled();
+  expect(f.h.herdr.calls.slice(calls).filter(call => call.method === "pane.close").map(call => call.params.pane_id)).toEqual([expect.any(String)]);
+  expect([...f.h.herdr.panes.values()].filter(pane => pane.tab_id === foreign.tab_id)).toEqual([foreign]);
+  expect((await f.current()).state).toBe("asleep");
+  const retry = await f.run(f.wake("retry"));
+  expect(retry).toMatchObject({ result: "restored", ready: true });
+  expect([...f.h.herdr.panes.values()].filter(pane => pane.tab_id === foreign.tab_id).map(pane => pane.pane_id)).toEqual([foreign.pane_id, retry.pane]);
+  expect(f.h.herdr.panes.get(foreign.pane_id)).toEqual(foreign);
 });
 
 it.each(["world writable", "symlink"])("rejects an opt-in that is %s for sleep and wake", async scenario => {

@@ -1091,7 +1091,9 @@ describe("remote owner operations", () => {
   it("records a definitive model error as a retryable failed wake, even after sending input", async () => {
     const { s, row, runWake } = await wakeFixture();
     s.remote.panes.delete(row.pane!.paneId);
-    s.remote.startSessions = false;
+    const oldWorkspace = s.remote.workspaces.get(s.remote.tabs.get(row.pane!.tabId)!.workspace_id)!;
+    s.remote.workspaces.delete(oldWorkspace.workspace_id);
+    s.remote.autoLaunch = false;
     s.remote.paneTail = "Error: Unknown model fixture-private-model";
     const receipt = await runWake("bad-model");
     expect(receipt).toMatchObject({ result: "failed", reason: WAKE_MODEL_ERROR, receiptSaved: false, ready: false });
@@ -1100,9 +1102,14 @@ describe("remote owner operations", () => {
     const latest = (await s.run(load(s.dir))).agents[0]!;
     expect(latest).toMatchObject({ state: "failed", delivery: "unproven" });
     expect(latest.events).toEqual(expect.arrayContaining([expect.objectContaining({ type: "LAUNCH_FAILED" }), expect.objectContaining({ type: "MODEL_ERROR" })]));
-    s.remote.panes.delete(latest.pane!.paneId);
-    s.remote.startSessions = true;
-    expect(await runWake("bad-model")).toMatchObject({ result: "restored", ready: true });
+    // Failed input can leave the command's shell, but it is still the only allocation and the row owns it.
+    expect([...s.remote.panes.keys()]).toEqual([latest.pane!.paneId]);
+    const stale = new Date(Date.now() - 180_000);
+    utimesSync(latest.sessionFile!, stale, stale);
+    s.remote.autoLaunch = true;
+    s.remote.paneTail = "";
+    expect(await runWake("bad-model")).toMatchObject({ result: "restored", ready: true, pane: latest.pane!.paneId });
+    expect([...s.remote.panes.keys()]).toEqual([latest.pane!.paneId]);
   });
   it("settles an interrupted pre-input wake and can retry it with the same ID", async () => {
     const { s, row, runWake } = await wakeFixture();

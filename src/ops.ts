@@ -210,10 +210,17 @@ export const readableBrief = (brief: string) => Effect.gen(function* () {
 });
 
 const suspectWakeShell = (pane: PaneInfo) => pane.agent_status === "working" || pane.terminal_title?.startsWith("π") || pane.terminal_title_stripped?.startsWith("π");
-const guardLaunchShell = (paneId: string, terminalId?: string) => Effect.gen(function* () {
+const guardLaunchShell = (paneId: string, terminalId?: string, prior?: AgentRow) => Effect.gen(function* () {
   const pane = yield* paneGet(paneId);
   if (!pane) return yield* input(`launch pane ${paneId} is gone`);
-  if (terminalId !== undefined && (pane.terminal_id !== terminalId || hostsPi(pane) || suspectWakeShell(pane))) return yield* input("wake pane is no longer the reserved shell");
+  const changed = () => input("wake pane is no longer the reserved shell");
+  if (terminalId !== undefined && (pane.terminal_id !== terminalId || !idleRestoreShell(pane, prior))) return yield* changed();
+  // Manual recovery can encounter the previous Pi's cached session path after the process has gone.
+  if (terminalId !== undefined && pane.agent_session && prior) {
+    if ((yield* probePiProcess("", paneId, `${pane.workspace_id}:${paneId}`, prior.pane?.paneId ?? "")) !== "absent") return yield* changed();
+    const confirmed = yield* paneGet(paneId);
+    if (confirmed?.terminal_id !== terminalId || !idleRestoreShell(confirmed, prior)) return yield* changed();
+  }
   if (pane.agent) return yield* input(`launch pane ${paneId} still hosts agent ${pane.agent}; close or adopt it before starting another Pi`);
 });
 
@@ -437,7 +444,9 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
     const now = iso(env);
     let row: AgentRow = restoreSleepMode({ name, machine: nameOfMachine, intercomAddress: `${name}@${machine.herdr}`, role, lane: lane.slug, side: null, cwd, clone,
       profile: remoteProfile, owner: params.action === "restore" && existing ? existing.owner : env.sessionId,
-      ...(params.action === "restore" && existing ? (existing.ownerName ? { ownerName: existing.ownerName } : {}) : launchOwnerName(env.home, dir, env.sessionId, liveOwner)), sessionId: checkpoint?.sessionId ?? existing?.sessionId ?? mintSessionId(name, env.now()), sessionFile, parentSessionFile, pane: null,
+      ...(params.action === "restore" && existing ? (existing.ownerName ? { ownerName: existing.ownerName } : {}) : launchOwnerName(env.home, dir, env.sessionId, liveOwner)),
+      sessionId: checkpoint?.sessionId ?? existing?.sessionId ?? mintSessionId(name, env.now()), sessionFile, parentSessionFile,
+      pane: params.action === "restore" ? existing?.pane ?? null : null,
       brief: syncedBrief?.brief ?? existing?.brief ?? null,
       state: yield* stepAgent(name, existing?.state ?? "planned", { type: params.action === "restore" ? "RESTORE" : "LAUNCH" }), delivery: "none", restarts: existing?.restarts ?? 0,
       restore: null, ...(existing?.sleep ? { sleep: existing.sleep } : {}), ...(wake ? { events: [...(existing?.events ?? []), { type: "WAKE_RESTORE", at: now, detail: wake.reason }] }
@@ -479,6 +488,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
       return [withRow(current, row), row] as const;
     }));
     let typed = false;
+    const shells = restoreShells(dir, nameOfMachine, params.action === "restore");
     const launch = Effect.gen(function* () {
       // Two launches must not create two same-label workspaces or overfill a tab: look up, allocate and record the pane
       // under the machine lock, reading lane rows from the catalog as it is now, not as it was when this launch began.
@@ -490,8 +500,8 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
           liveWake = boundWakeUncertain();
           return yield* liveWake;
         }
-        const spaceId = matches[0]?.workspace_id ?? (yield* workspaceCreate(project.label, remoteSource)).workspace.workspace_id;
-        const laneRows = (yield* load(dir)).agents.filter(other => other.machine === nameOfMachine && other.lane === lane.slug && other.state !== "closed" && other.pane);
+        const spaceId = matches[0]?.workspace_id ?? (yield* shells.track(workspaceCreate(project.label, remoteSource), result => result.root_pane)).workspace.workspace_id;
+        const laneRows = (yield* load(dir)).agents.filter(other => other.machine === nameOfMachine && other.lane === lane.slug && other.name !== name && other.state !== "closed" && other.pane);
         const sibling = laneRows[0]?.pane ? yield* locatePane(laneRows[0].pane) : null;
         if (sibling && laneRows.length >= MAX_WORKERS_PER_TAB) return yield* input(tabFullPrompt(lane.slug, laneRows, ` on ${nameOfMachine}`));
         // A desk's tab or owned shell can survive its Pi. Reuse the shell without a split.
@@ -517,8 +527,20 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
           }
           if (!anchor && tabs[0]) anchor = panes.find(pane => pane.tab_id === tabs[0]!.tab_id) ?? null;
         }
-        const pane = reuse ?? (anchor ? yield* paneSplit(anchor.pane_id, "right", cwd) : (yield* tabCreate(spaceId, cwd, lane.label)).root_pane);
-        const binding: PaneBinding = { paneId: pane.pane_id, terminalId: pane.terminal_id, tabId: pane.tab_id, openedByMuster: true };
+        if (!wake && params.action === "restore" && row.pane?.openedByMuster) {
+          const kept = yield* locatePane(row.pane);
+          if (kept) {
+            if (!idleRestoreShell(kept, existing) || kept.workspace_id !== spaceId ||
+                (yield* probePiProcess("", kept.pane_id, `${kept.workspace_id}:${kept.pane_id}`, row.pane.paneId)) !== "absent") {
+              return yield* input(`restore pane ${kept.pane_id} is not a verified idle Muster shell; inspect or quit it before restoring`);
+            }
+            reuse = kept;
+          }
+        }
+        const pane = reuse ?? (anchor ? yield* shells.track(paneSplit(anchor.pane_id, "right", cwd), pane => pane)
+          : (yield* shells.track(tabCreate(spaceId, cwd, lane.label), result => result.root_pane)).root_pane);
+        const binding = ownedPaneBinding(pane);
+        if (reuse) yield* guardPaneBinding(yield* load(dir), row, binding);
         row = yield* patchRow(dir, name, row.state, [], { pane: binding });
         return binding;
       }), text => cloneNotes.push(text));
@@ -530,7 +552,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
       yield* must("mkdir", ["-p", logDir], { cwd, timeoutMs: 10_000 });
       const launchLog = (yield* must("mktemp", [join(logDir, `launch-${name}-XXXXXXXX`)], { cwd, timeoutMs: 10_000 })).trim();
       const piReceiptId = env.createId();
-      if (!wake) yield* guardLaunchShell(binding.paneId);
+      if (params.action !== "restore") yield* guardLaunchShell(binding.paneId);
       const spawnEnv = wake ? { ...agentEnvironment, MUSTER_OWNER: row.owner, [DRAIN_ENV]: String(row.sleep?.minutes ?? wake.minutes) } : agentEnvironment;
       // MUSTER_START marks this start's Pi for remoteStartProbe; launcher only, never the row's restore env.
       const script = yield* writeLaunchFile(logDir, `#!/bin/sh\nset -e\n${shellPrelude(cwd, { ...spawnEnv, MUSTER_START: piReceiptId })}${piReceiptSuffix(piReceiptId)}\nexec ${[...wrap, "pi", ...argv].map(shellQuote).join(" ")} 2> ${shellQuote(launchLog)}`);
@@ -552,7 +574,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
           return yield* liveWake;
         }
       }
-      if (wake) yield* guardLaunchShell(binding.paneId, binding.terminalId).pipe(Effect.mapError(error => {
+      if (params.action === "restore") yield* guardLaunchShell(binding.paneId, binding.terminalId, wake ? undefined : existing).pipe(Effect.mapError(error => {
         if (!wakeShell) return error;
         liveWake = boundWakeUncertain();
         return liveWake;
@@ -638,7 +660,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
         const event = { type: "LAUNCH_FAILED", at: iso(env), detail: "wake interrupted before launch input" };
         return [withRow(current, { ...latest, state, events: [...(latest.events ?? []), event], updatedAt: event.at }), undefined] as const;
       })).pipe(Effect.catchCause(() => Effect.sync(() => console.error("muster-restore: could not settle interrupted wake in catalog"))));
-    })));
+    })), Effect.ensuring(shells.settle));
   }), !!wake).pipe(
     Effect.tapError(error => checkpoint ? failCloneSetup(dir, checkpoint, error.message, !cloneReady) : Effect.void),
     Effect.mapError(error => checkpoint ? Object.assign(error, { message: `${error.message}; ${cloneCloseNote(checkpoint)}` }) : error),
@@ -2203,7 +2225,7 @@ const laneFieldChanges = (latest: Lane, next: Lane) => {
  * "workspace not found" (Flagg reboot, 2026-10-14). Rebuild the space once under the catalog lock and rebind it.
  */
 type SpaceBinding = { readonly spaceId: string | null; readonly note: string | null };
-export const ensureSpace = (dir: string) => Effect.gen(function* () {
+export const ensureSpace = (dir: string, shells?: RestoreShells) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const project = yield* load(dir);
   if (!project.spaceId) return { spaceId: null, note: null } as SpaceBinding;
@@ -2215,7 +2237,8 @@ export const ensureSpace = (dir: string) => Effect.gen(function* () {
       const kept: SpaceBinding = { spaceId: current.spaceId, note: null };
       return [current, kept] as const;
     }
-    const created = yield* workspaceCreate(current.label, current.dir);
+    const create = workspaceCreate(current.label, current.dir);
+    const created = yield* (shells ? shells.track(create, result => result.root_pane) : create);
     const spaceId = created.workspace.workspace_id;
     const note = `space ${project.spaceId} was gone; rebuilt as ${spaceId}`;
     const next: Project = { ...current, spaceId, sidebar: current.sidebar === "off" ? "off" : "owned", updatedAt: iso(env) };
@@ -2224,7 +2247,7 @@ export const ensureSpace = (dir: string) => Effect.gen(function* () {
   }));
 });
 
-export const laneOpen = (dir: string, params: LaneOpenInput & { readonly rank?: number | undefined }) =>
+export const laneOpen = (dir: string, params: LaneOpenInput & { readonly rank?: number | undefined }, shells?: RestoreShells) =>
   Effect.gen(function* () {
     const env = yield* MusterEnv;
     const slug = yield* decodeWith(decodeSlug, params.slug);
@@ -2337,8 +2360,9 @@ export const laneOpen = (dir: string, params: LaneOpenInput & { readonly rank?: 
     const liveRoot = root ? yield* locatePane(root) : null;
     let note: string | null = null;
     if (!liveRoot) {
-      const space = yield* ensureSpace(dir);
-      const tab = yield* tabCreate(space.spaceId ?? project.spaceId as string, params.repo ?? base.repo ?? project.dir, base.label).pipe(Effect.tapError(() =>
+      const space = yield* ensureSpace(dir, shells);
+      const create = tabCreate(space.spaceId ?? project.spaceId as string, params.repo ?? base.repo ?? project.dir, base.label);
+      const tab = yield* (shells ? shells.track(create, result => result.root_pane) : create).pipe(Effect.tapError(() =>
         mutate(dir, current => Effect.gen(function* () {
           const latest = yield* findLane(current, slug);
           const state = base.state === "open" ? latest.state : yield* stepLane(slug, latest.state, { type: "OPEN_FAILED", prior: base.state });
@@ -2934,7 +2958,42 @@ const guardPaneBinding = (project: Project, row: AgentRow, binding: PaneBinding)
   return holder ? input(`pane ${binding.paneId} already bound to ${holder.name} (${holder.state}); choose another pane`) : Effect.void;
 };
 
-const pickPane = (project: Project, lane: Lane, row: AgentRow, params: AgentLaunchInput) =>
+const ownedPaneBinding = (pane: PaneInfo): PaneBinding => ({ paneId: pane.pane_id, terminalId: pane.terminal_id, tabId: pane.tab_id, openedByMuster: true });
+const idleRestoreShell = (pane: PaneInfo, prior?: AgentRow) => !pane.agent && !pane.display_agent &&
+  (pane.agent_status === "unknown" || pane.agent_status === "idle") && !suspectWakeShell(pane) &&
+  (!pane.agent_session || (prior?.pane?.openedByMuster === true && prior.pane.terminalId === pane.terminal_id &&
+    pane.agent_session.kind === "path" && pane.agent_session.agent === "pi" && sameSessionFile(prior, pane.agent_session.value)));
+
+/** Keep receipts only for panes created by this attempt. Bound panes belong to the catalog;
+ * unclaimed bootstrap and aborted allocations are disposable, but never if identity or liveness is uncertain. */
+const restoreShells = (dir: string, machine: string, enabled: boolean) => {
+  const opened: PaneBinding[] = [];
+  return {
+    track: <A, E, R>(allocate: Effect.Effect<A, E, R>, paneFrom: (result: A) => PaneInfo) => enabled
+      ? allocate.pipe(Effect.tap(result => Effect.sync(() => { opened.push(ownedPaneBinding(paneFrom(result))); })), Effect.uninterruptible)
+      : allocate,
+    settle: Effect.gen(function* () {
+      // Close the lane/split before its bootstrap if neither made it into the catalog.
+      for (const binding of opened.reverse()) {
+        yield* Effect.gen(function* () {
+          const claimed = load(dir).pipe(Effect.map(project => (machine === "local" && project.lanes.some(lane => sharesPane(binding, lane.root))) ||
+            project.agents.some(row => row.machine === machine && sharesPane(binding, row.pane))));
+          if (yield* claimed) return;
+          const current = yield* paneGet(binding.paneId);
+          if (!current || current.terminal_id !== binding.terminalId || !idleRestoreShell(current)) return;
+          if ((yield* probePiProcess("", current.pane_id, `${current.workspace_id}:${current.pane_id}`)) !== "absent" || (yield* claimed)) return;
+          // Herdr closes by pane id. Recheck its terminal and shell state immediately before sending close.
+          const confirmed = yield* paneGet(binding.paneId);
+          if (confirmed?.terminal_id !== binding.terminalId || !idleRestoreShell(confirmed)) return;
+          yield* paneClose(binding.paneId);
+        }).pipe(Effect.catch(() => Effect.sync(() => console.error("muster-restore: could not settle an unclaimed shell"))));
+      }
+    }),
+  };
+};
+type RestoreShells = ReturnType<typeof restoreShells>;
+
+const pickPane = (project: Project, lane: Lane, row: AgentRow, params: AgentLaunchInput, shells: RestoreShells) =>
   Effect.gen(function* () {
     if (params.action === "fork" && row.side) {
       const parent = yield* findRow(project, row.side.parent);
@@ -2958,18 +3017,21 @@ const pickPane = (project: Project, lane: Lane, row: AgentRow, params: AgentLaun
     if (!lane.root) return yield* input(`lane ${lane.slug} has no tab; lane_open it first`);
     const root = yield* locatePane(lane.root);
     if (!root) return yield* input(`lane ${lane.slug}'s root pane is gone; lane_open it again`);
-    const slot = params.slot ?? (row.role === "worker" ? "split" : "root");
-    const rootInUse = project.agents.some((agent) => agent.name !== row.name && blocksPane(agent) && agent.pane && (agent.pane.paneId === root.pane_id || agent.pane.terminalId === root.terminal_id));
+    const rootBinding = { ...lane.root, paneId: root.pane_id, tabId: root.tab_id };
+    const rootInUse = project.agents.some(agent => agent.machine === row.machine && agent.name !== row.name && blocksPane(agent) && sharesPane(rootBinding, agent.pane));
+    if (params.action === "restore" && params.slot === undefined && lane.root.openedByMuster && !rootInUse && idleRestoreShell(root) &&
+        (yield* probePiProcess("", root.pane_id, `${root.workspace_id}:${root.pane_id}`, lane.root.paneId)) === "absent") return rootBinding;
+    const slot = params.slot ?? (params.action === "restore" || row.role === "worker" ? "split" : "root");
     if (slot === "root") {
       if (rootInUse) return yield* input(`lane ${lane.slug}'s root pane already runs an agent; use slot split`);
-      return { paneId: root.pane_id, terminalId: root.terminal_id, tabId: root.tab_id, openedByMuster: true } satisfies PaneBinding;
+      return rootBinding;
     }
     const workers = laneWorkers(project, lane, row.name, root.terminal_id);
     if (workers.length >= MAX_WORKERS_PER_TAB) return yield* input(tabFullPrompt(lane.slug, workers));
     const last = workers.at(-1)?.pane;
     const target = last ? yield* locatePane(last) : null;
-    const pane = yield* paneSplit(target ? target.pane_id : root.pane_id, target ? "down" : "right", row.cwd);
-    return { paneId: pane.pane_id, terminalId: pane.terminal_id, tabId: pane.tab_id, openedByMuster: true } satisfies PaneBinding;
+    const pane = yield* shells.track(paneSplit(target ? target.pane_id : root.pane_id, target ? "down" : "right", row.cwd), pane => pane);
+    return ownedPaneBinding(pane);
   });
 
 const laneWorkers = (project: Project, lane: Lane, name: string, rootTerminal: string | undefined) => project.agents.filter(
@@ -4470,6 +4532,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       return [withRow(current, row), row] as const;
     }));
     let typed = false;
+    const shells = restoreShells(dir, row.machine, params.action === "restore");
     const rollbackWake = () => wakeSnapshot && !typed ? mutate(dir, current => Effect.gen(function* () {
       const latest = current.agents.find(agent => agent.name === name);
       const event = row.events?.at(-1);
@@ -4482,11 +4545,11 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     let lane = yield* findLane(project, row.lane);
     // Closing the agent that held an open lane's root pane closes that pane; launch and restore reopen it.
     if ((params.action === "restore" || params.action === "launch") && !params.pane && !(row.pane && (yield* locatePane(row.pane))) && lane.state === "open" && (!lane.root || !(yield* locatePane(lane.root)))) {
-      const reopened = yield* laneOpen(dir, { slug: lane.slug }).pipe(Effect.tapError(failLaunch));
+      const reopened = yield* laneOpen(dir, { slug: lane.slug }, shells).pipe(Effect.tapError(failLaunch));
       lane = reopened.lane;
       skillNotes.push(`${params.action}: lane ${lane.slug} reopened; ${reopened.note ?? `opened tab ${lane.tabId} pane ${lane.root?.paneId}`}`);
     }
-    const picked = yield* pickPane(project, lane, row, wake && !wakeShell ? { ...params, slot: "split" } : params).pipe(Effect.tapError(failLaunch));
+    const picked = yield* pickPane(project, lane, row, params, shells).pipe(Effect.tapError(failLaunch));
     if (wakeShell && (picked.paneId !== wakeShell.pane_id || picked.terminalId !== wakeShell.terminal_id)) return yield* boundWakeUncertain();
     // Claim and release stale bindings together, before sending anything to the shell.
     const binding = yield* mutate(dir, (current) => Effect.gen(function* () {
@@ -4513,7 +4576,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
             prepared.pane?.terminalId !== binding.terminalId || JSON.stringify(prepared.events?.at(-1)) !== JSON.stringify(row.events?.at(-1)) ||
             latest.lanes.find(lane => lane.slug === row.lane)?.state !== "open") return yield* wakeChanged();
       }
-      yield* guardLaunchShell(binding.paneId, wake || existing?.state === "asleep" ? binding.terminalId : undefined);
+      yield* guardLaunchShell(binding.paneId, kind === "restore" ? binding.terminalId : undefined, wake ? undefined : existing);
       if (wake?.chargeLocalAttempt) yield* wake.chargeLocalAttempt;
       if (wake) {
         wake.onInput({ ...row, pane: binding });
@@ -4600,7 +4663,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       notes: [...skillNotes, tokens],
     };
     });
-    return yield* prepareLocal.pipe(Effect.andThen(launchLocal), Effect.tapError(rollbackWake), Effect.onInterrupt(rollbackWake));
+    return yield* prepareLocal.pipe(Effect.andThen(launchLocal), Effect.tapError(rollbackWake), Effect.onInterrupt(rollbackWake), Effect.ensuring(shells.settle));
     });
     return yield* launchLocalRow.pipe(
       Effect.tapError(error => checkpoint ? failCloneSetup(dir, checkpoint, error.message, !cloneReady) : Effect.void),
