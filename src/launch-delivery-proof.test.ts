@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { Effect } from "effect";
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { HerdrApiError } from "@joelhooks/pi-bellwether/herdr-client";
 import { agentLaunchForeground as agentLaunch, laneOpen, projectOpen } from "./ops.ts";
@@ -83,6 +83,17 @@ describe("explicit re-prompt delivery proof", () => {
 describe("private launcher submission", () => {
   it("submits one short exec line, with a private full script and no agent.start", async () => {
     const { h, launch } = await setup();
+    const handle = h.herdr.handle.bind(h.herdr);
+    let privateScriptChecked = false;
+    h.herdr.handle = (method, params) => {
+      if (method === "pane.send_input") {
+        const path = /^exec sh '(.+)'$/.exec(String(params.text))![1]!;
+        expect(statSync(path).mode & 0o777).toBe(0o600);
+        expect(readFileSync(path, "utf8")).toContain("'--' 'do the work'");
+        privateScriptChecked = true;
+      }
+      return handle(method, params);
+    };
     const result = await launch();
     const inputs = h.herdr.calls.filter(call => call.method === "pane.send_input");
     expect(inputs).toHaveLength(1);
@@ -90,8 +101,8 @@ describe("private launcher submission", () => {
     expect(text).toMatch(/^exec sh '/);
     expect(text.length).toBeLessThan(800);
     const path = /^exec sh '(.+)'$/.exec(text)![1]!;
-    expect(statSync(path).mode & 0o777).toBe(0o600);
-    expect(readFileSync(path, "utf8")).toContain("'--' 'do the work'");
+    expect(privateScriptChecked).toBe(true);
+    expect(existsSync(path)).toBe(false);
     expect(h.herdr.calls.some(call => call.method === "agent.start" || call.method === "agent.prompt")).toBe(false);
     expect(result.row.delivery).toBe("proven");
   });
@@ -115,7 +126,7 @@ describe("private launcher submission", () => {
   it("fails closed before typing if private script verification fails", async () => {
     const { h } = await setup();
     const proc = h.proc;
-    h.proc = { run: (command, args, options) => args.some(arg => arg.includes("fs.statSync(p).mode"))
+    h.proc = { run: (command, args, options) => command === "node" && args[3]?.endsWith(".launch.sh") && args[1]?.includes("fs.fstatSync(fd,{bigint:true})")
       ? Effect.succeed({ code: 1, stdout: "", stderr: "verify refused" })
       : proc.run(command, args, options) };
     expect((await failWith(h, launchEffect(h.root))).message).toContain("copied and verified");
