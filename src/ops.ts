@@ -341,6 +341,8 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
   let changedDuringWake = false;
   let raisedBeforeTyping = false;
   const liveOwner = yield* liveSelfName;
+  let checkpoint: AgentRow | undefined;
+  let cloneReady = false;
   return yield* onRemote(nameOfMachine, machine, Effect.gen(function* () {
     if (mappedProvider) {
       // Fail closed: never let a missing model on the target silently fall back to another one.
@@ -386,13 +388,22 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
     // same clone. Harm: two Pis writing one clone. While the earlier attempt's pane still hosts a Pi, adopt it instead.
     const earlier = reusable ? yield* paneHostsPi(existing!.pane) : false;
     if (earlier !== false) return yield* input(`row ${name}: ${earlier ? "its earlier attempt is still running" : "Herdr could not say whether its earlier attempt is still running"} in pane ${existing!.pane!.paneId} on ${nameOfMachine}, in the clone this launch would reuse; two Pis must not write one clone. Adopt it: agent_launch ${JSON.stringify({ action: "adopt", name, pane: existing!.pane!.paneId })}, or close it first`);
+    if (params.action !== "restore" && existing?.clone && incompleteClone(existing)) return yield* input(cloneCloseNote(existing));
     if (reusable) {
       cwd = existing!.cwd;
       cloneNotes.push(`reused clone ${cwd} from ${name}'s earlier attempt`);
     } else if (params.clone && params.action !== "restore") {
       // onRemote supplies the remote Proc, so branch selection reads the remote source.
       cloneNotes.push(...(yield* ensureBaseRef(remoteSource, baseFetch)));
-      const allocated = yield* cloneFor(remoteSource, name, lane, project.mode, machine.workerWorktree, params.hydrate === true);
+      const allocated = yield* cloneFor(remoteSource, name, lane, project.mode, allocation => Effect.gen(function* () {
+        const now = iso(env);
+        checkpoint = yield* persistClone(dir, { name, machine: nameOfMachine, intercomAddress: `${name}@${machine.herdr}`, role, lane: lane.slug, side: null,
+          cwd: allocation.path, clone: { source, branch: allocation.branch, base: allocation.base }, profile: remoteProfile, owner: env.sessionId,
+          ...launchOwnerName(env.home, dir, env.sessionId, liveOwner), sessionId: existing?.sessionId ?? mintSessionId(name, env.now()),
+          sessionFile: null, parentSessionFile: parent?.sessionFile ?? null, pane: null, brief: syncedBrief?.brief ?? existing?.brief ?? null,
+          state: yield* stepAgent(name, existing?.state ?? "planned", { type: "LAUNCH" }), delivery: "none", restarts: existing?.restarts ?? 0,
+          restore: null, createdAt: existing?.createdAt ?? now, updatedAt: now, ...(existing?.events ? { events: existing.events } : {}) }, existing, jobId);
+      }), { home: remoteHome, script: machine.workerWorktree, hydrate: params.hydrate === true });
       cwd = yield* requireAbsolute("remote clone", allocated.path);
       clone = { source, branch: allocated.branch, base: allocated.base };
       cloneNotes.push(...allocated.notes);
@@ -402,7 +413,8 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
       // A source seeded from a bundle may have no origin at all.
       if (!(yield* git(cwd, "remote", "get-url", "origin").pipe(Effect.orElseSucceed(() => ""))).trim())
         yield* git(cwd, "remote", "add", "origin", remoteSource);
-      yield* must("git", ["fetch", "--no-tags", "--", remoteSource, allocated.base?.sha ?? "HEAD"], { cwd, timeoutMs: 30_000 });
+      yield* must("git", ["fetch", "--no-tags", "--", remoteSource, allocated.base.sha], { cwd, timeoutMs: 30_000 });
+      cloneReady = true;
     }
     yield* must("test", ["-d", cwd], { cwd: "/", timeoutMs: 10_000 });
     yield* guardDurable(project, "remote cwd", cwd);
@@ -425,7 +437,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
     const now = iso(env);
     let row: AgentRow = restoreSleepMode({ name, machine: nameOfMachine, intercomAddress: `${name}@${machine.herdr}`, role, lane: lane.slug, side: null, cwd, clone,
       profile: remoteProfile, owner: params.action === "restore" && existing ? existing.owner : env.sessionId,
-      ...(params.action === "restore" && existing ? (existing.ownerName ? { ownerName: existing.ownerName } : {}) : launchOwnerName(env.home, dir, env.sessionId, liveOwner)), sessionId: existing?.sessionId ?? mintSessionId(name, env.now()), sessionFile, parentSessionFile, pane: null,
+      ...(params.action === "restore" && existing ? (existing.ownerName ? { ownerName: existing.ownerName } : {}) : launchOwnerName(env.home, dir, env.sessionId, liveOwner)), sessionId: checkpoint?.sessionId ?? existing?.sessionId ?? mintSessionId(name, env.now()), sessionFile, parentSessionFile, pane: null,
       brief: syncedBrief?.brief ?? existing?.brief ?? null,
       state: yield* stepAgent(name, existing?.state ?? "planned", { type: params.action === "restore" ? "RESTORE" : "LAUNCH" }), delivery: "none", restarts: existing?.restarts ?? 0,
       restore: null, ...(existing?.sleep ? { sleep: existing.sleep } : {}), ...(wake ? { events: [...(existing?.events ?? []), { type: "WAKE_RESTORE", at: now, detail: wake.reason }] }
@@ -460,7 +472,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
           return yield* input("row or lane changed during wake; probe again");
         }
       }
-      if (jobId && current.agents.find(agent => agent.name === row.name)?.state === "closed") return yield* input("launch row was closed while preparing the job");
+      if ((jobId || checkpoint) && current.agents.find(agent => agent.name === row.name)?.state === "closed") return yield* input("launch row was closed while preparing the job");
       wroteWake = !!wake;
       return [withRow(current, row), row] as const;
     }));
@@ -625,7 +637,10 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
         return [withRow(current, { ...latest, state, events: [...(latest.events ?? []), event], updatedAt: event.at }), undefined] as const;
       })).pipe(Effect.catchCause(() => Effect.sync(() => console.error("muster-restore: could not settle interrupted wake in catalog"))));
     })));
-  }), !!wake).pipe(Effect.mapError(error => liveWake ?? (changedDuringWake ? new WakeRestoreStop({ result: "failed", message: "row or lane changed during wake; probe again" }) : null) ?? modelFailure ?? (raisedBeforeTyping ? markBeforeTyping(jobId)(error as { message: string }) : error)));
+  }), !!wake).pipe(
+    Effect.tapError(error => checkpoint ? failCloneSetup(dir, checkpoint, error.message, !cloneReady) : Effect.void),
+    Effect.mapError(error => checkpoint ? Object.assign(error, { message: `${error.message}; ${cloneCloseNote(checkpoint)}` }) : error),
+    Effect.mapError(error => liveWake ?? (changedDuringWake ? new WakeRestoreStop({ result: "failed", message: "row or lane changed during wake; probe again" }) : null) ?? modelFailure ?? (raisedBeforeTyping ? markBeforeTyping(jobId)(error as { message: string }) : error)));
 }), release => release);
 };
 
@@ -2588,7 +2603,34 @@ const warmForkSource = (dir: string, parent: AgentRow | null, at: string | undef
     catch: error => input(String(error instanceof Error ? error.message : error)),
   });
 
-const cloneFor = (source: string, name: string, lane: Lane, mode: Mode, script?: string, hydrate = false) =>
+type CloneAllocation = { path: string; branch: string; base: NonNullable<AgentRow["clone"]>["base"] };
+
+const cloneCloseNote = (row: Pick<AgentRow, "name" | "machine" | "cwd">) =>
+  `clone kept at ${row.cwd} on ${row.machine}; retire through agent_close ${JSON.stringify({ name: row.name })}`;
+
+const incompleteClone = (row: AgentRow) => row.events?.some(event => event.type === "CLONE_SETUP_FAILED");
+
+/** Keep the allocation in the existing row lifecycle, including jobs with a reserved launching row. */
+const persistClone = (dir: string, row: AgentRow, prior: AgentRow | undefined, jobId: string | undefined) => mutate(dir, current => Effect.gen(function* () {
+  const latest = current.agents.find(agent => agent.name === row.name);
+  if (jobId ? !latest || latest.state !== "launching" || latest.sessionId !== row.sessionId || latest.owner !== row.owner
+    : latest?.state !== prior?.state || latest?.sessionId !== prior?.sessionId || (latest && latest.owner !== row.owner)) {
+    return yield* input(`row ${row.name} changed during clone allocation`);
+  }
+  return [withRow(current, row), row] as const;
+}));
+
+const failCloneSetup = (dir: string, row: AgentRow, reason: string, incomplete: boolean) => mutate(dir, current => Effect.gen(function* () {
+  const latest = current.agents.find(agent => agent.name === row.name);
+  if (!latest || latest.state !== "launching" || latest.pane || latest.owner !== row.owner || latest.sessionId !== row.sessionId || latest.cwd !== row.cwd) return [current, undefined] as const;
+  const env = yield* MusterEnv;
+  const state = yield* stepAgent(row.name, latest.state, { type: "LAUNCH_FAILED" });
+  const events = [...(latest.events ?? []), { type: incomplete ? "CLONE_SETUP_FAILED" : "LAUNCH_FAILED", at: iso(env), detail: `${reason}; ${cloneCloseNote(row)}` }];
+  return [withRow(current, { ...latest, state, events, updatedAt: iso(env) }), undefined] as const;
+}));
+
+const cloneFor = <E, R>(source: string, name: string, lane: Lane, mode: Mode, record: (allocation: CloneAllocation) => Effect.Effect<unknown, E, R>,
+  { home, script, hydrate }: { home: string; script?: string; hydrate: boolean }) =>
   Effect.gen(function* () {
     const env = yield* MusterEnv;
     const proc = yield* Proc;
@@ -2608,15 +2650,52 @@ const cloneFor = (source: string, name: string, lane: Lane, mode: Mode, script?:
         return yield* input(`cannot resolve source local branch in ${source}: ${branch.stderr.trim()}`);
       }
     }
-    // --hydrate runs one locked offline install, recorded by muster-heavy but never queued (dark-wizard b43ffd3). It no
-    // longer falls back online: a store missing locked packages fails with the script's hint in this error.
-    const out = yield* must(workerWorktree, ["create", source, slug, ...(requestedBase !== null ? ["--base", requestedBase] : []), ...(hydrate ? ["--hydrate"] : [])], { cwd: source, timeoutMs: hydrate ? 900_000 : 300_000 });
-    const path = /^worktree:\s+(.+)$/m.exec(out)?.[1]?.trim();
-    const branch = /^branch:\s+(.+)$/m.exec(out)?.[1]?.trim();
-    if (!path || !branch) return yield* input(`worker-worktree.sh create printed no worktree/branch:\n${out}`);
+    // The helper prints path, branch and base *before* its offline install. Redirect stdout to a private
+    // launch receipt on that host, not a buffered pipe that loses all evidence on timeout or SSH loss.
+    const receiptDir = join(home, ".local/state/muster/clone-receipts");
+    const receipt = join(receiptDir, `${slug}-${randomUUID()}.clone-receipt`);
+    // worker-worktree's target_for is deterministic on the launch host. Record the intent even if
+    // rift copies the tree but worker-worktree fails before it can certify the checkout/base.
+    const capture = `umask 077
+mkdir -p "$(dirname "$1")" || exit
+receipt=$1; shift
+root=\${CODE_ROOT:-$HOME/Code}
+source=$(cd "$3" && pwd) || exit
+repo=\${source##*/}
+rel=\${source#"$root"/}
+case "$rel" in
+  "$source") owner=other ;;
+  .worktrees/*/*/*) rel=\${rel#.worktrees/}; owner=\${rel%%/*}; rel=\${rel#*/}; repo=\${rel%%/*} ;;
+  *) owner=\${rel%%/*} ;;
+esac
+target="$root/.worktrees/$owner/$repo/$4"
+if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+  printf 'allocation-intent: %s\\nallocation-source: %s\\n' "$target" "$source" >"$receipt" || exit
+else
+  : >"$receipt" || exit
+fi
+"$@" >>"$receipt"
+status=$?
+head -n 24 "$receipt"
+exit "$status"`;
+    const args = ["create", source, slug, ...(requestedBase !== null ? ["--base", requestedBase] : []), ...(hydrate ? ["--hydrate"] : [])];
+    const result = yield* proc.run("sh", ["-c", capture, "muster-clone", receipt, workerWorktree, ...args], { cwd: source, timeoutMs: hydrate ? 900_000 : 300_000 }).pipe(Effect.result);
+    const out = result._tag === "Success" ? result.success.stdout : yield* must("head", ["-n", "24", receipt], { cwd: "/", timeoutMs: 10_000 }).pipe(Effect.orElseSucceed(() => ""));
+    const path = /^worktree:[ \t]+(.+)$/m.exec(out)?.[1]?.trim();
+    const branch = /^branch:[ \t]+(.+)$/m.exec(out)?.[1]?.trim();
     const reported = /^base:[ \t]+(.+)[ \t]+([0-9a-f]{40}|[0-9a-f]{64})[ \t]*$/m.exec(out);
-    if (!reported) return yield* input(`${workerWorktree} create printed no valid base: line; cannot prove clone base for lane ${lane.slug}. Update the script.`);
-    const base = { ref: (reported[1] as string).trim(), sha: reported[2] as string };
+    const base = reported?.[1] && reported[2] ? { ref: reported[1].trim(), sha: reported[2] } : null;
+    if (path && isAbsolute(path) && branch) yield* record({ path, branch, base }).pipe(Effect.mapError(error => input(`${String(error)}; allocated ${path}; clone receipt: ${receipt}`)));
+    if (result._tag === "Failure" || result.success.code !== 0) {
+      const reason = result._tag === "Failure" ? result.failure.message : `${workerWorktree} create exited ${result.success.code}: ${(result.success.stderr || out).trim().slice(-500)}`;
+      const candidate = /^allocation-intent: (.+)$/m.exec(out)?.[1];
+      // An intent isn't proof of ownership (another checkout could win the same path). Don't hand
+      // it to automatic retirement as a clone. Give the owner the exact path and guarded helper.
+      const incomplete = !path && candidate ? `; allocation target ${candidate} (checkout unproven); inspect its rift source and holders before using ${[workerWorktree, "remove", candidate].map(shellQuote).join(" ")}` : "";
+      return yield* input(`${reason}${incomplete}; clone receipt: ${receipt}`);
+    }
+    if (!path || !isAbsolute(path) || !branch) return yield* input(`worker-worktree.sh create printed no absolute worktree/branch:\n${out}`);
+    if (!base) return yield* input(`${workerWorktree} create printed no valid base: line; cannot prove clone base for lane ${lane.slug}. Update the script.`);
     const head = (yield* git(path, "rev-parse", "HEAD")).trim();
     if (head !== base.sha) return yield* new GuardFailed({
       guard: "clone-base",
@@ -2631,6 +2710,7 @@ const cloneFor = (source: string, name: string, lane: Lane, mode: Mode, script?:
         if (/^\d+$/.test(behind) && Number(behind) > 0) notes.push(`source ${base.ref} is ${behind} behind ${origin}`);
       }
     }
+    yield* proc.run("rm", ["-f", "--", receipt], { cwd: source, timeoutMs: 10_000 }).pipe(Effect.ignore);
     return { path, branch, base, notes };
   });
 
@@ -4104,6 +4184,10 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       if (wake) return yield* new WakeRestoreStop({ result: "failed", message: "row moved during local wake" });
       return yield* remoteLaunch(dir, project, { ...params, action: params.action }, machine, jobId);
     }
+    const kind: LaunchKind = params.action;
+    let checkpoint: AgentRow | undefined;
+    let cloneReady = false;
+    const launchLocalRow = Effect.gen(function* () {
     yield* requireLocalProjectDir(project).pipe(Effect.mapError(markBeforeTyping(jobId)));
     if (params.side && params.action !== "fork") return yield* input("side: true requires action: fork or adopt");
     const side = params.side ? yield* sideParent(project, params.from, env.sessionId) : null;
@@ -4193,11 +4277,21 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       const splits = (params.slot ?? (role === "worker" ? "split" : "root")) === "split" && !params.pane;
       const workers = laneWorkers(project, lane, name, lane.root?.terminalId);
       if (splits && workers.length >= MAX_WORKERS_PER_TAB) return yield* input(tabFullPrompt(lane.slug, workers));
+      if (existing?.clone && incompleteClone(existing)) return yield* input(cloneCloseNote(existing));
       if (clone && existsSync(existing?.cwd ?? "")) {
         cwd = existing?.cwd ?? cwd;
       } else if (params.clone) {
         const source = lane.repo ?? project.dir;
-        const allocated = yield* cloneFor(source, name, lane, project.mode, undefined, params.hydrate === true);
+        const allocated = yield* cloneFor(source, name, lane, project.mode, allocation => Effect.gen(function* () {
+          const now = iso(env);
+          checkpoint = yield* persistClone(dir, { machine: "local", name, role, side: side ? { parent: side.name } : null, lane: lane.slug,
+            cwd: allocation.path, clone: { source, branch: allocation.branch, base: allocation.base }, profile: profileFor(role, { label }),
+            owner: env.sessionId, ...launchOwnerName(env.home, dir, env.sessionId, yield* liveSelfName), sessionId: existing?.sessionId ?? mintSessionId(name, env.now()),
+            sessionFile: null, parentSessionFile, pane: null, brief: params.brief ?? existing?.brief ?? null,
+            state: yield* stepAgent(name, existing?.state ?? "planned", { type: "LAUNCH" }), delivery: "none", restarts: 0,
+            restore: null, createdAt: existing?.createdAt ?? now, updatedAt: now, ...(existing?.events ? { events: existing.events } : {}) }, existing, jobId);
+        }), { home: env.home, hydrate: params.hydrate === true });
+        cloneReady = true;
         skillNotes.push(...allocated.notes);
         cwd = allocated.path;
         clone = { source, branch: allocated.branch, base: allocated.base };
@@ -4251,7 +4345,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
         cwd,
         clone,
         profile,
-        sessionId: existing?.sessionId ?? mintSessionId(name, env.now()),
+        sessionId: checkpoint?.sessionId ?? existing?.sessionId ?? mintSessionId(name, env.now()),
         sessionFile: null,
         parentSessionFile,
         pane: existing?.pane ?? null,
@@ -4276,7 +4370,6 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     const modelNote = yield* checkRunnableModel(row.profile.model, row.cwd, params.action === "restore"
       ? { tokens: restoreTokens } : undefined);
     if (modelNote) skillNotes.push(modelNote);
-    const kind: LaunchKind = params.action;
     const launchProfile = extensionsFor(project, row);
     const message = wake ? { prompt: WAKE_PROMPT, expected: undefined } : kind === "restore" && params.prompt === undefined && params.brief === undefined ? { expected: undefined } : yield* startPrompt(row, params.prompt, join(env.home, ".pi/agent"));
     const inheritedEntries = message.expected ? yield* inheritedStartEntries(kind === "fork" ? row.parentSessionFile : kind === "restore" ? row.sessionFile : existing?.cwd === row.cwd ? existing.sessionFile ?? findSessionFile(row.cwd, row.sessionId, env.home) : null) : 1;
@@ -4309,7 +4402,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       const previous = current.agents.find(agent => agent.name === row.name);
       if (wake && (!wakeSnapshot || current.agents.filter(agent => agent.name === row.name).length !== 1 ||
           current.slug !== project.slug || !sameSleepRow(previous, wakeSnapshot) || current.lanes.find(lane => lane.slug === row.lane)?.state !== "open")) return yield* wakeChanged();
-      if (jobId && previous?.state === "closed") return yield* input("launch row was closed while preparing the job");
+      if ((jobId || checkpoint) && previous?.state === "closed") return yield* input("launch row was closed while preparing the job");
       // The job projects its prior state for RESTORE, but its durable reservation is launching.
       if (!wake && existing?.state === "asleep" && (!sameSleepRow(previous, jobRow ?? existing) || (jobRow && jobRow.state !== "launching"))) {
         return yield* Effect.fail(markBeforeTyping(jobId)(input("asleep desk changed while preparing manual restore; retry")));
@@ -4448,6 +4541,11 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     };
     });
     return yield* prepareLocal.pipe(Effect.andThen(launchLocal), Effect.tapError(rollbackWake), Effect.onInterrupt(rollbackWake));
+    });
+    return yield* launchLocalRow.pipe(
+      Effect.tapError(error => checkpoint ? failCloneSetup(dir, checkpoint, error.message, !cloneReady) : Effect.void),
+      Effect.mapError(error => checkpoint ? Object.assign(error, { message: `${error.message}; ${cloneCloseNote(checkpoint)}` }) : error),
+    );
   });
 
 export interface AgentCloseInput {
