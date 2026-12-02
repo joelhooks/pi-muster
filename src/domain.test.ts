@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { Schema } from "effect";
-import { GateReceipt, decodeAgentName, decodeDeskItem, decodeProject, isTempPath } from "./domain.ts";
+import { GateReceipt, Project, decodeAgentName, decodeDeskItem, decodeProject, effectivePolicy, isTempPath } from "./domain.ts";
 
 const project = {
   version: 1,
@@ -52,6 +52,20 @@ const project = {
 describe("schemas", () => {
   it("decodes a valid project and catalog row", () => {
     expect(decodeProject(project).agents[0]?.state).toBe("running");
+  });
+
+  it.each(["follow", "exempt"])("round-trips fleet steer policy %s in the catalog", fleetSteer => {
+    const decoded = decodeProject({ ...project, policy: { fleetSteer } });
+    expect(decoded.policy?.fleetSteer).toBe(fleetSteer);
+    const stored = JSON.stringify(Schema.encodeSync(Project)(decoded));
+    expect(decodeProject(JSON.parse(stored))).toEqual(decoded);
+  });
+
+  it("old catalogs without fleet steer policy still follow and invalid values are rejected", () => {
+    const decoded = decodeProject({ ...project, policy: { landWaitMin: 12 } });
+    expect(decoded.policy).toEqual({ landWaitMin: 12 });
+    expect(effectivePolicy(undefined, decoded.policy).fleetSteer).toBe("follow");
+    expect(() => decodeProject({ ...project, policy: { fleetSteer: "off" } })).toThrow();
   });
 
   it("decodes old lanes and clone rows with no base as null", () => {

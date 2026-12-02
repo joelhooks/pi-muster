@@ -745,7 +745,11 @@ export const decodeRestartToolEntry = Schema.decodeUnknownSync(Schema.Struct({
     }))])),
   })),
 }));
+export const FleetSteerPolicy = Schema.Literals(["follow", "exempt"]);
+
 export const Policy = Schema.Struct({
+  /** Absent or follow: use the fleet route and pace hold for new worker launches. */
+  fleetSteer: Schema.optionalKey(FleetSteerPolicy),
   /** Absent or null: off. Only an explicitly requested restart consults this policy. */
   distill: Schema.optionalKey(Schema.NullOr(RestartDistillPolicy)),
   watchdog: Schema.optionalKey(WatchdogPolicy),
@@ -1069,6 +1073,7 @@ export function mergePolicy(base: Policy | undefined, patch: Policy): Policy {
     ...(patch.deployLevel !== undefined ? { deployLevel: patch.deployLevel } : {}),
     ...(patch.wipLimit !== undefined ? { wipLimit: patch.wipLimit } : {}),
     ...(patch.distill !== undefined ? { distill: patch.distill } : {}),
+    ...(patch.fleetSteer !== undefined ? { fleetSteer: patch.fleetSteer } : {}),
     ...(patch.watchdog !== undefined ? { watchdog: { ...base?.watchdog, ...patch.watchdog } } : {}),
     ...(patch.flowStallMin !== undefined ? { flowStallMin: patch.flowStallMin } : {}),
     ...(patch.landWaitMin !== undefined ? { landWaitMin: patch.landWaitMin } : {}),
@@ -1111,7 +1116,7 @@ export function effectivePolicy(roster: Roster | undefined, policy: Policy | und
       return [role, { ...roleDefaults(roster, policy, role, undefined, project), ...(alternates.length ? { alternates } : {}) }];
     }),
   );
-  return { watchdog: { progressStallMin: 120, repeatedErrors: 3, errorWindow: 50, turnsWithoutArtifact: 30, model: "cliproxy-codex/gpt-5.6-terra", ...policy?.watchdog }, deployLevel: policy?.deployLevel ?? 1, machines: { deny: policy?.machines?.deny ?? [] }, wipLimit: policy?.wipLimit ?? null, flowStallMin: policy?.flowStallMin ?? 120, landWaitMin: policy?.landWaitMin ?? 30, gateTimeoutMin: policy?.gateTimeoutMin ?? DEFAULT_GATE_TIMEOUT_MIN, comms: policyComms(policy), aliases: modelAliases(roster), nudgeAfterMin: limits.nudgeMs / 60_000, restartAfterMin: limits.restartMs === null ? null : limits.restartMs / 60_000, roles };
+  return { fleetSteer: policy?.fleetSteer ?? "follow", watchdog: { progressStallMin: 120, repeatedErrors: 3, errorWindow: 50, turnsWithoutArtifact: 30, model: "cliproxy-codex/gpt-5.6-terra", ...policy?.watchdog }, deployLevel: policy?.deployLevel ?? 1, machines: { deny: policy?.machines?.deny ?? [] }, wipLimit: policy?.wipLimit ?? null, flowStallMin: policy?.flowStallMin ?? 120, landWaitMin: policy?.landWaitMin ?? 30, gateTimeoutMin: policy?.gateTimeoutMin ?? DEFAULT_GATE_TIMEOUT_MIN, comms: policyComms(policy), aliases: modelAliases(roster), nudgeAfterMin: limits.nudgeMs / 60_000, restartAfterMin: limits.restartMs === null ? null : limits.restartMs / 60_000, roles };
 }
 
 /** Legacy comms hints decode tolerantly; mergePolicy never writes them. */
