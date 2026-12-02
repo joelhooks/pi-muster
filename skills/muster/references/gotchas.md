@@ -61,6 +61,13 @@ When a larger squash changes the same paths, a dirty clone fails verification, o
 
 - `packet_report` runs in the worker's own Pi, so the worker's loaded Muster decides what it may do. After a Muster fix to reporting, restart the worker with `agent_launch action: "restart"`. Restarting the owner changes nothing for the worker.
 
+## Fixed-metric loops (autoresearch)
+
+- A loop that keeps whatever beats its metric will find wins that weaken a fence. On 2026-12-02 a pi-autoresearch trial on a repo's `pnpm test` wall time kept a 4% gain that ran one package's tests alongside the `argv-secret-lint` task instead of after it. With Turbo's cache on, a cache hit cancelled the lint and the run still exited 0. The loop's checks only ran cold, so they passed. Make `.auto/checks.sh` cover every cache and state mode (cold and warm, cache on and off), and assert that the fence tasks ran, not just that the command exited 0. Re-prove a kept change on the full gate before it lands.
+- pi-autoresearch reverts a discarded run with `git checkout -- .` and `git clean -fd` in its working directory. Run it only in a rift clone.
+- Its git calls time out after 10 s. In a repo whose pre-commit hook takes longer, it reports `commit failed (exit 143)` while the hook keeps running, and a kept change can stay uncommitted until the next discard wipes it. Put the hook's run time in the brief, and check `git log` after each keep.
+- Start the loop with the native `/autoresearch <goal>` command. A `/skill:autoresearch-create` work prompt delivered as a file payload loads the skill but leaves the experiment tools off.
+
 ## Restore
 
 A manually resumed desk does not need another restore. Run `project_status act: true` and read the board's session identity evidence. A resumed pane does not inherit the launch-profile receipt or close authority. Re-check `until list` and `herdr_watch list` before re-arming watches.
