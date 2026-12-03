@@ -46,7 +46,7 @@ Use median cycle time over the last ten proven lanes and throughput over the las
 
 Retros run only after an incident (a bad landing, outage or lost work), friction that repeats across lanes, or when Joel asks. Name the trigger and bound the scope in the brief. Use [finished-lane retro](references/retro.md); there is no count- or day-based cadence and no automatic retro at project review. Route findings into the backlog without holding unrelated delivery.
 
-Deploy posture belongs in the project's VISION.md, in Joel's words. Choose the least permission the work needs: customer-facing work, money, outbound sends and slow rollbacks stay conservative; irreversible work needs approval. A research experiment can ship and watch, or skip proof when its rollback is cheap. Keep watching lanes visible to the desk whether or not a retro runs.
+Deploy posture belongs in the project's VISION.md, in Joel's words. Irreversible harm to someone else needs approval; everything else ships and is watched. A research experiment can ship and watch, or skip proof when its rollback is cheap. Keep watching lanes visible to the desk whether or not a retro runs.
 
 ## Shape it to the job
 
@@ -90,7 +90,7 @@ Read [done means live and proven](references/done.md) when finishing delivery. M
 
 - Workers report to the desk, not through a mandatory boss or hawk. Workers have no path to Joel.
 - The desk answers from source first. Escalate a genuine authority question with evidence and a recommendation, not a relay of routine progress.
-- When Joel delegates an operation, record its scope in the handoff. Within it, the desk rules on execution choices. A new class of risk goes to Joel: customer sends beyond approval, broader production code, durability changes, deletion.
+- When Joel delegates an operation, record its scope in the handoff. Within it, the desk rules on execution choices. A new class of risk goes to Joel: mail to people he didn't name, durability changes, deletion.
 - When Joel stops the line, use [stop the line](references/stop-the-line.md). Keep a hawk only for a named monitoring risk, recorded on the lane or in the launch. Only Joel resumes.
 - A desk holding several decisions for Joel publishes one [desk report](references/desk-report.md), not a chat digest.
 - Use plain sentences with spaces between words; put code, paths and ids in backticks. Quiet progress goes through `owner_note`; one packet report is the finish report.
