@@ -22,7 +22,7 @@ import { registerCompaction } from "./compact.ts";
 import { agentPromptOnce, paneRename } from "./herdr.ts";
 import { agentRewind, registerWorkerNavigation } from "./rewind.ts";
 import { inactiveOwnTools } from "./tool-loadout.ts";
-import { MAX_CADENCE_MINUTES, decodeProject, decodeTurnRecord } from "./domain.ts";
+import { FleetSteerPolicy, MAX_CADENCE_MINUTES, decodeProject, decodeTurnRecord } from "./domain.ts";
 import { createComms, catalogCommsSender } from "./comms.ts";
 import { commsDoctor, commsDoctorText } from "./comms-doctor.ts";
 import { RATKING_MESSAGE, RatkingComms, SEND_RETRY_DELAYS_MS, ratkingInbound, ratkingLoaded, ratkingTarget, registeredCatalogs, sendDeskRatking, subscribedSwitchboards } from "./comms-ratking.ts";
@@ -671,8 +671,8 @@ export default function muster(host: ExtensionAPI) {
       from: Type.Optional(Type.String({ description: "fork or side-desk adopt: the parent row" })),
       side: Type.Optional(Type.Boolean({ description: "fork: split a design-only side desk from its desk parent in the same tab. adopt: re-point an existing running desk to its side parent and lane after checking the live pane tab; never touches the pane." })),
       at: Type.Optional(Type.String({ description: "fork: context label or entry id in the parent session; omitted forks the full session" })),
-      workType: Type.Optional(Type.String({ description: "Worker launch: the kind of work (bugfix, refactor, investigation, scan, gather, ui, feature, critical). Picks model and thinking from the fresh fleet steer's route for it; an explicit model or thinking still wins. A fresh steer at 1.2x pace or more holds worker launches on that pool, except Haiku and critical work" })),
-      critical: Type.Optional(Type.Boolean({ description: "Worker launch: critical-path work Joel is waiting on. Passes a hot fleet steer's hold and keeps the workType's routed model and thinking" })),
+      workType: Type.Optional(Type.String({ description: "Worker launch: the kind of work (bugfix, refactor, investigation, scan, gather, ui, feature, critical). For projects following the fleet steer, picks model and thinking from its fresh route; an explicit model or thinking still wins. A fresh steer at 1.2x pace or more holds worker launches on that pool, except Haiku and critical work" })),
+      critical: Type.Optional(Type.Boolean({ description: "Worker launch: critical-path work Joel is waiting on. Passes a hot fleet steer's hold without changing model and thinking selection" })),
       model: Type.Optional(Type.String({ description: "an alias (opus, sol) or provider/model" })),
       thinking: Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const)),
       appendSystemPrompt: Type.Optional(Type.Array(Type.String())),
@@ -843,7 +843,7 @@ export default function muster(host: ExtensionAPI) {
 
   const RolePolicyParam = Type.Optional(
     Type.Object({
-      model: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "an alias (opus, sol) or provider/model; null clears the project pin (workers then follow a fresh fleet steer, then the roster)" })),
+      model: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "an alias (opus, sol) or provider/model; null clears the project pin (workers then use a fresh fleet steer if following it, otherwise the roster)" })),
       thinking: Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const)),
       compactAt: Type.Optional(Type.Union([Type.Integer(), Type.Null()], { description: "null turns compaction off" })),
       noSkills: Type.Optional(Type.Boolean()),
@@ -876,6 +876,7 @@ export default function muster(host: ExtensionAPI) {
           })])),
           deployLevel: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, description: "Set fallback deploy permission on the 0 locked to 3 jfdi scale." })),
           comms: Type.Optional(StringEnum(["intercom", "network", "ratking"] as const)),
+          fleetSteer: Type.Optional(StringEnum(FleetSteerPolicy.literals, { description: "New worker launches: follow the fleet route and pace hold by default; exempt skips both for this project" })),
           wipLimit: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()])),
           watchdog: Type.Optional(Type.Object({
             progressStallMin: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),

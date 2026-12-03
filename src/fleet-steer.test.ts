@@ -2,6 +2,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PACE_HOLD } from "./domain.ts";
+import type { Policy } from "./domain.ts";
 import { harness, makeRepo, runWith } from "./test-support.ts";
 import { agentLaunchForeground, laneOpen, projectOpen, projectUpdate } from "./ops.ts";
 
@@ -10,7 +12,7 @@ const opus = "claude-bridge/claude-opus-5-5";
 const fresh = { at: "2026-09-29T05:00:00Z", validUntil: "2026-09-29T07:00:00Z", workerDefault: "opus" };
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
-async function launch(raw: string | undefined, options: { model?: string; thinking?: "low" | "high"; workType?: string; critical?: boolean; pin?: string; role?: "worker" | "desk"; roster?: string } = {}) {
+async function launch(raw: string | undefined, options: { model?: string; thinking?: "low" | "high"; workType?: string; critical?: boolean; pin?: string; fleetSteer?: Policy["fleetSteer"]; role?: "worker" | "desk"; roster?: string } = {}) {
   vi.stubEnv("MUSTER_FLEET_COMPUTE", "off");
   vi.stubEnv("MUSTER_PROJECT", "");
   const h = harness();
@@ -23,7 +25,13 @@ async function launch(raw: string | undefined, options: { model?: string; thinki
   if (raw !== undefined) writeFileSync(path, raw);
   await runWith(h, projectOpen({ dir, slug: "probe", outcome: "steer launches", reviewTrigger: "weekly", nextAction: "launch", criticalPath: [], space: "w1", ephemeral: true, cadenceMinutes: 15, musterExtension: dir, deskExtension: null }));
   await runWith(h, laneOpen(dir, { slug: "probe", label: "🧪 probe", goal: "test steer" }));
-  if (options.pin) await runWith(h, projectUpdate(dir, { policy: { roles: { worker: { model: options.pin } } } }));
+  if (options.pin || options.fleetSteer) {
+    const updated = await runWith(h, projectUpdate(dir, { policy: {
+      ...(options.pin ? { roles: { worker: { model: options.pin } } } : {}),
+      ...(options.fleetSteer ? { fleetSteer: options.fleetSteer } : {}),
+    } }));
+    expect(updated.policy.fleetSteer).toBe(options.fleetSteer ?? "follow");
+  }
   return runWith(h, agentLaunchForeground(dir, { action: "launch", name: "worker", role: options.role ?? "worker", lane: "probe", label: "🔨 worker", cwd: dir, ...(options.model ? { model: options.model } : {}), ...(options.thinking ? { thinking: options.thinking } : {}), ...(options.workType ? { workType: options.workType } : {}), ...(options.critical ? { critical: true } : {}) }));
 }
 
@@ -162,6 +170,26 @@ describe("fleet steer pace hold", () => {
   it("holds a non-critical worker on a hot pool with one line naming pool, pace and days to dry", async () => {
     await expect(launch(hot(), { workType: "bugfix" })).rejects.toThrow("pool claude at 1.46× pace, dry in 3.2 d");
     await expect(launch(hot(), { model: "opus" })).rejects.toThrow("pool claude at 1.46× pace");
+  });
+  const atHold = () => hot({
+    claude: { pace: PACE_HOLD }, codex: { pace: PACE_HOLD },
+    routes: { bugfix: { model: sonnet, thinking: "high", review: true } },
+  });
+  it.each(["follow", undefined] as const)("still holds routed and pinned workers when fleetSteer is %s", async fleetSteer => {
+    await expect(launch(atHold(), { fleetSteer, workType: "bugfix" })).rejects.toThrow(`worker launch on ${sonnet} held`);
+    await expect(launch(atHold(), { fleetSteer, pin: "opus" })).rejects.toThrow(`worker launch on ${opus} held`);
+  });
+  it("exempt workers ignore the hot route, its thinking and review, and the hold", async () => {
+    const options = { fleetSteer: "exempt", workType: "bugfix" } as const;
+    const result = await launch(atHold(), { ...options, roster: "opus" });
+    expect(result.row.profile.model).toBe(opus);
+    expect(result.row.profile.thinking).not.toBe("high");
+    expect(result.notes.filter(note => /fleet steer|worker model|^review:/.test(note))).toEqual([
+      "fleet steer: exempt by project policy",
+      `worker model: ${opus} from roster default`,
+    ]);
+    expect((await launch(atHold(), { ...options, pin: "opus" })).row.profile.model).toBe(opus);
+    expect((await launch(atHold(), { ...options, pin: "opus", model: "sol" })).row.profile.model).toBe(sol);
   });
   it("lets critical: true through on the work type's own route, and names the flag when it holds", async () => {
     expect((await launch(hot(), { workType: "bugfix", critical: true })).row.profile).toMatchObject({ model: sonnet, thinking: "medium" });

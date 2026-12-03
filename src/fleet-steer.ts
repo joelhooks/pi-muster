@@ -20,14 +20,16 @@ export const launchDefaults = (args: { home: string; now: number; action: string
   if (args.workType !== undefined && !WORK_TYPE.test(args.workType)) return yield* new InputError({ message: `workType must match ${WORK_TYPE.source}` });
   if (args.workType !== undefined && !applies) return yield* new InputError({ message: "workType applies only to a worker launch" });
   const pinned = args.model !== undefined || args.policy?.roles?.worker?.model !== undefined;
-  const read = applies && !pinned ? yield* readFleetSteer(args.home) : undefined;
+  const exempt = args.policy?.fleetSteer === "exempt";
+  const followsSteer = applies && !exempt;
+  const read = followsSteer && !pinned ? yield* readFleetSteer(args.home) : undefined;
   const choice = read ? steerChoice(read.steer, args.now, args.workType) : undefined;
   const defaults = yield* Effect.try({
     try: () => roleDefaults(args.roster, args.policy, args.role, args.model, args.slug, read?.steer, args.now, args.workType),
     catch: error => new InputError({ message: String(error instanceof Error ? error.message : error) }),
   });
-  // Every worker launch answers to the pace hold, pinned model or not.
-  const hold = applies ? steerHold((read ?? (yield* readFleetSteer(args.home))).steer, args.now, defaults.model, args.workType, args.critical === true) : null;
+  // Following projects answer to the pace hold even when the model is pinned.
+  const hold = followsSteer ? steerHold((read ?? (yield* readFleetSteer(args.home))).steer, args.now, defaults.model, args.workType, args.critical === true) : null;
   if (hold) return yield* new InputError({ message: hold });
   const reason = args.model !== undefined ? "explicit model" : args.policy?.roles?.worker?.model !== undefined ? "project policy" : choice?.model ? choice.note : args.roster?.roles.worker?.model !== undefined ? "roster default" : "ROLE_DEFAULTS";
   const ignored = rosterIgnoredKeys(args.roster, args.policy, args.role);
@@ -35,8 +37,8 @@ export const launchDefaults = (args: { home: string; now: number; action: string
     ? [`⚠ roster ${args.role} ${ignored.join(", ")} not applied: Muster sends these only from project policy (project_update policy.roles.${args.role})${args.role === "worker" ? " or a lane's workerTools (lane_open)" : ""}`]
     : [];
   return { defaults, review: choice?.review === true, notes: [...rosterNote, ...(applies ? [
-    ...(!pinned && !choice?.model ? [read?.note ?? choice!.note] : []),
-    ...(pinned && args.workType !== undefined ? [`work type ${args.workType}: route not used; ${reason} wins`] : []),
+    ...(exempt ? ["fleet steer: exempt by project policy"] : !pinned && !choice?.model ? [read?.note ?? choice!.note] : []),
+    ...(followsSteer && pinned && args.workType !== undefined ? [`work type ${args.workType}: route not used; ${reason} wins`] : []),
     `worker model: ${defaults.model}${choice?.route !== undefined ? ` (${defaults.thinking})` : ""} from ${reason}`,
     ...(choice?.review ? [`review: route ${choice.route} wants the owner to review the packet before packet_land`] : []),
   ] : [])] };
