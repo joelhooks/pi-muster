@@ -18,7 +18,7 @@ if (!name || !session) {
 
 const tools = new Map<string, Tool>();
 const listeners = new Map<string, Array<(payload: unknown) => void>>();
-muster({
+await muster({
   registerTool: (tool: Tool) => tools.set(tool.name, tool),
   registerFlag: () => {},
   registerCommand: () => {},
@@ -46,7 +46,7 @@ if (!tool) {
 }
 const result = await tool.execute("cli", JSON.parse(raw), undefined, undefined, {
   cwd: process.cwd(),
-  sessionManager: { getSessionId: () => session },
+  sessionManager: { getSessionId: () => session, getBranch: () => [] },
 });
 console.log(result.content.map((part) => part.text).join("\n"));
 if (process.env.MUSTER_CALL_DETAILS) console.log(JSON.stringify(result.details, null, 2));
