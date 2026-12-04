@@ -71,7 +71,7 @@ import { effectiveDistill, fleetDistill, restartDistill } from "./restart-distil
 import type { AgentEvent } from "./machines.ts";
 import { PANE_GONE_STATES, PROCESS_STATES, stepPacket, stepLaunchJob, stepAgent, stepDelivery, stepLane, stepProject } from "./machines.ts";
 import { basePathsExceptLanding, blindReviewNote, changedLines, evidenceNote, reviewBrief, staleEvidence } from "./packet-evidence.ts";
-import { peonCurrentReceipt, peonCustodyAlarm, peonKey, peonLocalProc, peonSourceRepo, samePeonReceipt, withPeonBundle, withPeonLandLock } from "./peon-packet.ts";
+import { peonCurrentReceipt, peonCustodyAlarm, peonKey, peonLocalProc, peonSourceRepo, samePeonReceipt, withPeonBundle, withSourceLandLock } from "./peon-packet.ts";
 import { DEFAULT_GENERATED, isGenerated, isTranscriptPath, transcriptRescueScript, failures, parsePorcelainZ, sha256File, sourceOf, verifyCommitBranch, verifyGoneClone, verifyPacket } from "./packet.ts";
 
 import { localWakeRefusal, localWorkerWrap, wrapForName, savedMachines, remotePullReceipt, sidecarRoots, sidecarRootsScript, cleanupRemoteBrief, cloneUrl, transferredBriefSource, decodeRemoteNote, defaultCloneMachine, machineConfig, mapPath, mapWorkerPath, onRemote, prerequisites, readyForRemoteLaunch, remoteNode, sshProc, syncRemoteBrief, withMachineLaunchLock, launchReservationKey, liveLaunchReservations, reserveLaunch } from "./remote.ts";
@@ -1223,9 +1223,13 @@ const readoptRow = (dir: string, row: AgentRow, pane: PaneInfo, session: { sessi
         latest.pane?.terminalId !== row.pane?.terminalId || latest.machine !== row.machine) return yield* input("row changed during adoption; retry");
     const holder = adoptionHolder(project, latest, pane);
     if (holder) return yield* input(`pane ${pane.pane_id} already bound to ${holder.name}`);
+    if (latest.sessionId !== session.sessionId && project.agents.some(other => other.name !== latest.name && other.state !== "closed" && other.sessionId === latest.sessionId)) {
+      return yield* input("adopt refused: previous session is still bound to another row; resolve the duplicate before retrying");
+    }
+    const withAdoptedRow = (next: AgentRow) => movePeonOwners(withRow(project, next), latest.sessionId, next.sessionId, next.updatedAt);
     if (preserveState) {
       const next: AgentRow = { ...latest, ...session, pane: adoptionBinding(latest, pane), updatedAt: iso(env) };
-      return [withRow(project, next), next] as const;
+      return [withAdoptedRow(next), next] as const;
     }
     const event: AgentEvent[] = latest.state === "running" ? [] : latest.state === "closed" ? [{ type: "REBIND" }] : [{ type: READOPT_STATES.includes(latest.state) && latest.state !== "interrupted" ? "ACTIVE" : "ADOPT" }];
     const state = yield* advance(latest, event);
@@ -1234,8 +1238,12 @@ const readoptRow = (dir: string, row: AgentRow, pane: PaneInfo, session: { sessi
       argv[index - 1] === "--session" ? session.sessionFile : argv[index - 1] === "--session-id" ? session.sessionId : argv[index - 1] === "--model" ? `${selected.profile.model}:${selected.profile.thinking}` : arg) } : null;
     const events = audit ? [...(latest.events ?? []), { type: "ADOPT_FOREIGN", at: iso(env), detail: `${latest.sessionId} -> ${session.sessionId}: ${audit}` }] : latest.events;
     const next: AgentRow = { ...latest, ...session, pane: adoptionBinding(latest, pane), state, restore, ...(events ? { events } : {}), updatedAt: iso(env) };
-    return [withRow(project, next), next] as const;
+    return [withAdoptedRow(next), next] as const;
   }));
+  if (row.sessionId !== adopted.sessionId) {
+    const notes = yield* moveOwnedRows(dir, row.sessionId, adopted.sessionId, "peons");
+    if (notes.length) yield* Effect.logInfo(notes.join("; "));
+  }
   return adopted;
 });
 
@@ -3380,11 +3388,19 @@ const causeMessage = (cause: Cause.Cause<unknown>) => {
   return error instanceof Error ? error.message : String(error);
 };
 
-/** Move rows `from` owns in other catalogs to `to`. The replacement is already rebound, so each catalog failure is a repair note. */
-const moveOwnedRows = (dir: string, from: string, to: string) => Effect.gen(function* () {
+// Keep the persisted owner field (including rowless intake); move it with a proven rebind.
+// Terminal packets move too: their new owner may need to audit a correction.
+const movePeonOwners = (project: Project, from: string, to: string, at: string): Project => {
+  if (from === to || !project.packets.some(packet => packet.peon?.owner === from)) return project;
+  return { ...project, packets: project.packets.map(packet => packet.peon?.owner === from
+    ? { ...packet, peon: { ...packet.peon, owner: to }, updatedAt: at } : packet) };
+};
+
+/** The replacement is already rebound, so each other catalog's failure is a repair note. */
+const moveOwnedRows = (dir: string, from: string, to: string, scope: "all" | "peons" = "all", peonFrom = from) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const notes: string[] = [];
-  const touched: string[] = [dir];
+  const touched: string[] = scope === "all" ? [dir] : [];
   const entries = yield* Effect.sync(() => { try { return [...readRegistry(env.home).values()].filter(entry => resolve(entry.dir) !== resolve(dir)); } catch { return []; } });
   for (const entry of entries) {
     if (!existsSync(entry.dir)) {
@@ -3392,15 +3408,22 @@ const moveOwnedRows = (dir: string, from: string, to: string) => Effect.gen(func
       continue;
     }
     const moved = yield* mutate(entry.dir, current => Effect.sync(() => {
-      const owned = current.agents.filter(other => other.owner === from && other.state !== "closed");
-      if (!owned.length) return [current, 0] as const;
-      const next = { ...current, agents: current.agents.map(other => other.owner === from && other.state !== "closed" ? ownerSynced({ ...other, owner: to, updatedAt: iso(env) }) : other) };
-      return [next, owned.length] as const;
+      const owned = scope === "all" ? current.agents.filter(other => other.owner === from && other.state !== "closed") : [];
+      const at = iso(env);
+      const next = movePeonOwners(current, peonFrom, to, at);
+      const packetsMoved = next !== current;
+      const updated = owned.length ? { ...next, agents: current.agents.map(other => other.owner === from && other.state !== "closed" ? ownerSynced({ ...other, owner: to, updatedAt: at }) : other) } : next;
+      return [updated, { rows: owned.length, packetsMoved }] as const;
     })).pipe(Effect.exit);
-    if (moved._tag === "Failure") { notes.push(`owner handover in ${entry.slug} needs repair: ${causeMessage(moved.cause)}; run project_status takeover: true there`); continue; }
-    if (moved.value === 0) continue;
-    touched.push(entry.dir);
-    notes.push(`moved ${moved.value} row(s) in ${entry.slug} to the new owner`);
+    if (moved._tag === "Failure") {
+      notes.push(`owner handover in ${entry.slug} needs repair: ${causeMessage(moved.cause)}; for peon corrections use packet_land with corrects and takeover: true${scope === "all" ? "; for rows run project_status takeover: true there" : ""}`);
+      continue;
+    }
+    if (moved.value.rows) {
+      touched.push(entry.dir);
+      notes.push(`moved ${moved.value.rows} row(s) in ${entry.slug} to the new owner`);
+    }
+    if (moved.value.packetsMoved) notes.push(`moved peon packet ownership in ${entry.slug} to the new owner`);
   }
   notes.push(...yield* pushRemoteBindings(touched));
   return notes;
@@ -3690,13 +3713,14 @@ try {
         if (latest.sessionId !== recorded.sessionId || latest.sessionFile !== recorded.sessionFile || latest.owner !== old.owner || latest.state !== old.state || latest.machine !== recorded.machine || latest.cwd !== recorded.cwd || latest.pane?.terminalId !== recorded.pane?.terminalId) return yield* input("row changed during restart; old agent untouched, retry");
         if (!self || recorded.state === "closed") yield* requireOwner(latest, env.sessionId, takeover, project.slug, false);
         const sourceHolder = adoptionHolder(current, latest, stillOld);
-        if (sourceHolder || current.agents.some(other => other.name !== old.name && other.state !== "closed" && other.sessionId === old.sessionId)) return yield* input("restart source was bound to another row; rebind refused");
+        if (sourceHolder || current.agents.some(other => other.name !== old.name && other.state !== "closed" && (other.sessionId === old.sessionId || other.sessionId === recorded.sessionId))) return yield* input("restart source was bound to another row; rebind refused");
         if (sleeping) yield* requireSleepEligible(current, latest, stillOld, environment.HOME);
         yield* guardPaneBinding(current, latest, binding);
         const next = withRow(current, row);
         const agents = next.agents.map(other => other.owner === old.sessionId ? { ...other, owner: id, restore: other.restore ? { ...other.restore, env: { ...other.restore.env, MUSTER_OWNER: id } } : null, updatedAt: iso(env) } : other);
         const lanes = next.lanes.map(lane => old.machine === "local" && sharesPane(oldPane, lane.root) ? { ...lane, root: binding, tabId: binding.tabId, updatedAt: iso(env) } : lane);
-        return [{ ...next, agents, lanes }, yield* findRow({ ...next, agents }, row.name)] as const;
+        const moved = movePeonOwners({ ...next, agents, lanes }, recorded.sessionId, id, row.updatedAt);
+        return [moved, yield* findRow(moved, row.name)] as const;
       })).pipe(Effect.catch(error => Effect.gen(function* () {
         // mutate can fail registering a project after its atomic catalog write.
         // In that case the replacement is already authoritative: never tear it down.
@@ -3755,7 +3779,7 @@ try {
       // continuation sent now would reach the old Pi. The argv continuation above is the proven brief.
       if (activate._tag === "Success") notes.push("ratking: no mailbox continuation; the replacement's reader takes the name when the old Pi quits");
       // Move other owned rows before releasing the old reader's lease, but never before activating the successor.
-      notes.push(...yield* moveOwnedRows(dir, old.sessionId, id).pipe(Effect.catchCause(cause =>
+      notes.push(...yield* moveOwnedRows(dir, old.sessionId, id, "all", recorded.sessionId).pipe(Effect.catchCause(cause =>
         Effect.succeed([`owner handover needs repair: ${causeMessage(cause)}; run project_status takeover: true in affected projects`]))));
       if (!sleeping && takenFrom !== undefined) notes.push(yield* tellTakenOwner(project, old, takenFrom, overrides.takeover!.reason));
       if (proof.state !== "proven") {
@@ -5224,7 +5248,7 @@ export function reportMarkdown(row: Pick<AgentRow, "name" | "lane" | "clone" | "
     "",
     "## Summary",
     "",
-    reportText(summary),
+    packet.peon ? reportCell(summary) : reportText(summary),
     "",
     "## Checks",
     "",
@@ -5657,7 +5681,12 @@ const proveLandingContent = (source: string, workerBase: string | undefined, hea
 
 type RiftTarget =
   | { readonly kind: "clone"; readonly lane: Lane | undefined; readonly row: AgentRow }
-  | { readonly kind: "bundle"; readonly source: string; readonly head: string; readonly base: string; readonly importHead: Effect.Effect<void, PacketCheckFailed> };
+  | { readonly kind: "bundle"; readonly lane: Lane; readonly source: string; readonly head: string; readonly base: string; readonly importHead: Effect.Effect<void, PacketCheckFailed> };
+
+const sourceGitDir = (source: string) => git(source, "rev-parse", "--absolute-git-dir").pipe(Effect.map(output => output.replace(/\r?\n$/, "")));
+const sourceLandBusy = (packet: Packet, source: string) => ({
+  packet, note: `Source ${source} is busy with another landing; retry packet_land after it finishes. Nothing was changed.`, notes: [],
+});
 
 const riftMerge = (project: Project, packet: Packet, params: PacketLandInput, target: RiftTarget) =>
   Effect.gen(function* () {
@@ -5667,8 +5696,17 @@ const riftMerge = (project: Project, packet: Packet, params: PacketLandInput, ta
     if (branch === undefined) return yield* input(`${row?.name} has no clone branch; rift-merge lands only clone work`);
     const source = target.kind === "bundle" ? target.source : sourceOf(project, target.lane, target.row);
     const packetHead = target.kind === "bundle" ? target.head : packet.id;
-    const gitDir = (yield* git(source, "rev-parse", "--absolute-git-dir")).trim();
+    const gitDir = yield* sourceGitDir(source);
     if (existsSync(join(gitDir, "MERGE_HEAD"))) return yield* new GuardFailed({ guard: "merge", message: `source ${source} already has a merge in progress; leave it to its owner` });
+    const laneBase = branchBase(target.lane?.base);
+    const tag = yield* tagBase(proc.run, source, laneBase);
+    if (tag) return yield* new GuardFailed({ guard: "landing-branch", message: tagRefusal(target.lane, tag, source, packetHead) });
+    const { branch: landingBranch } = yield* landingBase(source, laneBase);
+    const checkedOut = yield* proc.run("git", ["symbolic-ref", "--quiet", "HEAD"], { cwd: source });
+    if (checkedOut.code !== 0 || checkedOut.stdout.trim() !== `refs/heads/${landingBranch}`) {
+      const actual = checkedOut.code === 1 ? "HEAD is detached" : checkedOut.code === 0 ? `HEAD is on ${checkedOut.stdout.trim()}` : "cannot read the branch at HEAD";
+      return yield* new GuardFailed({ guard: "landing-branch", message: `source ${source}: ${actual}; check out the lane's landing branch ${landingBranch} and retry packet_land` });
+    }
     const dirtyOutput = yield* git(source, "status", "--porcelain=v1", "-z", "--untracked-files=no");
     // Both ends of a rename are dirty: a merge must not overwrite either.
     const dirtyFields = dirtyOutput.split("\0");
@@ -5817,9 +5855,17 @@ const landingBase = (source: string, laneBase: string | null | undefined) => Eff
   if (named && named[1] !== "origin" && (yield* proc.run("git", ["remote", "get-url", "--", named[1]!], { cwd: source })).code === 0)
     return { remote: named[1]!, branch: named[2]!, hasRemote: true, remoteNamed: true };
   const hasOrigin = (yield* proc.run("git", ["remote", "get-url", "origin"], { cwd: source })).code === 0;
-  const symbolic = yield* proc.run("git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], { cwd: source });
-  const branch = laneBase?.replace(/^(?:(?:refs\/remotes\/)?origin\/|refs\/heads\/)/, "") ??
-    (symbolic.code === 0 ? symbolic.stdout.trim().replace(/^refs\/remotes\/origin\//, "") : "main");
+  let branch = laneBase?.replace(/^(?:(?:refs\/remotes\/)?origin\/|refs\/heads\/)/, "");
+  if (branch === undefined) {
+    const symbolic = yield* proc.run("git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], { cwd: source });
+    if (symbolic.code === 0) branch = symbolic.stdout.trim().replace(/^refs\/remotes\/origin\//, "");
+    else {
+      const has = (ref: string) => proc.run("git", ["show-ref", "--verify", "--quiet", ref], { cwd: source }).pipe(Effect.map(result => result.code === 0));
+      const hasMain = (yield* has("refs/heads/main")) || (yield* has("refs/remotes/origin/main"));
+      const hasMaster = !hasMain && ((yield* has("refs/heads/master")) || (yield* has("refs/remotes/origin/master")));
+      branch = hasMaster ? "master" : "main";
+    }
+  }
   if (hasOrigin) return { remote: "origin", branch, hasRemote: true, remoteNamed: named?.[1] === "origin" };
   // memory-steward, 2026-10-26: a walgit-only repo has no origin, so its landings were checked against a local branch
   // that never had them. Use the base branch's upstream remote, or the repo's only remote.
@@ -5897,8 +5943,8 @@ const peonLand = (project: Project, packet: Packet & { peon: PeonPacketSource },
   if (params.landedAs || params.attested) return yield* input("peon packets land from their verified bundle; omit landedAs and attested");
   const lane = yield* findLane(project, packet.lane);
   const source = yield* peonSourceRepo(project, lane, packet.peon.repo);
-  const gitDir = (yield* git(source, "rev-parse", "--absolute-git-dir")).trim();
-  return yield* withPeonLandLock(gitDir, Effect.gen(function* () {
+  const gitDir = yield* sourceGitDir(source);
+  const result = yield* withSourceLandLock(gitDir, Effect.gen(function* () {
       const current = yield* load(project.dir);
       const latest = yield* findPacket(current, packet.id);
       if (TERMINAL_PACKET_STATES.includes(latest.state)) return yield* repeated(latest);
@@ -5910,7 +5956,7 @@ const peonLand = (project: Project, packet: Packet & { peon: PeonPacketSource },
         if (latest.state !== "verified") return yield* new GuardFailed({ guard: "verified", message: `run packet_verify on ${packet.id.slice(0, 12)} before landing it` });
         landing = yield* withPeonBundle(packet, source, currentLane, proof => Effect.gen(function* () {
           yield* readPeonReport(latest);
-          const merged = yield* riftMerge(current, latest, params, { kind: "bundle", source, head: packet.peon.head, base: packet.peon.base, importHead: proof.importHead });
+          const merged = yield* riftMerge(current, latest, params, { kind: "bundle", lane: currentLane, source, head: packet.peon.head, base: packet.peon.base, importHead: proof.importHead });
           const reviewAlarm = !(params.review ?? latest.review) ? yield* git(source, "diff", "--no-ext-diff", "--no-textconv", "--numstat", packet.peon.base, packet.peon.head, "--").pipe(
             Effect.map(output => blindReviewNote(changedLines(output), undefined)),
             Effect.catch(error => Effect.succeed(`blind review alarm unavailable: ${error.message}`)),
@@ -5931,6 +5977,7 @@ const peonLand = (project: Project, packet: Packet & { peon: PeonPacketSource },
       const tokens = yield* publishTokens(yield* load(project.dir));
       return { packet: saved, note: landing.note, notes: [...custodyNotes(saved), tokens] };
     }));
+  return result ?? { ...sourceLandBusy(packet, source), notes: custodyNotes(packet) };
 });
 
 export const packetLand = (dir: string, params: PacketLandInput) =>
@@ -6054,7 +6101,10 @@ export const packetLand = (dir: string, params: PacketLandInput) =>
       if (recording) {
         note = "recorded without a merge";
       } else if (project.mode === "rift-merge" && !params.landedAs) {
-        ({ landedAs, note, gate, gateRan } = yield* riftMerge(project, packet, params, { kind: "clone", lane, row }));
+        const source = sourceOf(project, lane, row);
+        const merged = yield* withSourceLandLock(yield* sourceGitDir(source), riftMerge(project, packet, params, { kind: "clone", lane, row }));
+        if (!merged) return sourceLandBusy(packet, source);
+        ({ landedAs, note, gate, gateRan } = merged);
       } else {
         if (!params.landedAs) return yield* input(`mode ${project.mode} lands outside Muster; pass landedAs with the merge commit`);
         const source = sourceOf(project, lane, row);
