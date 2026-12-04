@@ -78,7 +78,7 @@ import { localWakeRefusal, localWorkerWrap, wrapForName, savedMachines, remotePu
 import { DEFAULT_GATE_TIMEOUT_MIN, placeAgent, codemodeNote, laneLaunchPolicy, badToolNames, decodeCallsignClaim, decodeCallsignRelease, decodeToolLoadout, withRoleLaunch } from "./domain.ts";
 import { decodeAgentRow, decodeRemotePacket, decodeAgentLaunchRequest, decodeLaunchJob, decodeLaunchJobId, decodeRetainedLaunchFiles, decodeWakeIdentity, decodeCrashFiles, decodePiProcessVerdict } from "./domain.ts";
 import { remoteCommsEnvironment } from "./comms.ts";
-import { OWNER_ALIASES, ownerName, ownerSelfName, ratkingConfigPath, registeredCatalogs, rowRatkingName, subscribedSwitchboards } from "./comms-ratking.ts";
+import { OWNER_ALIASES, ownerName, ownerSelfName, registeredCatalogs, rowRatkingName, subscribedSwitchboards } from "./comms-ratking.ts";
 import { readerJournalBinding, type ReaderJournalBinding } from "./comms-probe.ts";
 import { type LaunchMailResult, launchOwnerRatkingName, ratkingCliPath, sendLaunchMail } from "./launch-mail.ts";
 import { BOT_EMAIL, BOT_NAME, Comms, MusterEnv, Proc, git, must, type ProcShape } from "./runtime.ts";
@@ -1229,7 +1229,7 @@ const guardForeignReader = (project: Project, row: AgentRow, foreignSession: str
   const env = yield* MusterEnv;
   const name = row.restore?.env.RATKING_NAME ?? rowRatkingName(project, row);
   const binding: ReaderJournalBinding = row.machine === "local"
-    ? readerJournalBinding(env.home, name, row.restore?.env.RATKING_CONFIG ?? ratkingConfigPath(env.home))
+    ? readerJournalBinding(env.home, name, row.restore?.env.RATKING_CONFIG || process.env.RATKING_CONFIG || undefined)
     : yield* Effect.gen(function* () {
         const config = yield* machineConfig(row.machine);
         const raw = yield* remoteNode(row.machine, config, FOREIGN_READER_SCRIPT, [join(config.musterExtension, "src/comms-probe.ts"), name, row.restore?.env.RATKING_CONFIG ?? config.env.RATKING_CONFIG ?? ""]);

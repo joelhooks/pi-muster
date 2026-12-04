@@ -233,6 +233,14 @@ describe("closed rows with a dead owner", () => {
     expect(await s.row()).toMatchObject({ state: "closed", owner: "gone-session", sessionId: s.closed.sessionId });
   });
 
+  it("rebind refuses when an explicitly named Rat King config is missing, even with no journal at the default path", async () => {
+    const s = await withPane();
+    s.lease(null);
+    vi.stubEnv("RATKING_CONFIG", join(s.h.root, "missing-ratking.json"));
+    await expect(s.adopt()).rejects.toThrow("is missing");
+    expect(await s.row()).toMatchObject({ state: "closed", owner: "gone-session", sessionId: s.closed.sessionId });
+  });
+
   it("rebind proceeds when the reader journal already belongs to the adopted session", async () => {
     const s = await withPane();
     s.lease(null);

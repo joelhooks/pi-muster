@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { decodeRatkingClaims, decodeRatkingCursor, decodeRatkingDirectory, decodeRatkingLease, decodeRatkingProbe, decodeRatkingSettings } from "./domain.ts";
 
 export type ReaderJournalBinding = { readonly kind: "absent" } | { readonly kind: "session"; readonly session: string } | { readonly kind: "unreadable"; readonly why: string };
@@ -8,10 +8,20 @@ export type ReaderJournalBinding = { readonly kind: "absent" } | { readonly kind
  * The session a name's saved pi-ratking reader journal belongs to. pi-ratking starts a successor's reader only when that
  * session is the successor's linked parent or the successor itself (else SuccessorUnproven, and mail stops).
  * Rats Nest, 2026-12-04 (3n3ufn2i5pu26), after Magellan went mailless: a foreign adopt must check it before the catalog moves.
+ * Its review of the first cut (3n3ug6weqidvx): an absent file at a guessed path is not absence. pi-ratking will not run
+ * without a readable, decodable config (ratking-client config.ts), so the state path resolves only from that config, the
+ * explicit one when named; any config or state path that is missing, unreadable, malformed or relative is unreadable.
  */
-export function readerJournalBinding(home: string, name: string, configPath = process.env.RATKING_CONFIG || join(home, ".config/rat-king/pi.json")): ReaderJournalBinding {
-  let state = join(home, ".local/state/rat-king/pi");
-  try { state = decodeRatkingSettings(JSON.parse(readFileSync(configPath, "utf8"))).state ?? state; } catch { /* default state */ }
+export function readerJournalBinding(home: string, name: string, explicitConfig?: string): ReaderJournalBinding {
+  const configPath = explicitConfig || join(home, ".config/rat-king/pi.json");
+  if (!isAbsolute(configPath)) return { kind: "unreadable", why: `Rat King config path ${configPath} is relative; its state path is ambiguous` };
+  let configured: string | undefined;
+  try { configured = decodeRatkingSettings(JSON.parse(readFileSync(configPath, "utf8"))).state; } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return { kind: "unreadable", why: `Rat King config ${configPath} ${code === "ENOENT" ? "is missing" : code ? `is unreadable (${code})` : "does not decode"}` };
+  }
+  if (configured !== undefined && !isAbsolute(configured)) return { kind: "unreadable", why: `Rat King state path ${configured} in ${configPath} is relative; it is ambiguous` };
+  const state = configured ?? join(home, ".local/state/rat-king/pi");
   const file = join(state, "reader-journals", `${name.replaceAll("/", ".")}.json`);
   let text: string;
   try { text = readFileSync(file, "utf8"); } catch (error) {

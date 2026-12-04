@@ -361,6 +361,9 @@ export function harness(): Harness {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "muster-")));
   const home = join(root, "home");
   mkdirSync(home, { recursive: true });
+  // A Pi with pi-ratking has a readable config; the foreign-adopt guard resolves the reader journal only through it.
+  mkdirSync(join(home, ".config/rat-king"), { recursive: true });
+  writeFileSync(join(home, ".config/rat-king/pi.json"), "{}\n");
   const herdr = new FakeHerdr(home);
   const sent: Array<{ to: string; message: string }> = [];
   const workerWorktree = fakeWorkerWorktree(root);
