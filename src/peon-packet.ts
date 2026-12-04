@@ -20,32 +20,33 @@ const deadProcess = (pid: number) => {
   catch (error) { return isCode(error, "ESRCH"); }
 };
 
-const activePeonLandClaims = new Set<string>();
+const activeLandClaims = new Set<string>();
 
 /** Publish a unique claim before checking for any other live claim. Two calls can both back off, but neither can
  * pass a claim that was published first and is still held. Stale claims never share a path with their replacement. */
-export const withPeonLandLock = <A, E, R>(gitDir: string, operation: Effect.Effect<A, E, R>) => {
+export const withSourceLandLock = <A, E, R>(gitDir: string, operation: Effect.Effect<A, E, R>) => {
+  // Both merge paths use the existing on-disk name. A live claim returns null (retryable busy).
   const root = join(gitDir, "muster-peon-land.lock");
-  const lockError = (detail: string) => new GuardFailed({ guard: "peon-land-lock", message: `${detail} (${root}); retry after the other landing exits, or inspect the lock if it persists` });
+  const lockError = (detail: string) => new GuardFailed({ guard: "peon-land-lock", message: `${detail} (${root}); inspect the lock before retrying packet_land` });
   return Effect.acquireUseRelease(Effect.try({
     try: () => {
       mkdirSync(root, { recursive: true, mode: 0o700 });
       const name = `${process.pid}-${randomUUID()}`;
       mkdirSync(join(root, name), { mode: 0o700 });
-      activePeonLandClaims.add(name);
+      activeLandClaims.add(name);
       return name;
     },
-    catch: error => lockError(`cannot publish the peon landing claim: ${String(error)}`),
+    catch: error => lockError(`cannot publish the source landing claim: ${String(error)}`),
   }), name => Effect.gen(function* () {
-    yield* Effect.try({
+    const available = yield* Effect.try({
       try: () => {
         for (const other of readdirSync(root, { withFileTypes: true })) {
           if (other.name === name) continue;
           const match = /^(\d+)-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.exec(other.name);
           if (!match || !other.isDirectory()) throw new Error(`unexpected peon landing lock entry ${JSON.stringify(other.name)}; inspect it before retrying`);
           const pid = decodePeonLockPid(Number(match[1]));
-          const live = pid === process.pid ? activePeonLandClaims.has(other.name) : !deadProcess(pid);
-          if (live) throw new Error("another peon landing claim exists");
+          const live = pid === process.pid ? activeLandClaims.has(other.name) : !deadProcess(pid);
+          if (live) return false;
           const stale = join(root, other.name);
           try { rmdirSync(stale); }
           catch (error) {
@@ -56,14 +57,15 @@ export const withPeonLandLock = <A, E, R>(gitDir: string, operation: Effect.Effe
             catch (moveError) { if (!isCode(moveError, "ENOENT")) throw moveError; }
           }
         }
+        return true;
       },
       catch: error => lockError(String(error)),
     });
-    return yield* operation;
+    return available ? yield* operation : null;
   }), name => Effect.try({
     try: () => {
       try { rmdirSync(join(root, name)); }
-      finally { activePeonLandClaims.delete(name); }
+      finally { activeLandClaims.delete(name); }
     },
     catch: error => error,
   }).pipe(Effect.catch(error => isCode(error, "ENOENT") ? Effect.void : Effect.logWarning(`could not release peon landing claim ${join(root, name)}: ${String(error)}`))));

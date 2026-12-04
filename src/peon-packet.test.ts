@@ -5,12 +5,17 @@ import { dirname, join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { projectDigest } from "./digest.ts";
-import { packetIntake, packetLand, packetVerify, laneClose, laneOpen, projectOpen, projectReview, projectStatus } from "./ops.ts";
-import { withPeonLandLock } from "./peon-packet.ts";
+import { agentLaunchForeground as agentLaunch, packetIntake, packetLand, packetReport, packetVerify, laneClose, laneOpen, projectOpen, projectReview, projectStatus } from "./ops.ts";
+import { withSourceLandLock } from "./peon-packet.ts";
 import { guardCatalogWriter, load, projectPath } from "./store.ts";
 import { failWith, harness, makeRepo, runWith, sh } from "./test-support.ts";
 
 const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+const latch = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+};
 const fixtures: string[] = [];
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -49,7 +54,7 @@ async function fixture(laneBase = "refs/heads/main") {
   const result = { repo, base, head, bundle: exportBundle("main", `^${base}`), box: "box1", peon: "peon1", summary: "Adds offline work", checks: [{ name: "unit", outcome: "pass" as const, detail: "one pass" }], exportReceipt: receipt };
   const intake = (change: Partial<typeof result> = {}) => runWith(h, packetIntake(dir, { lane, result: { ...result, ...change } }));
   const land = (id: string, gate?: string) => packetLand(dir, { id, outcome: "committed", gate });
-  return { h, dir, box, lane, base, head, result, intake, land, add, exportBundle, receipt };
+  return { h, proc, dir, box, lane, base, head, result, intake, land, add, exportBundle, receipt };
 }
 
 describe("peon packet intake", () => {
@@ -92,6 +97,52 @@ describe("peon packet intake", () => {
     expect((await f.intake()).packet).toEqual(landed.packet);
     expect(readFileSync(projectPath(dir), "utf8")).toBe(catalog);
     expect(sh(dir, "rev-parse", "HEAD").trim()).toBe(landed.packet.landedAs);
+  });
+
+  it("escapes fences and Svelte syntax in the peon summary", async () => {
+    const f = await fixture();
+    const { packet } = await f.intake({ summary: "```svelte\n<Widget value={42} /> & text\n```" });
+    const summary = readFileSync(packet.report, "utf8").split("## Summary\n\n")[1]!.split("\n\n## Checks")[0];
+    expect(summary).toBe("<code>&#96;&#96;&#96;svelte<br />&#60;Widget value=&#123;42&#125; /&#62; &#38; text<br />&#96;&#96;&#96;</code>");
+  });
+
+  it.each(["restart", "adopt"] as const)("keeps pending packets and correction rights after desk %s", async action => {
+    const f = await fixture();
+    const { h, dir } = f;
+    const { row } = await runWith(h, agentLaunch(dir, { action: "launch", name: "desk", role: "desk", lane: f.lane, label: "Desk", cwd: dir, noSkills: true }));
+    const caller = h.sessionId;
+    h.sessionId = row.sessionId;
+    const pending = (await f.intake()).packet;
+    const terminal = (await f.intake({ box: "other-box" })).packet;
+    await runWith(h, packetLand(dir, { id: terminal.id, outcome: "rejected", evidence: "holder rejected the change" }));
+    const otherDir = makeRepo(join(h.root, "other-project"));
+    h.herdr.workspaces.set("w2", { workspace_id: "w2", label: "other" });
+    await runWith(h, projectOpen({ dir: otherDir, slug: "other", outcome: "test", reviewTrigger: "weekly", nextAction: "test", space: "w2", mode: "rift-merge" }));
+    await runWith(h, laneOpen(otherDir, { slug: f.lane, label: "test", goal: "test", repo: dir }));
+    const other = (await runWith(h, packetIntake(otherDir, { lane: f.lane, result: f.result }))).packet;
+    h.sessionId = caller;
+    const unrelated = (await f.intake({ box: "unrelated" })).packet;
+    let successor: string;
+    if (action === "adopt") {
+      successor = "new-session";
+      const pane = h.herdr.panes.get(row.pane!.paneId)!;
+      const file = join(h.root, `fork_${successor}.jsonl`);
+      writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: successor, timestamp: h.now.toISOString(), cwd: dir, parentSession: row.sessionFile }) + "\n");
+      pane.agent_session = { source: "pi", agent: "pi", kind: "path", value: file };
+      const adopted = await runWith(h, agentLaunch(dir, { action, name: row.name, pane: row.pane!.paneId }));
+      expect(adopted.row.sessionId).toBe(successor);
+    } else {
+      const proc = h.proc;
+      h.proc = { run: (command, args, options) => proc.run(command, args, command === "git" && options.cwd === h.root ? { ...options, cwd: dir } : options) };
+      successor = (await runWith(h, agentLaunch(dir, { action, name: row.name }))).row.sessionId;
+      expect(successor).not.toBe(row.sessionId);
+    }
+    h.sessionId = successor;
+    const catalog = await runWith(h, load(dir));
+    expect(catalog.packets.find(entry => entry.id === pending.id)).toMatchObject({ state: "reported", peon: { owner: successor } });
+    expect(catalog.packets.find(entry => entry.id === unrelated.id)?.peon?.owner).toBe(caller);
+    expect((await runWith(h, packetLand(dir, { id: terminal.id, corrects: "desk reversed its earlier decision" }))).packet.state).toBe("verified");
+    expect((await runWith(h, load(otherDir))).packets.find(entry => entry.id === other.id)?.peon?.owner).toBe(successor);
   });
 
   it("uses both box and head as identity, and records missing custody without blocking landing", async () => {
@@ -236,13 +287,99 @@ describe("peon packet intake", () => {
     expect(readFileSync(path, "utf8")).toBe(catalog);
   });
 
+  it("lands on master when no lane branch or origin HEAD is named", async () => {
+    const f = await fixture();
+    sh(f.dir, "remote", "remove", "origin");
+    sh(f.dir, "branch", "-m", "master");
+    const lane = "default-branch";
+    await runWith(f.h, laneOpen(f.dir, { slug: lane, label: lane, goal: "use the source default" }));
+    const { packet } = await runWith(f.h, packetIntake(f.dir, { lane, result: f.result }));
+    await runWith(f.h, packetVerify(f.dir, packet.id));
+    expect((await runWith(f.h, f.land(packet.id))).packet.state).toBe("committed");
+    expect(sh(f.dir, "symbolic-ref", "HEAD").trim()).toBe("refs/heads/master");
+  });
+
+  it.each(["--detach", "-b"])("refuses a peon merge when source checkout is on %s instead of the lane branch", async mode => {
+    const f = await fixture();
+    const { packet } = await f.intake();
+    await runWith(f.h, packetVerify(f.dir, packet.id));
+    sh(f.dir, "checkout", "-q", mode, ...(mode === "-b" ? ["wrong-branch"] : []));
+    const result = await runWith(f.h, f.land(packet.id).pipe(Effect.result));
+    expect(result).toMatchObject({ _tag: "Failure", failure: { guard: "landing-branch", message: expect.stringMatching(/(?:detached|wrong-branch).*main.*packet_land/) } });
+    expect(sh(f.dir, "rev-parse", "HEAD").trim()).toBe(f.base);
+    expect((await runWith(f.h, load(f.dir))).packets[0]?.state).toBe("verified");
+    expect(sh(f.dir, "cat-file", "--batch-check", "--batch-all-objects")).not.toContain(f.head);
+    sh(f.dir, "switch", "-q", "main");
+    expect((await runWith(f.h, f.land(packet.id))).packet.state).toBe("committed");
+  });
+
+  it("serializes a clone and peon landing before MERGE_HEAD exists", async () => {
+    const f = await fixture();
+    const { h, dir } = f;
+    h.proc = f.proc;
+    const { row } = await runWith(h, agentLaunch(dir, { action: "launch", name: "clone", role: "worker", lane: f.lane, label: "Clone", clone: true, noSkills: true }));
+    writeFileSync(join(row.cwd, "clone.txt"), "clone work\n");
+    sh(row.cwd, "add", "clone.txt");
+    sh(row.cwd, "commit", "-qm", "clone work");
+    const commit = sh(row.cwd, "rev-parse", "HEAD").trim();
+    await runWith(h, packetReport({ dir, agent: row.name, owner: h.sessionId, cwd: row.cwd, commit, summary: "clone work", checks: [] }));
+    await runWith(h, packetVerify(dir, commit));
+    const { packet } = await f.intake();
+    await runWith(h, packetVerify(dir, packet.id));
+    const beforeMerge = latch();
+    const resume = latch();
+    h.proc = { run: (command, args, options) => command === "git" && args.includes("merge") && args.at(-1) === f.head
+      ? Effect.promise(() => { beforeMerge.resolve(); return resume.promise; }).pipe(Effect.andThen(f.proc.run(command, args, options)))
+      : f.proc.run(command, args, options) };
+    const peon = runWith(h, f.land(packet.id));
+    try {
+      await Promise.race([beforeMerge.promise, peon.then(() => { throw new Error("peon did not reach the merge"); })]);
+      expect(existsSync(join(dir, ".git", "MERGE_HEAD"))).toBe(false);
+      const clone = await runWith(h, f.land(commit));
+      expect(clone).toMatchObject({ packet: { state: "verified" }, note: expect.stringMatching(/busy.*retry.*packet_land/i) });
+      expect(sh(dir, "rev-parse", "HEAD").trim()).toBe(f.base);
+    } finally {
+      resume.resolve();
+      await peon.catch(() => {});
+    }
+    expect((await peon).packet.state).toBe("committed");
+    expect((await runWith(h, f.land(commit))).packet.state).toBe("committed");
+    expect(existsSync(join(dir, "work.txt"))).toBe(true);
+    expect(existsSync(join(dir, "clone.txt"))).toBe(true);
+  });
+
+  it("reports retryable busy for a second peon while the first gate is waiting", async () => {
+    const f = await fixture();
+    const { h, dir } = f;
+    const { packet } = await f.intake();
+    const second = (await f.intake({ box: "box2" })).packet;
+    for (const id of [packet.id, second.id]) await runWith(h, packetVerify(dir, id));
+    const atGate = latch();
+    const resume = latch();
+    const proc = h.proc;
+    const gate = "test -f work.txt";
+    h.proc = { run: (command, args, options) => args.includes(gate)
+      ? Effect.promise(() => { atGate.resolve(); return resume.promise; }).pipe(Effect.andThen(proc.run(command, args, options)))
+      : proc.run(command, args, options) };
+    const first = runWith(h, f.land(packet.id, gate));
+    try {
+      await Promise.race([atGate.promise, first.then(() => { throw new Error("first landing did not reach its gate"); })]);
+      expect(await runWith(h, f.land(second.id))).toMatchObject({ packet: { state: "verified" }, note: expect.stringMatching(/busy.*retry.*packet_land/i) });
+      expect(sh(dir, "rev-parse", "HEAD").trim()).toBe(f.base);
+    } finally {
+      resume.resolve();
+      await first;
+    }
+    expect((await runWith(h, f.land(second.id))).packet.state).toBe("committed");
+  });
+
   it("reclaims a dead landing claim but does not steal a live one", async () => {
     const f = await fixture();
     const { packet } = await f.intake();
     await runWith(f.h, packetVerify(f.dir, packet.id));
     const gitDir = join(f.dir, ".git");
     const lock = join(gitDir, "muster-peon-land.lock");
-    expect(await failWith(f.h, withPeonLandLock(gitDir, f.land(packet.id)))).toMatchObject({ _tag: "GuardFailed", guard: "peon-land-lock", message: expect.stringContaining("another peon landing claim exists") });
+    expect(await runWith(f.h, withSourceLandLock(gitDir, f.land(packet.id)))).toMatchObject({ packet: { state: "verified" }, note: expect.stringContaining("busy") });
     expect(readdirSync(lock)).toEqual([]);
     const dead = spawnSync(process.execPath, ["-e", ""]);
     expect(dead.status).toBe(0);
@@ -263,7 +400,7 @@ describe("peon packet intake", () => {
       writeFileSync(join(lock, claim!, "release-fails-while-nonempty"), "fixture\n");
       return { landedAs: f.head };
     });
-    expect(await runWith(f.h, withPeonLandLock(gitDir, operation))).toEqual({ landedAs: f.head });
+    expect(await runWith(f.h, withSourceLandLock(gitDir, operation))).toEqual({ landedAs: f.head });
     expect(readdirSync(lock)).toHaveLength(1);
     expect((await runWith(f.h, f.land(packet.id))).packet.state).toBe("committed");
     expect(readdirSync(lock)).toEqual([]);
@@ -277,7 +414,7 @@ describe("peon packet intake", () => {
     const lock = join(gitDir, "muster-peon-land.lock");
     mkdirSync(lock);
     writeFileSync(join(lock, "unexpected-entry"), "fixture\n");
-    expect(await failWith(f.h, withPeonLandLock(gitDir, Effect.void))).toMatchObject({
+    expect(await failWith(f.h, withSourceLandLock(gitDir, Effect.void))).toMatchObject({
       _tag: "GuardFailed", guard: "peon-land-lock", message: expect.stringContaining('unexpected peon landing lock entry "unexpected-entry"'),
     });
     expect(readdirSync(lock)).toEqual(["unexpected-entry"]);
