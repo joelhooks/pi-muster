@@ -340,6 +340,23 @@ it("adopts an unrelated live session only when named explicitly with a reason, a
   s.untouched();
 });
 
+// Rats Nest, 2026-12-04 (3n3ufn2i5pu26): a foreign adopt over a row whose reader journal names another session lost its mail.
+it("refuses a foreign adopt before the catalog moves when the row's reader journal names another session", async () => {
+  const s = await setup("running");
+  await s.patch({ pane: { paneId: s.pane.pane_id, terminalId: s.pane.terminal_id, tabId: s.pane.tab_id, openedByMuster: true } });
+  const next = "01a1a9e6-e962-70d5-8a03-3e3106885c8b";
+  const file = join(s.h.root, `2026-11-05T00-00-00-000Z_${next}.jsonl`);
+  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: next, timestamp: "2026-11-05T00:00:00.000Z", cwd: s.dir }) + "\n");
+  s.pane.agent_session = { source: "pi", agent: "pi", kind: "path", value: file };
+  const project = await runWith(s.h, load(s.dir));
+  const journals = join(s.h.home, ".local/state/rat-king/pi/reader-journals");
+  mkdirSync(journals, { recursive: true });
+  writeFileSync(join(journals, `${project.slug}.worker.json`), JSON.stringify({ session: s.row.sessionId }));
+  await expect(runWith(s.h, agentLaunch(s.dir, { action: "adopt", name: "worker", pane: s.pane.pane_id, session: next, reason: "x" })))
+    .rejects.toThrow(`reader journal belongs to session ${s.row.sessionId}, not ${next}`);
+  expect((await s.saved()).sessionId).toBe(s.row.sessionId);
+});
+
 it("refuses to adopt a foreign session over a live row from another terminal", async () => {
   const s = await setup("running");
   s.pane.terminal_id = "term_other";

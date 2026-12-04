@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
@@ -212,6 +212,34 @@ describe("closed rows with a dead owner", () => {
     await expect(s.adopt()).rejects.toThrow(/could not say/);
     expect((await s.row()).state).toBe("closed");
   }, 30_000);
+
+  // Rats Nest, 2026-12-04 (3n3ufn2i5pu26): Magellan's adopt onto a bare Pi left its reader journal on the old session and its mail stopped.
+  const journal = (s: { h: { home: string } }, body: string) => {
+    const dir = join(s.h.home, ".local/state/rat-king/pi/reader-journals");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "probe.w1.json"), body);
+  };
+
+  it.each([
+    ["another session", JSON.stringify({ name: "probe/w1", session: "old-desk-session", pending: { inbound: ["m1"] } }), "belongs to session old-desk-session"],
+    ["no session", JSON.stringify({ name: "probe/w1" }), "cannot be read"],
+    ["broken JSON", "{", "cannot be read"],
+  ])("rebind refuses before the catalog moves when the reader journal names %s", async (_label, body, said) => {
+    const s = await withPane();
+    s.lease(null);
+    journal(s, body);
+    await expect(s.adopt()).rejects.toThrow(said);
+    await expect(s.adopt()).rejects.toThrow("SuccessorUnproven");
+    expect(await s.row()).toMatchObject({ state: "closed", owner: "gone-session", sessionId: s.closed.sessionId });
+  });
+
+  it("rebind proceeds when the reader journal already belongs to the adopted session", async () => {
+    const s = await withPane();
+    s.lease(null);
+    journal(s, JSON.stringify({ name: "probe/w1", session: LIVE }));
+    await s.adopt();
+    expect(await s.row()).toMatchObject({ state: "running", sessionId: LIVE });
+  });
 
   it("rebind to a pane whose journal header lacks the session refuses and moves nothing", async () => {
     const s = await withPane("01a0ff19-c75d-74c5-85d6-c269a2c1e18e");

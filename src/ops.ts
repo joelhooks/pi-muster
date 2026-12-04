@@ -78,7 +78,8 @@ import { localWakeRefusal, localWorkerWrap, wrapForName, savedMachines, remotePu
 import { DEFAULT_GATE_TIMEOUT_MIN, placeAgent, codemodeNote, laneLaunchPolicy, badToolNames, decodeCallsignClaim, decodeCallsignRelease, decodeToolLoadout, withRoleLaunch } from "./domain.ts";
 import { decodeAgentRow, decodeRemotePacket, decodeAgentLaunchRequest, decodeLaunchJob, decodeLaunchJobId, decodeRetainedLaunchFiles, decodeWakeIdentity, decodeCrashFiles, decodePiProcessVerdict } from "./domain.ts";
 import { remoteCommsEnvironment } from "./comms.ts";
-import { OWNER_ALIASES, ownerName, ownerSelfName, registeredCatalogs, subscribedSwitchboards } from "./comms-ratking.ts";
+import { OWNER_ALIASES, ownerName, ownerSelfName, ratkingConfigPath, registeredCatalogs, rowRatkingName, subscribedSwitchboards } from "./comms-ratking.ts";
+import { readerJournalBinding, type ReaderJournalBinding } from "./comms-probe.ts";
 import { type LaunchMailResult, launchOwnerRatkingName, ratkingCliPath, sendLaunchMail } from "./launch-mail.ts";
 import { BOT_EMAIL, BOT_NAME, Comms, MusterEnv, Proc, git, must, type ProcShape } from "./runtime.ts";
 import { CACHE_TTL_MS, readSessionCost, sessionMtimeMs } from "./session-file.ts";
@@ -1212,6 +1213,32 @@ const adoptionSession = (row: AgentRow, pane: PaneInfo, foreign?: string) => Eff
   const sessionId = yield* decodeWith(Schema.decodeUnknownSync(SessionId), header.id);
   return { sessionFile: file, sessionId };
 }).pipe(Effect.orElseSucceed(() => null));
+
+/**
+ * Rats Nest, 2026-12-04 (3n3ufn2i5pu26): Magellan's row was adopted onto a bare Pi and restarted, and lost its mail. The
+ * restart names the adopted session as the one it succeeds, but the name's reader journal still belonged to the old
+ * session, so pi-ratking refused the reader (SuccessorUnproven) and queued mail stopped reaching the desk. A foreign
+ * adopt now refuses before the catalog moves unless the journal is absent or already belongs to the adopted session.
+ * No warning-only bypass: Rat King owns any journal rebind.
+ */
+const FOREIGN_READER_SCRIPT = `import {homedir} from 'node:os'; import {pathToFileURL} from 'node:url';
+const {readerJournalBinding}=await import(pathToFileURL(process.argv[1]).href);
+process.stdout.write(JSON.stringify(readerJournalBinding(homedir(),process.argv[2],process.argv[3]||undefined)));`;
+const guardForeignReader = (project: Project, row: AgentRow, foreignSession: string) => Effect.gen(function* () {
+  if (project.policy?.comms && project.policy.comms !== "ratking") return;
+  const env = yield* MusterEnv;
+  const name = row.restore?.env.RATKING_NAME ?? rowRatkingName(project, row);
+  const binding: ReaderJournalBinding = row.machine === "local"
+    ? readerJournalBinding(env.home, name, row.restore?.env.RATKING_CONFIG ?? ratkingConfigPath(env.home))
+    : yield* Effect.gen(function* () {
+        const config = yield* machineConfig(row.machine);
+        const raw = yield* remoteNode(row.machine, config, FOREIGN_READER_SCRIPT, [join(config.musterExtension, "src/comms-probe.ts"), name, row.restore?.env.RATKING_CONFIG ?? config.env.RATKING_CONFIG ?? ""]);
+        return JSON.parse(raw) as ReaderJournalBinding;
+      }).pipe(Effect.orElseSucceed((): ReaderJournalBinding => ({ kind: "unreadable", why: `${row.machine} unreachable` })));
+  if (binding.kind === "absent" || (binding.kind === "session" && binding.session === foreignSession)) return;
+  const held = binding.kind === "session" ? `belongs to session ${binding.session}` : `cannot be read (${binding.why})`;
+  return yield* input(`adopt refused before any catalog change: ${name}'s Rat King reader journal ${held}, not ${foreignSession}. A restart from the adopted Pi could not take the name (pi-ratking refuses SuccessorUnproven), and mail would stop reaching the row. Restore or restart the row from its own session instead, or have Rats Nest rebind the journal through Rat King's supported path, then adopt again`);
+});
 
 const readoptRow = (dir: string, row: AgentRow, pane: PaneInfo, session: { sessionFile: string; sessionId: string }, preserveState = false, audit?: string) => Effect.gen(function* () {
   const env = yield* MusterEnv;
@@ -4329,6 +4356,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
           if (holder) return yield* input(`pane ${pane.pane_id} already bound to ${holder.name}`);
           const foreign = yield* adoptionSession(row, pane, params.session);
           if (!foreign) return yield* input(`adopt refused: pane ${pane.pane_id} is not a Pi whose live session is ${params.session}`);
+          yield* guardForeignReader(project, row, foreign.sessionId);
           return { pane, foreign };
         }) : undefined;
         const moved = yield* mutate(dir, current => Effect.gen(function* () {
@@ -4348,6 +4376,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       yield* requireOwner(row, env.sessionId, false, project.slug, false);
       if (!params.pane) return yield* input("adopt requires name and pane");
       if (row.state === "closed") return yield* input(`cannot adopt a ${row.state} row`);
+      if (params.session !== undefined) yield* guardForeignReader(project, row, params.session);
       const adopt = Effect.gen(function* () {
         if (params.session !== undefined) {
           // Joel can hand a row to an unrelated live Pi ("you are the tokenmaxx desk now", 2026-10-12). Explicit, audited, never over a live row.
