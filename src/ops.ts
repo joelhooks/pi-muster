@@ -5411,7 +5411,7 @@ export const packetIntake = (dir: string, raw: unknown) => Effect.gen(function* 
 });
 
 /** Resolve evidence where the repository lives, including remote workers and retired clones. */
-const packetEvidenceRepo = (project: Project, lane: Lane | undefined, row: AgentRow, refresh = false) => Effect.gen(function* () {
+const packetEvidenceSource = (project: Project, lane: Lane | undefined, row: AgentRow) => Effect.gen(function* () {
   const proc = yield* Proc;
   const env = yield* MusterEnv;
   const localSource = sourceOf(project, lane, row);
@@ -5419,11 +5419,22 @@ const packetEvidenceRepo = (project: Project, lane: Lane | undefined, row: Agent
   const machine = row.machine === "local" || ownBranch ? undefined : yield* machineConfig(row.machine);
   const source = machine ? mapPath(localSource, machine) : localSource;
   const run = machine ? sshProc(row.machine, machine, proc, env.home) : proc;
-  const landing = yield* landingBase(source, branchBase(lane?.base)).pipe(Effect.provideService(Proc, run));
-  if (refresh && landing.hasRemote) yield* must("git", ["fetch", "--no-tags", "--", landing.remote, `+refs/heads/${landing.branch}:refs/remotes/${landing.remote}/${landing.branch}`], { cwd: source }).pipe(Effect.provideService(Proc, run));
-  const baseRef = lane?.base && /^[a-f0-9]{7,64}$/.test(lane.base) ? lane.base
-    : landing.hasRemote ? `refs/remotes/${landing.remote}/${landing.branch}` : `refs/heads/${landing.branch}`;
-  const baseSha = (yield* must("git", ["rev-parse", "--verify", `${baseRef}^{commit}`], { cwd: source }).pipe(Effect.provideService(Proc, run))).trim();
+  return { source, run };
+});
+
+const packetEvidenceRepo = (project: Project, lane: Lane | undefined, row: AgentRow) => Effect.gen(function* () {
+  const { source, run } = yield* packetEvidenceSource(project, lane, row);
+  const git = (...args: string[]) => must("git", args, { cwd: source }).pipe(Effect.provideService(Proc, run));
+  const laneBranch = branchBase(lane?.base);
+  let baseRef: string;
+  if (laneBranch === null && lane?.base) {
+    baseRef = lane.base; // A pinned SHA has no changing remote tip.
+  } else {
+    const landing = yield* landingBase(source, laneBranch).pipe(Effect.provideService(Proc, run));
+    baseRef = landing.hasRemote ? `refs/remotes/${landing.remote}/${landing.branch}` : `refs/heads/${landing.branch}`;
+    if (landing.hasRemote) yield* git("fetch", "--no-tags", "--", landing.remote, `+refs/heads/${landing.branch}:${baseRef}`);
+  }
+  const baseSha = (yield* git("rev-parse", "--verify", `${baseRef}^{commit}`)).trim();
   return { source, run, baseRef, baseSha };
 });
 
@@ -5442,16 +5453,21 @@ const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: Agent
     const source = machine ? mapPath(sourceOf(project, lane, row), machine) : repo.source;
     yield* git("fetch", "-q", "--", source, comparisonBase);
   }
-  const mergeBase = yield* nearestBase(run, cwd, (yield* git("merge-base", comparisonBase, packet.id)).trim(), row.clone?.base?.sha, packet.id);
-  const paths = (yield* git("diff", "--no-renames", "--name-only", "-z", mergeBase, packet.id, "--")).split("\0").filter(Boolean);
-  const diff = yield* git("diff", "--no-ext-diff", "--no-textconv", mergeBase, packet.id, "--");
-  return { ...repo, paths, diff };
+  const cloneBase = row.clone?.base?.sha;
+  const { sha: diffBaseSha, reason } = yield* git("merge-base", comparisonBase, packet.id).pipe(
+    Effect.map(output => ({ sha: output.trim(), reason: "merge-base with" })),
+    Effect.catch(error => error.code === 1 && cloneBase
+      ? Effect.succeed({ sha: cloneBase, reason: "clone base; no merge-base with" })
+      : Effect.fail(error)),
+  );
+  const baseName = repo.baseRef.replace(/^refs\/remotes\//, "");
+  const diffBase = `${diffBaseSha.slice(0, 12)} (${reason} ${baseName})`;
+  const paths = (yield* git("diff", "--no-renames", "--name-only", "-z", diffBaseSha, packet.id, "--")).split("\0").filter(Boolean);
+  const diff = yield* git("diff", "--no-ext-diff", "--no-textconv", diffBaseSha, packet.id, "--");
+  return { baseSha: repo.baseSha, diffBaseSha, diffBase, paths, diff };
 });
 
-/** ratstack desk, 2026-11-18: the source's copy of the lane base (an unfetched remote-tracking ref) can sit behind the base the
- * worker's clone started from. Diffing from that older merge-base put about 100 foreign files into a 5-file packet's review, and
- * the judge rejected it as out of scope. Use the clone base when it lies between that merge-base and the packet; otherwise the
- * merge-base stands (a worker that merged a newer base in still diffs from the newer one). */
+/** Legacy snapshots didn't save their diff base and could have used the clone base instead of the older merge-base. */
 const nearestBase = (run: ProcShape, cwd: string, mergeBase: string, cloneBase: string | null | undefined, packetId: string) => Effect.gen(function* () {
   if (!cloneBase || cloneBase === mergeBase) return mergeBase;
   const ancestor = (a: string, b: string) => run.run("git", ["merge-base", "--is-ancestor", a, b], { cwd }).pipe(Effect.map(result => result.code === 0));
@@ -5460,11 +5476,13 @@ const nearestBase = (run: ProcShape, cwd: string, mergeBase: string, cloneBase: 
 
 /** Landing alarms never reopen a worker clone, including owner-attested landings. */
 const packetEvidenceLines = (project: Project, lane: Lane | undefined, row: AgentRow, packet: Packet) => Effect.gen(function* () {
-  const repo = yield* packetEvidenceRepo(project, lane, row);
-  const git = (...args: string[]) => must("git", args, { cwd: repo.source }).pipe(Effect.provideService(Proc, repo.run));
+  const { source, run } = yield* packetEvidenceSource(project, lane, row);
+  const git = (...args: string[]) => must("git", args, { cwd: source }).pipe(Effect.provideService(Proc, run));
+  // Count the diff the judge saw. A new merge-base after landing may be the packet itself.
   const base = packet.verification?.baseSha ?? row.clone?.base?.sha ?? `${packet.id}^`;
-  const mergeBase = yield* nearestBase(repo.run, repo.source, (yield* git("merge-base", base, packet.id)).trim(), row.clone?.base?.sha, packet.id);
-  return changedLines(yield* git("diff", "--no-ext-diff", "--no-textconv", "--numstat", mergeBase, packet.id, "--"));
+  const diffBase = packet.verification?.diffBaseSha ?? (yield* nearestBase(run, source,
+    (yield* git("merge-base", base, packet.id)).trim(), row.clone?.base?.sha, packet.id));
+  return changedLines(yield* git("diff", "--no-ext-diff", "--no-textconv", "--numstat", diffBase, packet.id, "--"));
 });
 
 const readPeonReport = (packet: Packet) => Effect.try({
@@ -5554,7 +5572,7 @@ export const packetVerify = (dir: string, id: string) =>
           if (existsSync(reviewFile!)) chmodSync(reviewFile!, 0o600);
           writeFileSync(reviewFile!, reviewBrief({ packet: packet.id,
             ...(briefPath ? { briefPath, brief } : {}),
-            report: readFileSync(packet.report, "utf8"), diff: snapshot.diff }), { mode: 0o600 });
+            report: readFileSync(packet.report, "utf8"), diff: snapshot.diff, diffBase: snapshot.diffBase }), { mode: 0o600 });
         },
         catch: error => new StoreError({ path: reviewFile!, message: String(error) }),
       });
@@ -5568,7 +5586,7 @@ export const packetVerify = (dir: string, id: string) =>
           return yield* input(`agent ${agent.name} clone changed during verification; retry packet_verify`);
         }
         if (branch && agent.clone) checks.push({ name: "clone branch", outcome: "pass", detail: `updated to ${branch} (was ${agent.clone.branch})` });
-        const next: Packet = { ...latest, state: "verified", verification: { at: iso(env), checks, ...(snapshot ? { baseSha: snapshot.baseSha, paths: snapshot.paths } : {}) }, updatedAt: iso(env) };
+        const next: Packet = { ...latest, state: "verified", verification: { at: iso(env), checks, ...(snapshot ? { baseSha: snapshot.baseSha, diffBaseSha: snapshot.diffBaseSha, paths: snapshot.paths } : {}) }, updatedAt: iso(env) };
         const state = agent.state === "reported" ? yield* stepAgent(agent.name, agent.state, { type: "VERIFY" }) : agent.state;
         const withAgent = withRow(current, {
           ...agent, state,
@@ -6173,7 +6191,7 @@ export const packetLand = (dir: string, params: PacketLandInput) =>
       // Alarms must not undo a successful landing if old refs or a retired clone are unavailable.
       const staleAtLand = !gateRan && packet.verification?.baseSha && packet.verification.paths
         ? yield* Effect.gen(function* () {
-          const repo = yield* packetEvidenceRepo(project, lane, row, true);
+          const repo = yield* packetEvidenceRepo(project, lane, row);
           const git = (...args: string[]) => must("git", args, { cwd: repo.source }).pipe(Effect.provideService(Proc, repo.run));
           const landing = landedAs ? (yield* git("rev-parse", "--verify", "--end-of-options", `${landedAs}^{commit}`)).trim() : null;
           const log = yield* git("log", "--no-merges", "--no-renames", "--name-only", "-z", "--format=%H%x00", `${packet.verification!.baseSha!}..${repo.baseSha}`, `^${packet.id}`, "--");

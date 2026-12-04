@@ -11,30 +11,40 @@ import { agentLaunchForeground as agentLaunch, laneOpen, packetLand, packetRepor
 import { load, mutate } from "./store.ts";
 import { failWith, harness, makeRepo, runWith, sh } from "./test-support.ts";
 
-async function fixture(lines = 1, stale = false) {
+async function fixture(lines = 1, upstream?: "replayed" | "unrelated") {
   const h = harness();
   const dir = makeRepo(join(h.root, "repo"));
   writeFileSync(join(dir, "shared"), Array.from({ length: 30 }, (_, i) => `line ${i}\n`).join(""));
   sh(dir, "add", "shared"); sh(dir, "commit", "-qm", "shared base");
   await runWith(h, projectOpen({ dir, slug: "probe", outcome: "test", reviewTrigger: "weekly", nextAction: "test", space: "w1", ephemeral: true, mode: "rift-merge" }));
-  await runWith(h, laneOpen(dir, { slug: "probe", label: "probe", goal: "test", base: "refs/heads/main" }));
-  const brief = join(h.root, "brief.md"); writeFileSync(brief, "Change shared and work.\n");
-  // stale: main gains foreign files before the clone, then falls back behind the clone base, as an unfetched remote ref lags.
-  const beforeForeign = sh(dir, "rev-parse", "main").trim();
-  if (stale) {
-    for (const name of ["foreign-a", "foreign-b", "foreign-c"]) writeFileSync(join(dir, name), `${name}\n`);
-    sh(dir, "add", "foreign-a", "foreign-b", "foreign-c"); sh(dir, "commit", "-qm", "foreign work already on the base");
+  const remote = join(h.root, "upstream");
+  if (upstream) {
+    sh(dir, "clone", "-q", dir, remote);
+    sh(dir, "remote", "add", "origin", remote); sh(dir, "fetch", "-q", "origin");
   }
+  await runWith(h, laneOpen(dir, { slug: "probe", label: "probe", goal: "test", base: upstream ? "origin/main" : "refs/heads/main" }));
+  const brief = join(h.root, "brief.md"); writeFileSync(brief, "Change shared and work.\n");
   const { row } = await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "probe", label: "worker", clone: true, brief }));
   writeFileSync(join(row.cwd, "shared"), readFileSync(join(row.cwd, "shared"), "utf8").replace("line 0", "worker line 0"));
   writeFileSync(join(row.cwd, "work"), "new\n".repeat(lines)); sh(row.cwd, "add", "shared", "work"); sh(row.cwd, "commit", "-qm", "work");
+  if (upstream === "unrelated") {
+    sh(remote, "checkout", "--orphan", "replacement");
+    sh(remote, "commit", "-qm", "unrelated root"); sh(remote, "branch", "-M", "main");
+  }
+  if (upstream === "replayed") {
+    writeFileSync(join(remote, "foreign"), "upstream only\n".repeat(201));
+    sh(remote, "add", "foreign"); sh(remote, "commit", "-qm", "foreign work landed upstream");
+    sh(row.cwd, "fetch", "-q", remote, "main"); sh(row.cwd, "rebase", "FETCH_HEAD");
+    // The observed tip is newer than the fork point. Changes already on it are not stale evidence.
+    writeFileSync(join(remote, "shared"), readFileSync(join(remote, "shared"), "utf8").replace("line 29", "base line 29"));
+    sh(remote, "commit", "-qam", "newer upstream tip");
+  }
   const id = sh(row.cwd, "rev-parse", "HEAD").trim();
-  if (stale) sh(dir, "update-ref", "refs/heads/main", beforeForeign);
   await runWith(h, packetReport({ dir, agent: row.name, owner: row.owner, cwd: row.cwd, commit: id, summary: "shared work", checks: [{ name: "fixture check", outcome: "pass" }] }));
-  const base = sh(dir, "rev-parse", "main").trim();
+  const base = sh(upstream ? remote : dir, "rev-parse", "main").trim();
   const brainBeforeVerify = readdirSync(join(dir, ".brain"), { recursive: true }).sort();
   const verified = await runWith(h, packetVerify(dir, id));
-  return { h, dir, row, id, brief, base, verified, brainBeforeVerify };
+  return { h, dir, row, id, brief, base, verified, brainBeforeVerify, remote };
 }
 function advance(s: Awaited<ReturnType<typeof fixture>>, overlap: boolean) {
   const path = overlap ? "shared" : "other";
@@ -238,12 +248,34 @@ describe("packet evidence integration", () => {
     expect(s.verified.note).toContain('agent_launch role:"judge"');
     expect(s.verified.note).toContain(`brief:"${s.verified.reviewFile}" and no prompt`);
   });
-  it("diffs from the clone base when the source's lane base lags behind it", async () => {
-    const s = await fixture(1, true);
-    expect(s.verified.packet.verification).toMatchObject({ paths: ["shared", "work"] });
+  it("reviews only replayed worker changes against the freshly fetched upstream merge-base", async () => {
+    const s = await fixture(1, "replayed");
+    const fork = sh(s.row.cwd, "rev-parse", "HEAD^").trim();
+    expect(fork).not.toBe(s.row.clone?.base?.sha);
+    expect(fork).not.toBe(s.base);
     const text = readFileSync(s.verified.reviewFile!, "utf8");
     expect(text).toContain("diff --git a/work b/work");
-    expect(text).not.toContain("foreign-a");
+    expect(text).not.toContain("diff --git a/foreign b/foreign");
+    expect(text).toContain(`Diff base: ${fork.slice(0, 12)} (merge-base with origin/main)`);
+    expect(s.verified.packet.verification).toMatchObject({ baseSha: s.base, diffBaseSha: fork, paths: ["shared", "work"] });
+
+    // This touches a path in the old, overly broad diff, but not in the packet.
+    sh(s.dir, "merge", "--ff-only", "origin/main");
+    writeFileSync(join(s.remote, "foreign"), "another upstream edit\n");
+    sh(s.remote, "commit", "-qam", "upstream edits foreign after verification");
+    const result = await runWith(s.h, packetLand(s.dir, { id: s.id, outcome: "committed" }));
+    expect(result.packet.state).toBe("committed");
+    expect(result.note).not.toMatch(/evidence stale:|no blind review recorded|alarm unavailable/);
+  });
+  it("labels the clone-base fallback when upstream shares no history", async () => {
+    const s = await fixture(201, "unrelated");
+    const cloneBase = s.row.clone!.base!.sha;
+    const text = readFileSync(s.verified.reviewFile!, "utf8");
+    expect(text).toContain(`Diff base: ${cloneBase.slice(0, 12)} (clone base; no merge-base with origin/main)`);
+    expect(s.verified.packet.verification).toMatchObject({ baseSha: s.base, diffBaseSha: cloneBase, paths: ["shared", "work"] });
+    const result = await runWith(s.h, packetLand(s.dir, { id: s.id, outcome: "committed" }));
+    expect(result.note).toContain("no blind review recorded");
+    expect(result.note).not.toContain("alarm unavailable");
   });
   it("keeps the brief in private owner state without adding files to the project Brain", async () => {
     const s = await fixture();
