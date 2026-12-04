@@ -127,9 +127,9 @@ export type ReviewLimits = { readonly total: number; readonly brief: number; rea
 export const REVIEW_END = "## End of review brief\n";
 const kib = (bytes: number) => `${Math.round(bytes / 1024)} KiB`;
 
-export function reviewBrief(input: { packet: string; briefPath?: string; brief?: string; report: string; diff: string }, limits: ReviewLimits = REVIEW_LIMITS): string {
+export function reviewBrief(input: { packet: string; briefPath?: string; brief?: string; report: string; diff: string; diffBase?: string }, limits: ReviewLimits = REVIEW_LIMITS): string {
   const text = `# Blind review: ${cappedSection(input.packet, 1024, "[cut]")}
-
+${input.diffBase ? `\nDiff base: ${cappedSection(input.diffBase, 1024, "[cut]")}\n` : ""}
 Read only this file and run nothing. It can be longer than one read: keep reading from where the last read stopped until you reach the line "## End of review brief". The report's checks describe what already ran. Number findings. Answer each question with either observed evidence naming a command, path or line, or "not checked".
 
 1. What did the change touch that no reported check covers?
