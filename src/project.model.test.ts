@@ -1,7 +1,9 @@
-import { getShortestPaths } from "xstate/graph";
+import { testPaths } from "@xstate/test";
 import { describe, expect, it } from "vitest";
 import { Effect, Exit } from "effect";
 import { transition } from "xstate";
+
+import { assertFullModelCoverage, stateSut } from "./model-test-support.ts";
 
 import { projectMachine, stepProject } from "./machines.ts";
 import type { ProjectEvent } from "./machines.ts";
@@ -17,22 +19,14 @@ const at = (value: S) => projectMachine.resolveState({ value });
 const next = (from: S, event: ProjectEvent) => transition(projectMachine, at(from), event)[0].value as S;
 
 describe("project machine model", () => {
-  it("reaches every declared state from setup through the graph", () => {
-    const reached = new Set(getShortestPaths(projectMachine, { events: EVENTS }).map(path => path.state.value));
-    expect([...reached].sort()).toEqual([...STATES].sort());
-  });
-
-  it("replays each shortest path and agrees with stepProject at every step", () => {
-    for (const path of getShortestPaths(projectMachine, { events: EVENTS })) {
-      let state: S = "setup";
-      for (const step of path.steps.filter(s => (s.event.type as string) !== "xstate.init")) {
-        const event = step.event as ProjectEvent;
-        const expected = next(state, event);
-        expect(Effect.runSync(stepProject("p1", state, event))).toBe(expected);
-        state = expected;
-      }
-      expect(state).toBe(path.state.value);
-    }
+  it("replays every reachable edge through the production wrapper", async () => {
+    const { coverage } = await testPaths(projectMachine, {
+      reachable: STATES,
+      pathGenerator: "edges",
+      cases: { ARCHIVE: [{ openLanes: 0 }] },
+      sut: stateSut("setup", (state: S, event: ProjectEvent) => Effect.runSync(stepProject("p1", state, event))),
+    });
+    assertFullModelCoverage(coverage, STATES);
   });
 
   it("archives only from reviewing and only when no lane is open", () => {

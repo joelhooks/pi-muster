@@ -1,7 +1,9 @@
-import { getShortestPaths } from "xstate/graph";
+import { testPaths } from "@xstate/test";
 import { describe, expect, it } from "vitest";
 import { Effect, Exit } from "effect";
 import { transition } from "xstate";
+
+import { assertFullModelCoverage } from "./model-test-support.ts";
 
 import { deskPhoneMachine, stepDeskPhone } from "./machines.ts";
 
@@ -16,22 +18,26 @@ const accepted = (from: S) => EVENTS.filter(event => at(from).can(event)).map(ev
 const ok = (from: S, event: E, to: S) => Exit.isSuccess(Effect.runSyncExit(stepDeskPhone(from, event, to)));
 
 describe("desk phone machine model", () => {
-  it("reaches every declared state from sending through the graph", () => {
-    const reached = new Set(getShortestPaths(deskPhoneMachine, { events: EVENTS }).map(path => path.state.value));
-    expect([...reached].sort()).toEqual([...STATES].sort());
-  });
-
-  it("replays each shortest path and stepDeskPhone accepts exactly the graph's moves", () => {
-    for (const path of getShortestPaths(deskPhoneMachine, { events: EVENTS })) {
-      let state: S = "sending";
-      for (const step of path.steps.filter(s => (s.event.type as string) !== "xstate.init")) {
-        const event = step.event as E;
-        const to = next(state, event);
-        expect(ok(state, event, to), `${state} + ${event.type}`).toBe(true);
-        state = to;
-      }
-      expect(state).toBe(path.state.value);
-    }
+  it("replays every reachable edge through the production wrapper", async () => {
+    const { coverage } = await testPaths(deskPhoneMachine, {
+      reachable: STATES,
+      pathGenerator: "edges",
+      sut: {
+        projectModel: snapshot => snapshot.value,
+        create() {
+          let state: S = "sending";
+          return {
+            send(event, { snapshot }) {
+              // stepDeskPhone validates a proposed persisted state; it does not return one.
+              Effect.runSync(stepDeskPhone(state, event, snapshot.value));
+              state = snapshot.value;
+            },
+            read: () => state,
+          };
+        },
+      },
+    });
+    assertFullModelCoverage(coverage, STATES);
   });
 
   it("persists intent before send: sending accepts only SENT, so no answer or resolve skips the send", () => {

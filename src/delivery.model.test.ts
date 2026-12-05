@@ -1,7 +1,9 @@
-import { getShortestPaths } from "xstate/graph";
+import { testPaths } from "@xstate/test";
 import { describe, expect, it } from "vitest";
 import { Effect, Exit } from "effect";
 import { transition } from "xstate";
+
+import { assertFullModelCoverage, stateSut } from "./model-test-support.ts";
 
 import { deliveryMachine, stepDelivery } from "./machines.ts";
 
@@ -15,22 +17,13 @@ const next = (from: S, event: E) => transition(deliveryMachine, at(from), event)
 const accepted = (from: S) => EVENTS.filter(event => at(from).can(event)).map(event => event.type);
 
 describe("delivery machine model", () => {
-  it("reaches every declared state from none through the graph", () => {
-    const reached = new Set(getShortestPaths(deliveryMachine, { events: EVENTS }).map(path => path.state.value));
-    expect([...reached].sort()).toEqual([...STATES].sort());
-  });
-
-  it("replays each shortest path and agrees with stepDelivery at every step", () => {
-    for (const path of getShortestPaths(deliveryMachine, { events: EVENTS })) {
-      let state: S = "none";
-      for (const step of path.steps.filter(s => (s.event.type as string) !== "xstate.init")) {
-        const event = step.event as E;
-        const expected = next(state, event);
-        expect(Effect.runSync(stepDelivery("l1", state, event.type))).toBe(expected);
-        state = expected;
-      }
-      expect(state).toBe(path.state.value);
-    }
+  it("replays every reachable edge through the production wrapper", async () => {
+    const { coverage } = await testPaths(deliveryMachine, {
+      reachable: STATES,
+      pathGenerator: "edges",
+      sut: stateSut("none", (state: S, event: E) => Effect.runSync(stepDelivery("l1", state, event.type))),
+    });
+    assertFullModelCoverage(coverage, STATES);
   });
 
   it("proves nothing without landing or waiving first: none accepts only landed and waived", () => {

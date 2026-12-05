@@ -1,7 +1,9 @@
-import { getShortestPaths } from "xstate/graph";
+import { testPaths } from "@xstate/test";
 import { describe, expect, it } from "vitest";
 import { Effect } from "effect";
 import { transition } from "xstate";
+
+import { assertFullModelCoverage, stateSut } from "./model-test-support.ts";
 
 import { laneMachine, stepLane } from "./machines.ts";
 import type { LaneEvent } from "./machines.ts";
@@ -22,24 +24,26 @@ const at = (value: S) => laneMachine.resolveState({ value });
 const next = (from: S, event: LaneEvent) => transition(laneMachine, at(from), event)[0].value as S;
 
 describe("lane machine model", () => {
-  it("reaches every declared state from proposed through the graph", () => {
-    const reached = new Set(getShortestPaths(laneMachine, { events: EVENTS }).map(path => path.state.value));
-    expect([...reached].sort()).toEqual([...STATES].sort());
-  });
-
-  it("replays each shortest path through stepLane and lands where the graph says", () => {
-    for (const path of getShortestPaths(laneMachine, { events: EVENTS })) {
-      let state: S = "proposed";
-      for (const step of path.steps.filter(s => (s.event.type as string) !== "xstate.init")) state = Effect.runSync(stepLane("l1", state, step.event as LaneEvent));
-      expect(state).toBe(path.state.value);
-    }
+  it("replays every reachable edge through the production wrapper", async () => {
+    const { coverage } = await testPaths(laneMachine, {
+      reachable: STATES,
+      pathGenerator: "edges",
+      cases: {
+        CLOSE: [{ liveAgents: 0, openPackets: 0 }, { liveAgents: 0, openPackets: 0, discard: true }],
+        OPEN_FAILED: [{ prior: "proposed" }, { prior: "draining" }, { prior: "closed" }],
+      },
+      sut: stateSut("proposed", (state: S, event: LaneEvent) => Effect.runSync(stepLane("l1", state, event))),
+    });
+    assertFullModelCoverage(coverage, STATES);
   });
 
   it("closes an open or draining lane only when no agent and no packet is live", () => {
     for (const state of ["open", "draining"] as const) {
       expect(next(state, EMPTY)).toBe("closed");
       for (const busy of [{ liveAgents: 1, openPackets: 0 }, { liveAgents: 0, openPackets: 1 }, { liveAgents: 2, openPackets: 3 }]) {
-        expect(at(state).can({ type: "CLOSE", ...busy, discard: true }), `${state} ${JSON.stringify(busy)}`).toBe(false);
+        const event = { type: "CLOSE", ...busy, discard: true } as const;
+        expect(at(state).can(event), `${state} ${JSON.stringify(busy)}`).toBe(false);
+        expect(Effect.runSync(Effect.flip(stepLane("l1", state, event)))).toMatchObject({ _tag: "IllegalTransition", from: state, event: "CLOSE" });
       }
     }
   });
