@@ -1,16 +1,23 @@
-import { getShortestPaths } from "xstate/graph";
+import { testPaths, propertyTest } from "@xstate/test";
+import { constant } from "fast-check";
 import { describe, expect, it } from "vitest";
 import { Effect } from "effect";
 import { transition } from "xstate";
 
+import { assertFullModelCoverage, stateSut } from "./model-test-support.ts";
+
 import { LIVE_STATES, PANE_GONE_STATES, PROCESS_STATES, agentMachine, stepAgent } from "./machines.ts";
 import type { AgentEvent } from "./machines.ts";
+
+const reportChain = ["reported", "verified", "landed"] as const;
+const reportingWorkers = ["running", "silent", "nudged", "restarted"] as const;
 
 const STATES = ["planned", "launching", "running", "silent", "nudged", "restarted", "reported", "verified", "landed", "interrupted", "crashed", "asleep", "restoring", "failed", "closed"] as const;
 type S = (typeof STATES)[number];
 
 const EVENTS: AgentEvent[] = [
   { type: "QUEUE_RESTORE" }, { type: "LAUNCH" }, { type: "STARTED" }, { type: "ADOPT" }, { type: "LAUNCH_FAILED" }, { type: "SILENT" },
+  { type: "REBIND" }, { type: "CLONE_TARGET_GONE" },
   { type: "NUDGE" }, { type: "RESTART" }, { type: "RESTARTED" }, { type: "ACTIVE" }, { type: "REPORT", paneLive: true }, { type: "VERIFY" },
   { type: "REWORK" }, { type: "LAND" }, { type: "PANE_GONE" }, { type: "CRASH" }, { type: "DRAINED" }, { type: "RESTORE" }, { type: "CLOSE" }, { type: "FAIL" },
 ];
@@ -18,28 +25,61 @@ const EVENTS: AgentEvent[] = [
 const at = (value: S) => agentMachine.resolveState({ value });
 const next = (from: S, event: AgentEvent) => transition(agentMachine, at(from), event)[0].value as S;
 const accepted = (from: S) => EVENTS.filter(event => at(from).can(event));
-const paths = () => getShortestPaths(agentMachine, { events: EVENTS });
 
 describe("agent machine model", () => {
-  it("reaches every declared state from planned through the graph", () => {
-    const reached = new Set(paths().map(path => path.state.value as S));
-    expect([...reached].sort()).toEqual([...STATES].sort());
+  it("replays every reachable edge through the production wrapper", async () => {
+    const { coverage } = await testPaths(agentMachine, {
+      reachable: STATES,
+      pathGenerator: "edges",
+      cases: { REPORT: [{ paneLive: true }, { paneLive: false }, {}] },
+      sut: stateSut("planned", (state: S, event: AgentEvent) => Effect.runSync(stepAgent("a1", state, event))),
+    });
+    assertFullModelCoverage(coverage, STATES);
   });
 
-  it("replays each shortest path through stepAgent and lands where the graph says", () => {
-    for (const path of paths()) {
-      let state: S = "planned";
-      for (const step of path.steps.filter(s => (s.event.type as string) !== "xstate.init")) state = Effect.runSync(stepAgent("a1", state, step.event as AgentEvent));
-      expect(state).toBe(path.state.value);
-    }
+  it("exercises REPORT before and after review with live, dead and unspecified panes", async () => {
+    await propertyTest(agentMachine, {
+      seed: 1205,
+      numRuns: 160,
+      maxCommands: 30,
+      events: {
+        LAUNCH: { generate: constant({}), when: ({ snapshot, event }) => snapshot.can(event) },
+        STARTED: { generate: constant({}), when: ({ snapshot, event }) => snapshot.can(event) },
+        VERIFY: { generate: constant({}), when: ({ snapshot, event }) => snapshot.can(event) },
+        LAND: { generate: constant({}), when: ({ snapshot, event }) => snapshot.can(event) },
+        // Do not filter REPORT through can(): a refused report must reach stepAgent too.
+        REPORT: [
+          { case: "live", generate: constant({ paneLive: true }) },
+          { case: "dead", generate: constant({ paneLive: false }) },
+          { case: "unspecified", generate: constant({}) },
+        ],
+      },
+      sut: stateSut("planned", (state: S, event: AgentEvent) => {
+        const result = stepAgent("a1", state, event);
+        if (event.type === "REPORT" && !reportingWorkers.some(worker => worker === state)
+          && !(event.paneLive === true && reportChain.some(reported => reported === state))) {
+          expect(Effect.runSync(Effect.flip(result))).toMatchObject({ _tag: "IllegalTransition", from: state, event: "REPORT" });
+          return state;
+        }
+        return Effect.runSync(result);
+      }),
+      invariant: ({ previousSnapshot, event, label }) => {
+        if (event?.type !== "REPORT") return;
+        const from = previousSnapshot?.value;
+        const pane = event.paneLive === true ? "live" : event.paneLive === false ? "dead" : "unspecified";
+        if (from === "running" || reportChain.some(reported => reported === from)) label(`${from}:${pane}`);
+      },
+      expectLabels: Object.fromEntries(["running", ...reportChain].flatMap(state =>
+        ["live", "dead", "unspecified"].map(pane => [`${state}:${pane}`, { minCount: 1 }]))),
+    });
   });
 
   it("guards REPORT on a live pane only where a report already happened, so a dead pane cannot re-report", () => {
-    for (const state of ["reported", "verified", "landed"] as const) {
+    for (const state of reportChain) {
       expect(at(state).can({ type: "REPORT", paneLive: false }), state).toBe(false);
       expect(at(state).can({ type: "REPORT" }), state).toBe(false);
     }
-    for (const state of ["running", "silent", "nudged", "restarted"] as const) expect(at(state).can({ type: "REPORT" }), state).toBe(true);
+    for (const state of reportingWorkers) expect(at(state).can({ type: "REPORT" }), state).toBe(true);
     for (const state of ["planned", "launching", "interrupted", "restoring", "failed", "closed"] as const) expect(at(state).can({ type: "REPORT", paneLive: true }), state).toBe(false);
   });
 
@@ -58,10 +98,12 @@ describe("agent machine model", () => {
     expect(at("closed").can({ type: "CLOSE" })).toBe(false);
   });
 
-  it("lets a closed agent leave only by QUEUE_RESTORE or RESTORE", () => {
-    expect(accepted("closed").map(event => event.type).sort()).toEqual(["QUEUE_RESTORE", "RESTORE"]);
+  it("limits departures from closed to restore, explicit rebind, or a missing clone target", () => {
+    expect(accepted("closed").map(event => event.type).sort()).toEqual(["CLONE_TARGET_GONE", "QUEUE_RESTORE", "REBIND", "RESTORE"]);
     expect(next("closed", { type: "QUEUE_RESTORE" })).toBe("launching");
     expect(next("closed", { type: "RESTORE" })).toBe("restoring");
+    expect(next("closed", { type: "REBIND" })).toBe("running");
+    expect(next("closed", { type: "CLONE_TARGET_GONE" })).toBe("failed");
   });
 
   it("cannot jump from planned or restoring straight to reported, verified or landed", () => {

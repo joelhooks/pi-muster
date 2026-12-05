@@ -84,7 +84,7 @@ export function renderActivity(groups: readonly InboxGroup[], activity: Activity
 
 // Lifecycle: hidden owns no clock; visible schedules one bucket boundary;
 // focus loss pauses it until input restores focus. No idle animation.
-const clockMachine = createMachine({
+export const clockMachine = createMachine({
   schemas: { events: { SHOW: types<void>(), HIDE: types<void>(), BLUR: types<void>(), FOCUS: types<void>() } },
   initial: "hidden", states: {
     hidden: { on: { SHOW: { target: "visible" } } },
