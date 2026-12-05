@@ -74,6 +74,18 @@ console.log(JSON.stringify(scanPiEnv((has, remoteRow) => {
  return !!binding && !!sessionId && JSON.parse(binding)?.sessionId === sessionId;
 })));`;
 
+/**
+ * A crashed row's Pi, wherever its pane went: a Pi process carrying the row's Muster identity (project dir and agent name),
+ * other than one in the panes named after the dir and name (the Pi being adopted). Rats Nest, 2026-12-04 (3n3v5til6bmlw):
+ * a foreign adopt over a crashed row needs its prior Pi proven gone, and a pane-less row has no pane id to probe by.
+ */
+export const PI_ROW_SCRIPT = `// muster row Pi probe
+const fs = require('node:fs'), path = require('node:path'), { execFileSync } = require('node:child_process');
+${PI_PROCESS_SCAN}
+const [dir, name, ...exceptPanes] = process.argv.slice(1);
+console.log(JSON.stringify(scanPiEnv(has => !!dir && !!name && has('MUSTER_PROJECT=' + dir) && has('MUSTER_AGENT=' + name) &&
+ !exceptPanes.some(id => id && has('HERDR_PANE_ID=' + id)))));`;
+
 export const PI_ATTEMPT_SCRIPT = `// muster Pi attempt process probe
 const fs = require('node:fs'), path = require('node:path'), { execFileSync } = require('node:child_process');
 ${PI_PROCESS_SCAN}

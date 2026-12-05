@@ -101,7 +101,8 @@ export const agentMachine = createMachine({
     verified: { on: { REPORT: reportWhilePaneLive, LAND: to("landed"), PANE_GONE: to("interrupted"), RESTARTED: to("running"), REWORK: to("running"), ...CLOSABLE } },
     landed: { on: { REPORT: reportWhilePaneLive, PANE_GONE: to("interrupted"), RESTARTED: to("running"), REWORK: to("running"), ...CLOSABLE } },
     interrupted: { on: { QUEUE_RESTORE: to("launching"), ADOPT: to("running"), LAUNCH: to("launching"), RESTORE: to("restoring"), ...CLOSABLE } },
-    crashed: { on: { QUEUE_RESTORE: to("launching"), RESTORE: to("restoring"), ...CLOSABLE } },
+    // ADOPT here is only the explicit foreign adopt, after its pane-gone and process-gone proof (Rats Nest, 2026-12-04, 3n3v5til6bmlw).
+    crashed: { on: { QUEUE_RESTORE: to("launching"), RESTORE: to("restoring"), ADOPT: to("running"), ...CLOSABLE } },
     asleep: { on: { QUEUE_RESTORE: to("launching"), RESTORE: to("restoring"), ADOPT: to("running"), PANE_GONE: to("interrupted"), ...CLOSABLE } },
     restoring: { on: { STARTED: to("running"), LAUNCH_FAILED: to("failed"), PANE_GONE: to("interrupted"), DRAINED: to("asleep") } },
     failed: { on: { QUEUE_RESTORE: to("launching"), LAUNCH: to("launching"), RESTORE: to("restoring"), ADOPT: to("running"), ...CLOSABLE } },

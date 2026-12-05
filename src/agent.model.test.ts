@@ -81,8 +81,9 @@ describe("agent machine model", () => {
     expect(at("reported").can({ type: "LAND" })).toBe(true);
   });
 
-  it("requires an explicit restore or close after a crash", () => {
-    expect(accepted("crashed").map(event => event.type).sort()).toEqual(["CLOSE", "QUEUE_RESTORE", "RESTORE"]);
+  // ADOPT is reached only by the explicit foreign adopt after its pane-gone and process-gone proof (Rats Nest, 2026-12-04).
+  it("requires an explicit restore, close or foreign adopt after a crash", () => {
+    expect(accepted("crashed").map(event => event.type).sort()).toEqual(["ADOPT", "CLOSE", "QUEUE_RESTORE", "RESTORE"]);
   });
 
   it("fails a launch only from launching or restoring", () => {

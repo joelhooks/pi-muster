@@ -1,4 +1,5 @@
-import { appendFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HerdrApiError } from "@joelhooks/pi-bellwether/herdr-client";
 import { Effect } from "effect";
@@ -355,6 +356,95 @@ it("refuses a foreign adopt before the catalog moves when the row's reader journ
   await expect(runWith(s.h, agentLaunch(s.dir, { action: "adopt", name: "worker", pane: s.pane.pane_id, session: next, reason: "x" })))
     .rejects.toThrow(`reader journal belongs to session ${s.row.sessionId}, not ${next}`);
   expect((await s.saved()).sessionId).toBe(s.row.sessionId);
+});
+
+// Rats Nest, 2026-12-04 (3n3v5til6bmlw): Magellan's pane closed with its Pi, the row could only become crashed, and crashed took no adopt.
+describe("foreign adopt over a crashed row", () => {
+  const NEXT = "01a1a9e6-e962-70d5-8a03-3e3106885c8b";
+  const crashed = async () => {
+    const s = await setup("crashed");
+    const file = join(s.h.root, `2026-11-05T00-00-00-000Z_${NEXT}.jsonl`);
+    writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: NEXT, timestamp: "2026-11-05T00:00:00.000Z", cwd: s.dir }) + "\n");
+    s.pane.agent_session = { source: "pi", agent: "pi", kind: "path", value: file };
+    const adopt = (session = NEXT) => runWith(s.h, agentLaunch(s.dir, { action: "adopt", name: "worker", pane: s.pane.pane_id, session, reason: "original-session recovery" }));
+    const unchanged = async () => expect(await s.saved()).toMatchObject({ state: "crashed", sessionId: s.row.sessionId, pane: null });
+    return { ...s, file, adopt, unchanged };
+  };
+  // A real process named pi with the row's environment: sh blocked in its builtin read. Not sleep (uutils' multicall
+  // sleep exits when invoked as pi) and not node (it renames its main thread).
+  const fakePi = async (root: string, env: Record<string, string>) => {
+    const bin = join(root, "bin");
+    mkdirSync(bin, { recursive: true });
+    if (!existsSync(join(bin, "pi"))) symlinkSync("/bin/sh", join(bin, "pi"));
+    const child = spawn(join(bin, "pi"), ["-c", "read line"], { env, stdio: ["pipe", "ignore", "ignore"] });
+    for (let i = 0; i < 100; i++) {
+      try { if (readFileSync(`/proc/${child.pid}/comm`, "utf8").trim() === "pi" && readFileSync(`/proc/${child.pid}/environ`, "utf8").includes("MUSTER_AGENT=")) return child; } catch { /* not yet */ }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    child.kill();
+    throw new Error("fake pi never became visible");
+  };
+
+  it("binds the new session when the old pane is gone and no Pi carries the row", async () => {
+    const s = await crashed();
+    await s.adopt();
+    const saved = await s.saved();
+    expect(saved).toMatchObject({ state: "running", sessionId: NEXT, sessionFile: s.file, pane: { paneId: s.pane.pane_id, terminalId: s.pane.terminal_id, openedByMuster: false } });
+    expect(saved.events?.at(-1)).toMatchObject({ type: "ADOPT_FOREIGN", detail: `${s.row.sessionId} -> ${NEXT}: original-session recovery` });
+    s.untouched();
+  });
+
+  it("refuses while the crashed row's old pane still exists", async () => {
+    const s = await crashed();
+    const old = s.h.herdr.addPane("w1", "new-tab", s.dir);
+    await s.patch({ pane: { paneId: old.pane_id, terminalId: old.terminal_id, tabId: old.tab_id, openedByMuster: true } });
+    await expect(s.adopt()).rejects.toThrow(`its pane ${old.pane_id} still exists`);
+    expect(await s.saved()).toMatchObject({ state: "crashed", sessionId: s.row.sessionId });
+  });
+
+  it("refuses when the pane is not a Pi on the named session", async () => {
+    const s = await crashed();
+    await expect(s.adopt("01a0ff19-0000-0000-0000-000000000000")).rejects.toThrow("is not a Pi whose live session is");
+    await s.unchanged();
+  });
+
+  it("refuses when another owner holds the row", async () => {
+    const s = await crashed();
+    await s.patch({ owner: "someone-else" });
+    await expect(s.adopt()).rejects.toThrow();
+    expect(await s.saved()).toMatchObject({ state: "crashed", owner: "someone-else", sessionId: s.row.sessionId });
+  });
+
+  it.each([
+    ["names another session", JSON.stringify({ session: "old-session" }), "belongs to session old-session"],
+    ["cannot be read", "{", "cannot be read"],
+  ])("refuses when the reader journal %s", async (_label, body, said) => {
+    const s = await crashed();
+    const project = await runWith(s.h, load(s.dir));
+    const journals = join(s.h.home, ".local/state/rat-king/pi/reader-journals");
+    mkdirSync(journals, { recursive: true });
+    writeFileSync(join(journals, `${project.slug}.worker.json`), body);
+    await expect(s.adopt()).rejects.toThrow(said);
+    await s.unchanged();
+  });
+
+  it.runIf(process.platform === "linux")("refuses while a Pi carrying the row's identity still runs outside the adopted pane", async () => {
+    const s = await crashed();
+    const prior = await fakePi(s.h.root, { MUSTER_PROJECT: s.dir, MUSTER_AGENT: "worker", HERDR_PANE_ID: "w1:gone" });
+    try {
+      await expect(s.adopt()).rejects.toThrow("prior Pi is still running outside");
+      await s.unchanged();
+    } finally { prior.kill(); }
+  });
+
+  it.runIf(process.platform === "linux")("accepts when the only Pi carrying the row's identity is the adopted pane's", async () => {
+    const s = await crashed();
+    const adopted = await fakePi(s.h.root, { MUSTER_PROJECT: s.dir, MUSTER_AGENT: "worker", HERDR_PANE_ID: s.pane.pane_id });
+    try {
+      await s.adopt();
+      expect(await s.saved()).toMatchObject({ state: "running", sessionId: NEXT });
+    } finally { adopted.kill(); }
+  });
 });
 
 it("refuses to adopt a foreign session over a live row from another terminal", async () => {

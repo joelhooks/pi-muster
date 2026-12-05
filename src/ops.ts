@@ -84,7 +84,7 @@ import { type LaunchMailResult, launchOwnerRatkingName, ratkingCliPath, sendLaun
 import { BOT_EMAIL, BOT_NAME, Comms, MusterEnv, Proc, git, must, type ProcShape } from "./runtime.ts";
 import { CACHE_TTL_MS, readSessionCost, sessionMtimeMs } from "./session-file.ts";
 import type { SessionCost } from "./session-file.ts";
-import { CRASH_FILES_SCRIPT, PI_ATTEMPT_SCRIPT, PI_PROCESS_SCAN, PI_PROCESS_SCRIPT, crashLogMatch, lastSessionEntry, localCrashFiles } from "./pane-crash.ts";
+import { CRASH_FILES_SCRIPT, PI_ATTEMPT_SCRIPT, PI_PROCESS_SCAN, PI_PROCESS_SCRIPT, PI_ROW_SCRIPT, crashLogMatch, lastSessionEntry, localCrashFiles } from "./pane-crash.ts";
 import { nudgeSwitchboards } from "./switchboard-ops.ts";
 import { deliverOwnerItem } from "./owner-queue.ts";
 import { probeOrder, reusableJudgment, watchdogHead, remoteWatchdogScript, artifactMtime, judgeProgress, previousJudgment, progressFlags, sessionProgress, watchdogFingerprint, watchdogLimits, watchdogTail, workingRow, type WatchdogJudge } from "./watchdog.ts";
@@ -4392,6 +4392,15 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
           const ownTerminal = row.pane !== null && pane.terminal_id === row.pane.terminalId;
           // Only a running row: a launching row's own terminal may still be mid-start, and an adopt there races the launcher's rebind (Tin-Tin).
           if (row.state === "launching" || (row.state === "running" && !ownTerminal)) return yield* input(`row ${row.name} is ${row.state}; adopt a foreign session only over a row that is not live, or in a running row's own terminal`);
+          // Rats Nest, 2026-12-04 (3n3v5til6bmlw): Magellan's pane closed with its Pi, so the row could only become crashed,
+          // and crashed took no adopt. A crashed row now takes this explicit adopt once its old pane is gone and no Pi
+          // carrying the row's identity runs outside the adopted pane; anything uncertain refuses before the catalog moves.
+          if (row.state === "crashed") {
+            if (row.pane && (yield* locatePane(row.pane))) return yield* input(`row ${row.name} is crashed but its pane ${row.pane.paneId} still exists; close or reconcile it before a foreign adopt`);
+            const prior = yield* must("node", ["-e", PI_ROW_SCRIPT, project.dir, row.name, pane.pane_id, `${pane.workspace_id}:${pane.pane_id}`], { cwd: "/", timeoutMs: 5_000 }).pipe(
+              Effect.flatMap(text => decodeJsonWith(decodePiProcessVerdict, text)), Effect.orElseSucceed(() => "unverified" as const));
+            if (prior !== "absent") return yield* input(`row ${row.name} is crashed but its prior Pi is ${prior === "live" ? "still running outside" : "not proven gone from"} pane ${pane.pane_id}; adopt refused before any catalog change`);
+          }
           const holder = adoptionHolder(project, row, pane);
           if (holder) return yield* input(`pane ${pane.pane_id} already bound to ${holder.name}`);
           const foreign = yield* adoptionSession(row, pane, params.session);
