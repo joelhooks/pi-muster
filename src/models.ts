@@ -27,6 +27,19 @@ function refuse(model: string, project?: string, role?: Role) {
   if (/sonnet/i.test(model) && !allowed(model, project, role)) throw new Error(`Sonnet is not used for ${role ?? "this"} rows${project ? ` in ${project}` : ""}: ${model} is refused. Joel's exceptions: workers may opt into claude-bridge/claude-sonnet-5-5 ("${ROLE_MODEL_EXCEPTIONS[0]?.ruling}", ${ROLE_MODEL_EXCEPTIONS[0]?.date}), and ${MODEL_EXCEPTIONS.map(e => `${e.project} may use ${e.model}`).join("; ")}. Next: model: "sol" or "opus", or role: "worker" with model: "claude-bridge/claude-sonnet-5-5".`);
 }
 
+/** Joel, 2026-12-06 22:46Z (Switchboard session 01a23c83): desk-class roles never run on GPT; workers and judges may. */
+export const GPT_DESK_RULING = { ruling: "move them, gpt cant be a desl only task workers", date: "2026-12-06" } as const;
+const DESK_CLASS: readonly Role[] = ["desk", "hawk", "boss"];
+export const isGptRoute = (model: string) => /^(openai-codex|cliproxy-codex|openai)\//i.test(model) || /(^|\/)gpt-/i.test(model);
+/** Harm: a desk, hawk or boss on GPT, which Joel ruled out. Workers and judges are unaffected. */
+export function deskModelRefusal(role: Role, model: string, aliases: Readonly<Record<string, string>> = DEFAULT_ALIASES): string | null {
+  const name = model.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, "");
+  const route = name.includes("/") ? name : aliases[name] ?? name;
+  return DESK_CLASS.includes(role) && isGptRoute(route)
+    ? `${role} rows cannot run on ${route}. Joel, ${GPT_DESK_RULING.date}: "${GPT_DESK_RULING.ruling}". GPT routes are for workers and judges. Next: the same call with model: "opus".`
+    : null;
+}
+
 /** Joel, 2026-11-09 19:31Z: "i think we wipl iltimately want desks on fable and workers on opus". A direction, not a
  * default flip ("ultimately"). An exact Fable route named in a role policy or a launch is asking for it; an alias,
  * a roster default substitution or a fallback route is not. */

@@ -93,7 +93,7 @@ import { CAPTURE_REFRESH_MARK, captureRefreshNote, nudgeKeys, nudgeNote, silence
 import { loadRoster } from "./roster.ts";
 import { launchDefaults } from "./fleet-steer.ts";
 import { retroJudgeModel } from "./retro-cadence.ts";
-import { checkRunnableModel, checkRestoreContext, resolveModel, modelOutputIssue } from "./models.ts";
+import { checkRunnableModel, checkRestoreContext, deskModelRefusal, modelAliases, resolveModel, modelOutputIssue } from "./models.ts";
 import { parseSessionModel, restoreProfile, SESSION_MODEL_READ_SCRIPT } from "./session-model.ts";
 import { readToolLoadout, TOOL_LOADOUT_READ_SCRIPT, toolLoadoutVerdict } from "./tool-loadout.ts";
 import { resolveSkills, skillIndex, withHiddenSkills } from "./skills.ts";
@@ -3573,6 +3573,8 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   }
   const notes = [...selected.notes];
   if (scoped) notes.push(`restart source proven by worker scope and pane binding: ${pane.pane_id}/${pane.terminal_id}`);
+  const deskRefusal = deskModelRefusal(old.role, selected.profile.model);
+  if (deskRefusal) return yield* input(deskRefusal);
   const modelNote = yield* checkRunnableModel(selected.profile.model, old.cwd, { tokens: selected.live.contextTokens });
   if (modelNote) notes.push(modelNote);
   if (machine && old.clone) {
@@ -4625,6 +4627,8 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       catch: (error) => input(String(error instanceof Error ? error.message : error)),
     });
     row = { ...row, profile: { ...row.profile, model: resolvedModel.model, thinking: params.thinking ?? resolvedModel.thinking ?? row.profile.thinking } };
+    const deskRefusal = deskModelRefusal(row.role, row.profile.model);
+    if (deskRefusal) return yield* input(deskRefusal);
     const modelNote = yield* checkRunnableModel(row.profile.model, row.cwd, params.action === "restore"
       ? { tokens: restoreTokens } : undefined);
     if (modelNote) skillNotes.push(modelNote);
@@ -7045,6 +7049,11 @@ export const projectUpdate = (dir: string, params: UpdateInput) =>
       try: () => effectivePolicy(roster, patch ? clearModels(mergePolicy(before.policy, patch), cleared) : before.policy, before.slug),
       catch: (error) => input(String(error instanceof Error ? error.message : error)),
     });
+    for (const role of ["desk", "hawk", "boss"] as const) {
+      const pinned = patch?.roles?.[role]?.model;
+      const refusal = pinned ? deskModelRefusal(role, pinned, modelAliases(roster)) : null;
+      if (refusal) return yield* input(`policy.roles.${role}.model: ${refusal.replace("the same call", "project_update")}`);
+    }
     // Tin-Tin, #44 review: a typo in a deny list guards nothing, so only saved machine names are accepted.
     const deny = patch?.machines?.deny ?? [];
     const saved = deny.length ? yield* savedMachines : null;

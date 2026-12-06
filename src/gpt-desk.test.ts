@@ -1,0 +1,34 @@
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { deskModelRefusal } from "./models.ts";
+import { projectOpen, projectUpdate } from "./ops.ts";
+import { failWith, harness, makeRepo, runWith } from "./test-support.ts";
+
+// Joel, 2026-12-06 22:46Z (Switchboard session 01a23c83): "move them, gpt cant be a desl only task workers".
+describe("desk-class roles never run on GPT", () => {
+  it.each(["desk", "hawk", "boss"] as const)("refuses a %s on every GPT route and alias, quoting Joel", role => {
+    for (const model of ["cliproxy-codex/gpt-6.2-sol", "openai-codex/gpt-6.1-sol", "cliproxy-codex/gpt-6-luna:high", "sol"]) {
+      const refusal = deskModelRefusal(role, model);
+      expect(refusal, model).toContain("\"move them, gpt cant be a desl only task workers\"");
+      expect(refusal, model).toContain("model: \"opus\"");
+    }
+    expect(deskModelRefusal(role, "claude-bridge/claude-opus-5-5")).toBeNull();
+    expect(deskModelRefusal(role, "opus")).toBeNull();
+  });
+
+  it.each(["worker", "judge"] as const)("leaves a %s free to use GPT", role => {
+    expect(deskModelRefusal(role, "cliproxy-codex/gpt-6.2-sol")).toBeNull();
+  });
+
+  it("project_update refuses a desk-class GPT pin and still accepts worker pins and clearing", async () => {
+    const h = harness();
+    const dir = makeRepo(join(h.root, "repo"));
+    await runWith(h, projectOpen({ dir, slug: "probe", outcome: "o", reviewTrigger: "weekly", nextAction: "n", space: "w1", ephemeral: true }));
+    const refused = await failWith(h, projectUpdate(dir, { policy: { roles: { desk: { model: "sol" } } } }));
+    expect(refused.message).toContain("policy.roles.desk.model");
+    expect(refused.message).toContain("gpt cant be a desl only task workers");
+    expect(refused.message).toContain("project_update with model: \"opus\"");
+    await runWith(h, projectUpdate(dir, { policy: { roles: { worker: { model: "sol" } } } }));
+    await runWith(h, projectUpdate(dir, { policy: { roles: { desk: { model: null } } } }));
+  });
+});

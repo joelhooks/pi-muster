@@ -23,7 +23,7 @@ beforeEach(() => {
   vi.stubEnv("MUSTER_FLEET_COMPUTE", "off");
   const run = liveProc.run;
   vi.spyOn(liveProc, "run").mockImplementation((command, args, options) => command === "pi"
-    ? Effect.succeed({ code: 0, stdout: "provider model context max-out thinking images\nopenai-codex gpt-6.1-sol 272K 128K yes yes\n", stderr: "" })
+    ? Effect.succeed({ code: 0, stdout: "provider model context max-out thinking images\nopenai-codex gpt-6.1-sol 272K 128K yes yes\nclaude-bridge claude-opus-5-5 1M 128K yes yes\n", stderr: "" })
     : run(command, args, options));
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
@@ -167,7 +167,7 @@ it("launch into an open lane whose root pane is gone reopens it instead of refus
   const { h, dir } = await setup();
   const lane = (await runWith(h, load(dir))).lanes.find(lane => lane.slug === "work")!;
   h.herdr.panes.delete(lane.root!.paneId); h.herdr.tabs.delete(lane.tabId!);
-  const result = await runWith(h, agentLaunchForeground(dir, { action: "launch", name: "boss", role: "boss", lane: "work", label: "boss", cwd: dir, model: "sol", prompt: "start" }));
+  const result = await runWith(h, agentLaunchForeground(dir, { action: "launch", name: "boss", role: "boss", lane: "work", label: "boss", cwd: dir, model: "opus", prompt: "start" }));
   const reopened = (await runWith(h, load(dir))).lanes.find(lane => lane.slug === "work")!;
   expect(reopened.tabId).not.toBe(lane.tabId);
   expect(result.row.pane?.tabId).toBe(reopened.tabId);

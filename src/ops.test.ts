@@ -2358,8 +2358,9 @@ describe("roster", () => {
     await runWith(h, laneOpen(dir, { slug: "probe", label: "🧪 probe", goal: "g" }));
     const boss = await runWith(h, agentLaunch(dir, { action: "launch", name: "boss", role: "boss", lane: "probe", label: "🧭 boss", cwd: dir }));
     expect(boss.row.profile).toMatchObject({ model: "claude-bridge/claude-opus-5-5", compactAt: 400000 });
-    const auditor = await runWith(h, agentLaunch(dir, { action: "launch", name: "auditor", role: "boss", lane: "probe", label: "🔎 audit", cwd: dir, slot: "split", model: "openai-codex/gpt-6.1-sol" }));
-    expect(auditor.row.profile).toMatchObject({ model: "openai-codex/gpt-6.1-sol", thinking: "high", compactAt: 200000 });
+    // Joel, 2026-12-06: "move them, gpt cant be a desl only task workers". A GPT alternate no longer launches a boss.
+    const auditor = await failWith(h, agentLaunch(dir, { action: "launch", name: "auditor", role: "boss", lane: "probe", label: "🔎 audit", cwd: dir, slot: "split", model: "openai-codex/gpt-6.1-sol" }));
+    expect(auditor.message).toContain("gpt cant be a desl only task workers");
     const worker = await runWith(h, agentLaunch(dir, { action: "launch", name: "w", role: "worker", lane: "probe", label: "🔨 w", cwd: dir }));
     expect(worker.row.profile).toMatchObject({ model: "openai-codex/gpt-6-luna", compactAt: 200000, noSkills: true });
 
