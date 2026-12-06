@@ -615,6 +615,29 @@ describe("restart by fork", () => {
     expect(readFileSync(result.argv[result.argv.indexOf("--fork") + 1]!, "utf8")).toContain(foreign);
   });
 
+  // Switchboard, 2026-12-06 (3n3zwaps4ezgr): the cliproxy desk ran on GPT with no row, so nothing could move it.
+  it("adopts a live Pi that has no row, then restart forks it with the row's environment", async () => {
+    const s = await setup();
+    const old = s.launch.row;
+    const foreign = "01a0fd6c-339f-7500-ba2c-6f3d2efd1e00";
+    const file = join(dirname(old.sessionFile!), `2026-10-02T16-22-01-887Z_${foreign}.jsonl`);
+    writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: foreign, timestamp: "2026-10-02T16:22:01.887Z", cwd: s.dir }) + "\n");
+    s.host.panes.get(old.pane!.paneId)!.agent_session!.value = file;
+    await s.run(mutate(s.dir, p => Effect.succeed([{ ...p, agents: [] }, undefined] as const)));
+    const pane = old.pane!.paneId;
+    await expect(s.run(agentLaunch(s.dir, { action: "adopt", name: "desk", pane, session: foreign }))).rejects.toThrow("needs a reason");
+    await expect(s.run(agentLaunch(s.dir, { action: "adopt", name: "desk", pane, session: foreign, reason: "r" }))).rejects.toThrow("supply role and lane");
+    await expect(s.run(agentLaunch(s.dir, { action: "adopt", name: "desk", pane, session: "01a0fd6c-0000-7000-8000-000000000000", role: "desk", lane: old.lane, reason: "r" }))).rejects.toThrow("is not a Pi whose live session");
+    expect((await s.run(load(s.dir))).agents).toEqual([]);
+    const adopted = await s.run(agentLaunch(s.dir, { action: "adopt", name: "desk", pane, session: foreign, role: "desk", lane: old.lane, reason: "Switchboard: move it off GPT" }));
+    expect(adopted.row).toMatchObject({ name: "desk", role: "desk", state: "running", sessionId: foreign, sessionFile: file, owner: s.h.sessionId, profile: { model: "claude-bridge/claude-opus-5-5" } });
+    expect(adopted.row.events?.[0]?.detail).toContain("Switchboard: move it off GPT");
+    await expect(s.run(agentLaunch(s.dir, { action: "adopt", name: "desk2", pane, session: foreign, role: "desk", lane: old.lane, reason: "r" }))).rejects.toThrow("already row desk's");
+    const result = await s.run(agentLaunch(s.dir, { action: "restart", name: "desk" }));
+    expect(result.row.parentSessionFile).toBe(file);
+    expect(readFileSync(result.argv[result.argv.indexOf("--fork") + 1]!, "utf8")).toContain(foreign);
+  });
+
   it("restart forks the actual Herdr journal when its path changed", async () => {
     const s = await setup();
     const liveFile = join(dirname(s.launch.row.sessionFile!), `moved_${s.launch.row.sessionId}.jsonl`);

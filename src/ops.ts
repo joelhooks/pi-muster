@@ -1275,6 +1275,47 @@ const readoptRow = (dir: string, row: AgentRow, pane: PaneInfo, session: { sessi
   return adopted;
 });
 
+/**
+ * Switchboard, 2026-12-06 (3n3zwaps4ezgr): the cliproxy desk ran in the project's space with no catalog row, so Joel's
+ * "move them, gpt cant be a desl only task workers" could not reach it: adopt bound only existing rows. A rowless live
+ * Pi now becomes a row through the same foreign-session proof, then restart moves it. Local only; every check runs
+ * before the catalog moves.
+ */
+const adoptRowless = (dir: string, project: Project, params: AgentLaunchInput) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const reason = params.reason?.trim();
+  if (!reason) return yield* input("adopt of a Pi with no row needs a reason; it is recorded on the new row");
+  if (!params.role || !params.lane) return yield* input(`no agent row named ${params.name}; to adopt a Pi with no row, supply role and lane with pane, session and reason`);
+  if ((params.machine ?? "local") !== "local") return yield* input("adopting a Pi with no row is local only");
+  const lane = project.lanes.find(lane => lane.slug === params.lane);
+  if (!lane || lane.state !== "open") return yield* input(`lane ${params.lane} is not open in ${project.slug}`);
+  const other = project.agents.find(agent => agent.state !== "closed" && agent.sessionId === params.session);
+  if (other) return yield* input(`session ${params.session} is already row ${other.name}'s`);
+  const pane = (project.spaceId ? yield* paneList(project.spaceId) : []).find(pane => pane.pane_id === params.pane);
+  if (!pane) return yield* input("adopt needs a pane in the project's workspace");
+  const { roster } = yield* loadRoster;
+  const choice = yield* launchDefaults({ home: env.home, now: env.now().getTime(), action: "launch", roster, policy: project.policy, role: params.role, model: params.model, slug: project.slug });
+  const resolved = yield* decodeWith(() => resolveModel(params.model ?? choice.defaults.model, roster, project.slug, params.role), null);
+  const profile = profileFor(params.role, { label: params.label ?? pane.label ?? params.name, model: resolved.model, thinking: params.thinking ?? resolved.thinking ?? choice.defaults.thinking }, choice.defaults);
+  const candidate: AgentRow = { machine: "local", ...launchOwnerName(env.home, dir, env.sessionId, yield* liveSelfName), name: params.name, role: params.role, side: null, lane: lane.slug,
+    cwd: pane.cwd ?? lane.repo ?? project.dir, clone: null, profile, sessionId: params.session!, sessionFile: null, parentSessionFile: null, pane: null, owner: env.sessionId,
+    brief: null, state: "interrupted", delivery: "none", restarts: 0, restore: null, createdAt: iso(env), updatedAt: iso(env) };
+  const holder = adoptionHolder(project, candidate, pane);
+  if (holder) return yield* input(`pane ${pane.pane_id} already bound to ${holder.name}`);
+  const foreign = yield* adoptionSession(candidate, pane, params.session);
+  if (!foreign) return yield* input(`adopt refused: pane ${pane.pane_id} is not a Pi whose live session is ${params.session}`);
+  yield* guardForeignReader(project, candidate, foreign.sessionId);
+  const row = yield* mutate(dir, current => Effect.gen(function* () {
+    if (current.agents.some(row => row.name === params.name)) return yield* input(`row ${params.name} appeared during adoption; retry`);
+    if (current.agents.some(row => row.state !== "closed" && row.sessionId === foreign.sessionId)) return yield* input(`session ${foreign.sessionId} was bound during adoption; retry`);
+    const next: AgentRow = { ...candidate, ...foreign, pane: adoptionBinding(candidate, pane), state: yield* stepAgent(params.name, candidate.state, { type: "ADOPT" }),
+      events: [{ type: "ADOPT_FOREIGN", at: iso(env), detail: `no row -> ${foreign.sessionId}: ${reason}` }] };
+    return [withRow(current, next), next] as const;
+  }));
+  return { row, argv: [] as string[], readiness: "not checked (catalog adoption)", proof: null, sessionIdMatched: true, notes: [`adopted rowless session ${foreign.sessionId} in ${pane.pane_id} as new row ${row.name} (${row.role}, lane ${row.lane}): ${reason}`,
+    `that Pi still runs with its own environment and Rat King name; run agent_launch action:"restart" name:"${row.name}" to fork it into a pane with this row's Muster environment and the name ${project.slug}/${row.name}`] };
+});
+
 /** Search only the project's space (remote launches use its label on that machine). */
 const readoptionPanes = (project: Project, row: AgentRow) => Effect.gen(function* () {
   if (row.machine === "local") return project.spaceId ? yield* paneList(project.spaceId) : [];
@@ -4348,6 +4389,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
         if (machine !== "local") return yield* input("remote side-desk adoption is not supported");
         return yield* adoptSideDesk(dir, project, params);
       }
+      if (!project.agents.some(row => row.name === name) && params.session !== undefined && params.pane) return yield* adoptRowless(dir, project, params);
       const row = yield* findRow(project, name);
       const closedVerdict: OwnerVerdict | undefined = row.state === "closed" && row.owner !== env.sessionId ? yield* closedOwnerVerdict(project, row).pipe(Effect.orElseSucceed(() => ({ dead: false, why: "the Rat King lookup failed" }))) : undefined;
       if (closedVerdict?.dead) {
