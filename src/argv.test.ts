@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { FORBIDDEN_FLAGS, buildArgv, compactAlarm, mintSessionId, profileFor, sessionDirFor, sessionIdFromFile, shellPrelude, slimProblem } from "./argv.ts";
+import { FORBIDDEN_FLAGS, buildArgv, compactAlarm, mintSessionId, profileFor, sessionDirFor, sessionIdFromFile, shellPrelude, slimProblem, slimWatchNote } from "./argv.ts";
 import { roleDefaults } from "./domain.ts";
 
 const profile = profileFor("worker", {
@@ -122,4 +122,17 @@ it("passes --compact-at as requested and names a Claude row above 400k as an ala
   expect(at("claude-bridge/claude-opus-5-5", 300_000)).toBe("300000");
   expect(at("claude-bridge/claude-opus-5-5", null)).toBe("off");
   expect(at("openai-codex/gpt-6.1-sol", 450_000)).toBe("450000");
+});
+
+describe("slim rows and durable watch tools", () => {
+  const herdr = "/h/.pi/agent/extensions/herdr-agent-state.ts";
+  const until = "/h/.pi/agent/git/github.com/joelhooks/pi-until";
+  it("notes a slim row with pi-until but no peons extension", () => {
+    expect(slimWatchNote({ slim: true, extensions: [herdr, until] })).toContain("watch_arm");
+  });
+  it("is quiet when the peons extension is listed, pi-until is absent, or the row is not slim", () => {
+    expect(slimWatchNote({ slim: true, extensions: [herdr, until, "/h/Code/joelhooks/peons/extensions/pi/index.ts"] })).toBeNull();
+    expect(slimWatchNote({ slim: true, extensions: [herdr] })).toBeNull();
+    expect(slimWatchNote({ extensions: [until] })).toBeNull();
+  });
 });

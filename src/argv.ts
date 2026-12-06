@@ -102,6 +102,16 @@ export function slimProblem(profile: Pick<LaunchProfile, "slim" | "extensions">)
     : null;
 }
 
+/**
+ * Zug, 2026-12-06: a slim row loads only its listed extensions, so one with pi-until but not the peons extension has
+ * session watches and no durable watch_arm, and every standing watch died with it. A note, not a refusal.
+ */
+export function slimWatchNote(profile: Pick<LaunchProfile, "slim" | "extensions">): string | null {
+  return profile.slim && profile.extensions.some(path => /pi-until/.test(path)) && !profile.extensions.some(path => /\/peons\/extensions\/pi(\/|$)/.test(path))
+    ? "slim row loads pi-until but not the peons extension (peons/extensions/pi/index.ts), so it has no watch_arm, watch_list or watch_status and every watch it arms dies with its session; add that path to extensions"
+    : null;
+}
+
 export function profileFor(role: Role, input: ProfileInput, d: RoleDefaults = ROLE_DEFAULTS[role]): LaunchProfile {
   const noSkills = input.noSkills ?? d.noSkills;
   const requested = [...(d.skills ?? []), ...(input.skills ?? [])];

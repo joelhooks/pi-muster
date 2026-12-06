@@ -28,6 +28,7 @@ import {
   shellPrelude,
   shellQuote,
   slimProblem,
+  slimWatchNote,
 } from "./argv.ts";
 import type { LaunchKind, ProfileInput } from "./argv.ts";
 import { appendDesk, deskRecord, queuePath, readDesk } from "./desk.ts";
@@ -3602,6 +3603,8 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
     row = { ...row, events: [...(old.events ?? []), { type: "TAKEOVER", at: iso(env), detail }] };
   }
   const profile = extensionsFor(launchProject, row);
+  const watchToolNote = slimWatchNote(row.profile);
+  if (watchToolNote) notes.push(watchToolNote);
   // provisional → proven → rebound → activated. Failed provisional forks never
   // acquire the identity lease. Network work is submitted only after activation.
   const environment: Record<string, string> = { ...agentEnv(project, row), ...(machine?.env ?? {}), ...(machine ? { MUSTER_MACHINE: old.machine, MUSTER_PROJECT_SLUG: project.slug, ...remoteCommsEnvironment(project, machine), MUSTER_REMOTE_ROW: JSON.stringify(row) } : wrap.length ? localScopeEnv(project, row) : {}) };
@@ -3671,13 +3674,15 @@ try {
   // A distilled child's stubs resolve through the distiller's session_ref, so its successor and every later restart load it.
   const forkProfile = withDistillExtensions(profile, distilled.extensions);
   row = { ...row, profile: withDistillExtensions(row.profile, distilled.extensions) };
-  // pi-until persists live watches only when Pi quits or reloads, so a fork cannot carry them. Name them instead.
+  // pi-until hands the parent's watches to the session named by PI_UNTIL_SUCCESSOR_ID when the old Pi quits (Zug,
+  // 2026-12-06: all six of switchboard/ea's resumed, and a "re-arm" notice doubled every one). Name them so the
+  // successor can check until list, and re-arm only what neither runs nor waits there.
   const watchLines = remote
     ? yield* must("node", ["-e", UNTIL_LINES_SCRIPT, forkSource], { cwd: old.cwd, timeoutMs: 10_000 }).pipe(Effect.catch(() => Effect.succeed("")))
     : yield* Effect.sync(() => [untilJournalText(forkSource), untilFinishedLines(readOrEmpty(untilTelemetryPath(env.home)))].join("\n"));
   const watches = openUntilWatches(watchLines);
-  if (watches.length) notes.push(`pi-until watches not carried into the fork (re-arm in the successor): ${watches.join("; ")}`);
-  const prompt = sleeping ? "Muster restarted this desk in sleep mode. Acknowledge in one line and wait for Rat King mail. Do not start watches or launch work just to acknowledge this restart." : `You continue ${old.name} after a restart onto ${sha}. Re-read your brief${old.brief ? ` at ${old.brief}` : " (none recorded)"} and owner inbox before continuing. Do not mutate the catalog or launch work until your row points at your new session; the old owner is committing the handover.${watches.length ? ` Your parent session's pi-until watches did not carry across this fork; re-arm the ones still needed: ${watches.join("; ")}.` : ""}`;
+  if (watches.length) notes.push(`pi-until watches hand off to the successor when the old Pi quits; the successor checks until list and re-arms only ids it neither runs nor shows as handoff-pending: ${watches.join("; ")}`);
+  const prompt = sleeping ? "Muster restarted this desk in sleep mode. Acknowledge in one line and wait for Rat King mail. Do not start watches or launch work just to acknowledge this restart." : `You continue ${old.name} after a restart onto ${sha}. Re-read your brief${old.brief ? ` at ${old.brief}` : " (none recorded)"} and owner inbox before continuing. Do not mutate the catalog or launch work until your row points at your new session; the old owner is committing the handover.${watches.length ? ` Your parent session's pi-until watches hand off to this session when the old Pi quits. Run until action=list first, and do not re-arm any id it shows as active or handoff-pending; re-arm only those still needed that it shows neither way: ${watches.join("; ")}.` : ""}`;
   const inherited = yield* inheritedStartEntries(forkSource);
   const gate = join(launchDir, `restart-${row.sessionId}.ready`);
   environment.MUSTER_RESTART_GATE = gate;
@@ -4482,6 +4487,8 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       const restoredProfile = selected.profile;
       const slimRefusal = slimProblem(restoredProfile);
       if (slimRefusal) return yield* input(slimRefusal);
+      const restoredWatchNote = slimWatchNote(restoredProfile);
+      if (restoredWatchNote) skillNotes.push(restoredWatchNote);
       skillNotes.push(...selected.notes);
       restoreTokens = selected.live.contextTokens;
       const restoredSkills = yield* Effect.tryPromise({
@@ -4575,6 +4582,8 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       }, workerChoice.defaults);
       const slimRefusal = slimProblem(requestedProfile);
       if (slimRefusal) return yield* input(slimRefusal);
+      const requestedWatchNote = slimWatchNote(requestedProfile);
+      if (requestedWatchNote) skillNotes.push(requestedWatchNote);
       const resolved = requestedProfile.skills.length > 0
         ? yield* Effect.tryPromise({
           try: async () => resolveSkills({ skills: requestedProfile.skills, index: requestedProfile.skills.some(skill => !isAbsolute(skill)) ? await skillIndex({ cwd }) : [] }),

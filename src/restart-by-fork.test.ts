@@ -1035,10 +1035,13 @@ fs.fsyncSync = fd => {
     writeFileSync(telemetry, [JSON.stringify({ event: "started", id: "can4", sessionId: "desk-older" }), JSON.stringify({ event: "finished", id: "can4", status: "cancelled", sessionId: "desk-older" })].join("\n") + "\n");
     const result = await s.run(agentLaunch(s.dir, { action: "restart", name: old.name }));
     const receipt = result.notes.join("\n");
-    expect(receipt).toContain("pi-until watches not carried into the fork");
+    expect(receipt).toContain("pi-until watches hand off to the successor when the old Pi quits");
+    expect(receipt).not.toContain("not carried");
     expect(receipt).toContain('cad1 "owner pass" (recurring, every 600 s; project_status act)');
     expect(receipt).not.toContain("gate2"); expect(receipt).not.toContain("old3"); expect(receipt).not.toContain("can4");
-    expect(s.host.initialPrompts.at(-1)).toContain("re-arm the ones still needed: cad1");
+    expect(s.host.initialPrompts.at(-1)).toContain("Run until action=list first");
+    expect(s.host.initialPrompts.at(-1)).toContain("handoff-pending; re-arm only those still needed that it shows neither way: cad1");
+    expect(s.host.initialPrompts.at(-1)).not.toContain("did not carry");
   });
 
   // rats-nest-desk, 2026-10-14: a fork copies ancestors' entries, so a restart listed 12 watches for 2 live.
