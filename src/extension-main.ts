@@ -544,6 +544,7 @@ export default function muster(host: ExtensionAPI) {
     promptSnippet: "project_open: set up or adopt a Muster project space",
     promptGuidelines: [
       "After project_open returns a cadence call, arm it with until action=repeat using exactly those arguments. Muster owns no clock.",
+      "A watch that must outlive this Pi goes to host_watch or watch_arm where the session has them; pi-until is for waits inside this session.",
     ],
     parameters: Type.Object({
       project: ProjectParam,

@@ -101,6 +101,6 @@ Read [done means live and proven](references/done.md) when finishing delivery. M
 
 ## Clocks and cost
 
-Pi-until owns every clock. A pass more than an hour apart finds the prompt cache cold and rebuilds the prefix: a cost to weigh, not a wall, and sometimes cheaper than polling. An empty pass ends in one line. The desk may write and diagnose directly; delegate only when the critical path or a named risk warrants it.
+Muster owns no clock. A watch that must outlive this Pi (a gate, a deploy, a sale time, a host or HTTP check) goes to `host_watch` or `watch_arm` where the session has them; pi-until is for waits inside this session. The owner-pass cadence `project_open` returns stays a pi-until repeat: it is this session's own work, and a restart hands it to the successor. A pass more than an hour apart finds the prompt cache cold and rebuilds the prefix: a cost to weigh, not a wall, and sometimes cheaper than polling. An empty pass ends in one line. The desk may write and diagnose directly; delegate only when the critical path or a named risk warrants it.
 
 Read [remote lanes](references/remote-lanes.md) for worker panes on a saved machine. The desk and landings stay on the owner machine. Read [gotchas](references/gotchas.md) when a lane stalls, a bridge lane misbehaves, or restoration surprises you.
