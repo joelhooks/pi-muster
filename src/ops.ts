@@ -5868,10 +5868,17 @@ const riftMerge = (project: Project, packet: Packet, params: PacketLandInput, ta
           return yield* new GuardFailed({ guard: "gate-tree", message: `private index tree ${currentTree} differs from gated tree ${receipt.tree}; merge aborted before commit` });
         }
       }
+      // Harm (pennywise, 2026-12-06): a source repo's pre-commit hook re-ran its whole suite, outlived the 120 s
+      // proc default, and aborted three gated landings. The hooked commit gets the gate's budget.
       yield* must("git", ["commit", "--no-edit", "-m", message], {
-        cwd: source,
+        cwd: source, timeoutMs: gateTimeoutMs(project),
         env: { ...indexEnv, GIT_COMMITTER_NAME: BOT_NAME, GIT_COMMITTER_EMAIL: BOT_EMAIL, GIT_AUTHOR_NAME: BOT_NAME, GIT_AUTHOR_EMAIL: BOT_EMAIL },
-      }).pipe(Effect.tapError(abort));
+      }).pipe(
+        Effect.tapError(abort),
+        Effect.mapError(error => error._tag === "ProcError" && error.code === null && /^timed out after/.test(error.message)
+          ? new GuardFailed({ guard: "commit-timeout", message: `merge commit ran past ${gateTimeoutMs(project) / 60_000} minutes, most likely a pre-commit hook in the source repo still running; the merge was aborted and nothing was landed. Raise it with project_update policy: { gateTimeoutMin: N } and packet_land again.` })
+          : error),
+      );
       if (receipt) {
         const committedTree = (yield* git(source, "rev-parse", "HEAD^{tree}")).trim();
         if (committedTree !== receipt.tree) return yield* new GuardFailed({ guard: "gate-tree", message: `committed HEAD tree ${committedTree} differs from gated tree ${receipt.tree}; commit left intact for owner (receipt: ${gateEvidence?.receipt})` });
