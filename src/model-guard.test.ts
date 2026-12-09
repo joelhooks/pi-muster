@@ -225,3 +225,21 @@ it.each(["reported", "verified", "landed", "closed"] as const)("keeps %s work fi
   expect(result.board).not.toContain("FAILED (model error:");
   expect((await runWith(h, load(dir))).agents[0]?.state).toBe(state);
 });
+// Castor (switchboard/pi-ultra), 2026-12-09: Google's Ultra plan runs only from the official Pi, so a council seat's
+// env.PATH names that side-by-side binary. The model check must ask that binary, not the host pi.
+it("lists models with the launch's own PATH, so a row on another Pi binary is checked against it", async () => {
+  const { h, dir } = await setup();
+  const run = vi.mocked(liveProc.run).getMockImplementation()!;
+  const ultraBin = "/opt/pi-ultra/bin";
+  vi.mocked(liveProc.run).mockImplementation((command, args, options) => command === "pi"
+    ? Effect.succeed({ code: 0, stderr: "", stdout: options.env?.PATH?.startsWith(ultraBin)
+      ? "provider          model            context  max-out  thinking  images\ngoogle-ai-ultra   gemini-4-ultra   1M       64K      yes       yes\n"
+      : table })
+    : run(command, args, options));
+  const path = `${ultraBin}:${process.env.PATH ?? ""}`;
+  await runWith(h, agentLaunch(dir, { action: "launch", name: "seat", role: "worker", lane: "probe", label: "seat", cwd: dir, prompt: "start", model: "google-ai-ultra/gemini-4-ultra", env: { PATH: path } }));
+  const calls = vi.mocked(liveProc.run).mock.calls.filter(([command]) => command === "pi");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]![2].env?.PATH).toBe(path);
+  expect((await failWith(h, agentLaunch(dir, { action: "launch", name: "host", role: "worker", lane: "probe", label: "host", cwd: dir, prompt: "start", model: "google-ai-ultra/gemini-4-ultra" }))).message).toContain("has no auth here");
+});

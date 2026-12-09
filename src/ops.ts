@@ -3620,7 +3620,7 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   if (scoped) notes.push(`restart source proven by worker scope and pane binding: ${pane.pane_id}/${pane.terminal_id}`);
   const deskRefusal = deskModelRefusal(old.role, selected.profile.model);
   if (deskRefusal) return yield* input(deskRefusal);
-  const modelNote = yield* checkRunnableModel(selected.profile.model, old.cwd, { tokens: selected.live.contextTokens });
+  const modelNote = yield* checkRunnableModel(selected.profile.model, old.cwd, { tokens: selected.live.contextTokens }, { ...selected.profile.policy?.env, ...selected.profile.env });
   if (modelNote) notes.push(modelNote);
   if (machine && old.clone) {
     const source = mapPath(old.clone.source, machine);
@@ -4684,7 +4684,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     const deskRefusal = deskModelRefusal(row.role, row.profile.model);
     if (deskRefusal) return yield* input(deskRefusal);
     const modelNote = yield* checkRunnableModel(row.profile.model, row.cwd, params.action === "restore"
-      ? { tokens: restoreTokens } : undefined);
+      ? { tokens: restoreTokens } : undefined, { ...row.profile.policy?.env, ...row.profile.env });
     if (modelNote) skillNotes.push(modelNote);
     const launchProfile = extensionsFor(project, row);
     const piReceiptId = randomUUID();

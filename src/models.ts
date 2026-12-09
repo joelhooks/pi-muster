@@ -108,9 +108,10 @@ export function restoreContextNote(model: string, tokens: number | null, windows
   return tokens > window * 0.8 ? `restore context ${tokens} tokens / ${model} window ${window} (${Math.round(tokens / window * 100)}%); warning: above 80%; ${suggestion}` : null;
 }
 
-const listRunnableModels = (cwd: string) => Effect.gen(function* () {
+/** Lists models with the launch's own env, so a row whose PATH names another Pi binary is checked against that binary. */
+const listRunnableModels = (cwd: string, env?: Readonly<Record<string, string>>) => Effect.gen(function* () {
   const proc = yield* Proc;
-  return yield* proc.run("pi", ["--list-models"], { cwd, timeoutMs: 20_000 }).pipe(
+  return yield* proc.run("pi", ["--list-models"], { cwd, timeoutMs: 20_000, ...(env && Object.keys(env).length ? { env } : {}) }).pipe(
     Effect.map((result) => result.code === 0
       ? { models: parseRunnableModels(result.stdout), windows: parseModelWindows(result.stdout), reason: "empty or unrecognized model list" }
       : { models: [] as string[], windows: new Map<string, number>(), reason: result.stderr.trim() || `pi --list-models exited ${result.code}` }),
@@ -128,8 +129,8 @@ export const checkRestoreContext = (model: string, cwd: string, tokens: number |
   return listing.models.length === 0 ? `${note}; model listing unavailable: ${listing.reason}` : note;
 });
 
-export const checkRunnableModel = (model: string, cwd: string, context?: { tokens: number | null }) => Effect.gen(function* () {
-  const listing = yield* listRunnableModels(cwd);
+export const checkRunnableModel = (model: string, cwd: string, context?: { tokens: number | null }, env?: Readonly<Record<string, string>>) => Effect.gen(function* () {
+  const listing = yield* listRunnableModels(cwd, env);
   if (listing.models.length === 0) return `model check skipped: ${listing.reason}${context ? `; ${restoreContextNote(model, context.tokens, listing.windows)}` : ""}`;
   if (listing.models.includes(model)) return context ? yield* Effect.try({
     try: () => restoreContextNote(model, context.tokens, listing.windows),
