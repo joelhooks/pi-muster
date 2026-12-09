@@ -245,7 +245,7 @@ describe("packet evidence integration", () => {
     expect(text).toContain("not checked");
     expect(text).toContain("run nothing");
     expect(text).not.toContain(s.row.sessionFile!);
-    expect(s.verified.note).toContain('agent_launch role:"judge"');
+    expect(s.verified.note).toContain('For a packet over 200 changed lines or with a named risk, run agent_launch role:"judge"');
     expect(s.verified.note).toContain(`brief:"${s.verified.reviewFile}" and no prompt`);
   });
   it("reviews only replayed worker changes against the freshly fetched upstream merge-base", async () => {

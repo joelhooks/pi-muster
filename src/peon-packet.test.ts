@@ -82,6 +82,7 @@ describe("peon packet intake", () => {
       ["bundle sha256", "pass"], ["bundle head", "pass"], ["head ancestry", "pass"], ["base reachability", "pass"], ["report file", "pass"],
     ]);
     expect(verified.packet.verification).toMatchObject({ baseSha: base, paths: ["work.txt"] });
+    expect(verified.note).toContain('For a packet over 200 changed lines or with a named risk, run agent_launch role:"judge"');
     expect(readFileSync(verified.reviewFile!, "utf8")).toContain("+offline work");
     expect(sh(dir, "rev-parse", "HEAD").trim()).toBe(base);
     expect(sh(dir, "cat-file", "--batch-check", "--batch-all-objects").includes(head)).toBe(false);
