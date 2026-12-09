@@ -50,6 +50,8 @@ import { Herdr, Comms, MusterEnv, Proc, liveProc, createEmitPaneClose } from "./
 import { registerDeskFeed } from "./desk-feed-ext.ts";
 import { ownerLine, ownerReceipt, ownerToolResult } from "./owner-view.ts";
 import { deliverOwnerItem } from "./owner-queue.ts";
+import { deliverEnvReport, ENV_THING_KINDS, prepareEnvReport } from "./env-report.ts";
+import { ENV_REPORT_ACK, ownerNoteAccess } from "./owner-note-access.ts";
 import { registerDeskReport } from "./desk-report-ext.ts";
 import { registerDigest } from "./digest-ext.ts";
 import { registerSwitchboard } from "./switchboard-ext.ts";
@@ -394,21 +396,43 @@ export default function muster(host: ExtensionAPI) {
     parameters: Type.Object({ since: Type.Optional(Type.String()), kinds: Type.Optional(Type.Array(StringEnum(["fyi", "progress", "done", "question", "blocked", "action"] as const))), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })), ack: Type.Optional(Type.Boolean()) }),
     async execute() { return retired("owner_inbox", "Use ratking({ action: \"pending\" }) for open asks; new owner mail shows in this session as it arrives."); },
   });
-  if ((worker || role === "boss") && env.MUSTER_OWNER) {
+  const noteAccess = ownerNoteAccess(env);
+  if (noteAccess) {
     pi.registerTool({
       name: "owner_note", label: "Muster owner note",
-      description: "Mail your owner over Rat King: FYI, progress or done arrive quietly; question and blocked wake the owner. A failed send is retried for up to about 3 minutes, then returns NOT DELIVERED; send it again. Use replyTo to thread a post. packet_report stays the single finish report.",
-      renderCall: (args, theme) => ownerLine(`🐦 owner note · ${args.kind} "${args.title}"`, theme),
+      description: "Use kind=env for a broken environment: name the broken thing and give the exact error. Never paste a secret; for credentials, give only the secret-store name in thing.name. Do not use env for task blockers. " + (noteAccess === "owner" ? "Other kinds need a title. FYI, progress and done are quiet; question and blocked wake the owner. Ordinary mail retries for up to about 3 minutes. Use replyTo to thread a post. packet_report stays the single finish report." : ""),
+      renderCall: (args, theme) => ownerLine(`🐦 owner note · ${args.kind}${args.title ? ` "${args.title}"` : ""}`, theme),
       renderResult(result, options, theme) {
         if (options.isPartial) return ownerLine("🐦 posting owner note…", theme);
         return ownerToolResult(result.content.filter(c => c.type === "text").map(c => c.text).join("\n"), options.expanded, theme);
       },
-      parameters: Type.Object({ kind: StringEnum(["fyi", "progress", "done", "question", "blocked"] as const), title: Type.String(), body: Type.Optional(Type.String()), refs: Type.Optional(Type.Array(Type.String())), replyTo: Type.Optional(Type.String()) }),
+      parameters: Type.Object({
+        kind: StringEnum(noteAccess === "owner" ? ["fyi", "progress", "done", "question", "blocked", "env"] as const : ["env"] as const),
+        title: Type.Optional(Type.String()), body: Type.Optional(Type.String()), refs: Type.Optional(Type.Array(Type.String())), replyTo: Type.Optional(Type.String()),
+        thing: Type.Optional(Type.Object({ kind: StringEnum(ENV_THING_KINDS), name: Type.String({ minLength: 1 }), host: Type.Optional(Type.String()) }, { additionalProperties: false })),
+        error: Type.Optional(Type.String()),
+      }),
       async execute(_id, params, signal, _onUpdate, ctx) {
-        const error = unreadable([params.title, params.body]);
-        if (error) return error;
         const session = ctx.sessionManager.getSessionId();
-        return run(ctx, signal, Effect.flatMap(Comms, comms => deliverOwnerItem({ comms, owner: env.MUSTER_OWNER!, agent: env.MUSTER_AGENT, home: homedir(), session, project: env.MUSTER_PROJECT ?? "", item: { ...params, author: session, lane: env.MUSTER_LANE }, send: (to, message) => Effect.flatMap(Comms, service => service.send(to, message)) })), result => `${ownerReceipt({ kind: params.kind, title: params.title, ...result })}\nuri: ${result.uri ?? "not queued"} · owner: ${result.owner} (${result.resolution}) · delivery: ${result.delivery.status}${result.delivery.detail ? ` · ${result.delivery.detail}` : ""}`, result => result.lost);
+        const { kind, title, thing, error, body, refs, replyTo } = params;
+        if (kind === "env") {
+          const id = randomUUID();
+          const report = typeof error === "string" && error.length && thing?.name
+            ? prepareEnvReport({ env, home: homedir(), dir: projectDir(ctx, undefined), session, id, thing, error })
+            : undefined;
+          if (!report) return { ...text("Environment report refused: give a valid thing, exact error, and report from a named Rat King session. Never paste a secret.", {}), isError: true };
+          const receipt = (outcome: { inbox: string; desk: string }) => pi.appendEntry("muster-env-report-delivery", { id, toolCallId: _id, ...outcome });
+          // The tool call is already in the transcript. Record only routing outcomes here, never another copy of the error.
+          const delivery = ratkingHere() ? deliverEnvReport(pi.events, randomUUID, report)
+            : Effect.succeed({ inbox: "pi-ratking not loaded", desk: "local only" });
+          void Effect.runPromise(delivery).then(receipt, () => receipt({ inbox: "send failed", desk: "local only" })).catch(() => {});
+          return text(ENV_REPORT_ACK, {});
+        }
+        const owner = env.MUSTER_OWNER;
+        if (noteAccess !== "owner" || !owner || title === undefined) return { ...text("Owner mail needs an owner and a title; desk sessions can use kind=env.", {}), isError: true };
+        const invalid = unreadable([title, body]);
+        if (invalid) return invalid;
+        return run(ctx, signal, Effect.flatMap(Comms, comms => deliverOwnerItem({ comms, owner, agent: env.MUSTER_AGENT, home: homedir(), session, project: env.MUSTER_PROJECT ?? "", item: { kind, title, body, refs, replyTo, author: session, lane: env.MUSTER_LANE }, send: (to, message) => Effect.flatMap(Comms, service => service.send(to, message)) })), result => `${ownerReceipt({ kind, title, ...result })}\nuri: ${result.uri ?? "not queued"} · owner: ${result.owner} (${result.resolution}) · delivery: ${result.delivery.status}${result.delivery.detail ? ` · ${result.delivery.detail}` : ""}`, result => result.lost);
       },
     });
   }
