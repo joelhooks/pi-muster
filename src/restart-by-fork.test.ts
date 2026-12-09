@@ -16,7 +16,7 @@ import { existsSync } from "node:fs";
 
 beforeEach(() => { vi.stubEnv("MUSTER_FLEET_COMPUTE", "off"); vi.stubEnv("MUSTER_PROJECT", ""); vi.stubEnv("MUSTER_MACHINE", ""); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
-async function setup(remote = false, role: "worker" | "desk" = "worker", cloneOrigin?: "url" | "github" | "none", localWrap?: readonly string[]) {
+async function setup(remote = false, role: "worker" | "desk" | "judge" = "worker", cloneOrigin?: "url" | "github" | "none", localWrap?: readonly string[], standing?: { risk: string; until: string }) {
   const h = harness();
   const dir = makeRepo(join(h.root, "repo"));
   const source = cloneOrigin ? join(h.root, "remote-source") : dir;
@@ -71,9 +71,47 @@ async function setup(remote = false, role: "worker" | "desk" = "worker", cloneOr
     remoteHerdr: () => Effect.succeed(host.client()),
   };
   const run = <A, E>(effect: Effect.Effect<A, E, MusterEnv | Proc | import("./runtime.ts").Herdr | import("./runtime.ts").Comms>) => runWith(h, effect.pipe(Effect.provideService(MusterEnv, { ...env, sessionId: h.sessionId }), Effect.provideService(Proc, proc)));
-  const launch = await run(agentLaunch(dir, { action: "launch", machine: remote ? "remote" : "local", name: "worker", role, lane: "work", label: "worker", cwd: dir, noSkills: true, prompt: "Initial work.", ...(cloneOrigin ? { clone: true } : {}) }));
+  const launch = await run(agentLaunch(dir, { action: "launch", machine: remote ? "remote" : "local", name: "worker", role, lane: "work", label: "worker", cwd: dir, noSkills: true, prompt: "Initial work.", ...(cloneOrigin ? { clone: true } : {}), ...standing }));
   return { h, dir, source, upstream, host, run, launch, env, proc };
 }
+
+describe("standing role catalog metadata", () => {
+  it("retains the risk and deadline through remote launch, restore and restart", async () => {
+    const standing = { risk: "shared release files", until: "2026-12-15T17:00:00Z" };
+    const s = await setup(true, "judge", undefined, undefined, standing);
+    const readStanding = async () => {
+      const catalog = await s.run(load(s.dir));
+      expect(catalog.writerSchemaVersion).toBe(9);
+      expect(catalog.agents).toHaveLength(1);
+      expect(catalog.agents[0]).toMatchObject({ ...standing, role: "judge", machine: "remote" });
+    };
+    expect(s.launch.row).toMatchObject(standing);
+    await readStanding();
+
+    // The old pane is gone. Restore the same journal on the same machine without repeating the metadata.
+    expect(s.host.panes.delete(s.launch.row.pane!.paneId)).toBe(true);
+    await s.run(mutate(s.dir, p => Effect.succeed([
+      { ...p, agents: p.agents.map(row => ({ ...row, state: "interrupted" as const })) }, undefined,
+    ] as const)));
+    const restored = await s.run(agentLaunch(s.dir, { action: "restore", name: s.launch.row.name }));
+    expect(restored.row).toMatchObject(standing);
+    await readStanding();
+
+    const restarted = await s.run(agentLaunchPublic(s.dir, { action: "restart", name: s.launch.row.name }));
+    expect(restarted.row.sessionId).not.toBe(restored.row.sessionId);
+    expect(restarted.row).toMatchObject(standing);
+    await readStanding();
+  });
+
+  it("keeps the previous writer stamp when a standing role omits both fields", async () => {
+    const s = await setup(true, "judge");
+    const catalog = await s.run(load(s.dir));
+    expect(catalog.agents[0]).toMatchObject({ role: "judge", machine: "remote" });
+    expect(catalog.agents[0]).not.toHaveProperty("risk");
+    expect(catalog.agents[0]).not.toHaveProperty("until");
+    expect(catalog.writerSchemaVersion).toBe(1);
+  });
+});
 
 const workerWrap = ["/test/wrapper with spaces", "--name", "{name}", "--"];
 const wrappedArgv = [workerWrap[0], "--name", "worker", "--", "pi"];
