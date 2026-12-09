@@ -40,8 +40,9 @@ export const deliverEnvReport = (
   if (!desk || status === "SecretInMessage") return { inbox: status, desk: "local only" };
   // Desks don't have an envReport renderer. Quiet prose preserves both the report and its delivery status.
   const summary = status === "delivered" ? "Environment report copied to your desk" : `Environment report: fleet inbox delivery failed (${status})`;
+  const failure = status === "TransportError" ? "\npi-ratking could not accept the fleet send request." : "";
   const copy = yield* ratkingSend(events, createId, {
-    to: desk, kind: "message", quiet: true, encrypt: true, summary, body: `${summary}\n\n${JSON.stringify(record, null, 2)}`,
+    to: desk, kind: "message", quiet: true, encrypt: true, summary, body: `${summary}${failure}\n\n${JSON.stringify(record, null, 2)}`,
   });
   return { inbox: status, desk: copy.status === "delivered" ? "delivered" : sendFailureCode(copy.detail) };
 });

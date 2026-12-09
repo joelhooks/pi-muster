@@ -32,6 +32,8 @@ export const RATKING_KIND = "data";
  */
 export const RATKING_SEND_KIND = "data";
 const SEND_TIMEOUT_MS = 30_000;
+// Never echo thrown transport errors: they can contain request contents or credentials.
+const SEND_BRIDGE_FAILURE = "NOT DELIVERED: TransportError: pi-ratking could not accept the send request";
 import { ratkingStatus } from "./ratking-status.ts";
 
 interface EventBus {
@@ -193,9 +195,10 @@ export function ratkingSend(events: EventBus, createId: () => string, request: S
     });
     const timer = setTimeout(() => finish({ status: "failed", detail: `NOT DELIVERED: Timeout: no ratking/send:result in ${Math.round(timeoutMs / 1000)} s; is pi-ratking loaded? (no fallback)` }), timeoutMs);
     timer.unref?.();
-    events.emit(RATKING_SEND, { requestId, ...request });
+    try { events.emit(RATKING_SEND, { requestId, ...request }); }
+    catch { finish({ status: "failed", detail: SEND_BRIDGE_FAILURE }); }
     return Effect.sync(() => finish({ status: "failed", detail: "interrupted" }));
-  });
+  }).pipe(Effect.catchDefect(() => Effect.succeed<CommsDelivery>({ status: "failed", detail: SEND_BRIDGE_FAILURE })));
 }
 
 /**

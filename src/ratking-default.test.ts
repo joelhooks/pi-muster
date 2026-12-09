@@ -1,5 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createEventBus, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Effect, Layer, Schema } from "effect";
 import { Main } from "./vendor/ratking-lexicon/env-report.ts";
@@ -188,7 +190,7 @@ describe("no pi-intercom", { timeout: 30_000 }, () => {
 });
 
 describe("owner_note environment reports", () => {
-  async function setup(asDesk = false) {
+  async function setup({ asDesk = false, rejectFleet = false } = {}) {
     const { h, dir } = await opened();
     await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "work", repo: dir }));
     await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "work", label: "worker", cwd: dir, noSkills: true }));
@@ -202,7 +204,11 @@ describe("owner_note environment reports", () => {
     const receipts: unknown[] = [];
     const tools = new Map<string, ToolDefinition>();
     events.on(RATKING_SEND, request => { calls.push(request as Record<string, unknown>); });
-    muster({ events, registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
+    const bridge = { ...events, emit(event: string, data: unknown) {
+      events.emit(event, data);
+      if (rejectFleet && event === RATKING_SEND && calls.at(-1)?.to === "fleet/env-reports") throw new Error("private transport exception");
+    } };
+    muster({ events: bridge, registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
       getAllTools: () => [{ name: "ratking" }], registerFlag() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, on() {},
       appendEntry: (kind: string, data: unknown) => { if (kind === "muster-env-report-delivery") receipts.push(data); },
     } as never);
@@ -234,6 +240,19 @@ describe("owner_note environment reports", () => {
     await vi.waitFor(() => expect(receipts).toMatchObject([{ inbox: code ?? "delivered", desk: "delivered" }]));
   });
 
+  it("quietly copies the report even if the primary send bridge throws", async () => {
+    const { calls, note, receipts, respond } = await setup({ rejectFleet: true });
+    const result = await note({ kind: "service", name: "build" }, "Connection timed out");
+    expect(result.content).toEqual([{ type: "text", text: "recorded; nobody will answer during this run. Carry on or stop as your brief says." }]);
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]).toMatchObject({ to: "titan", quiet: true, encrypt: true, summary: expect.stringContaining("TransportError") });
+    expect(calls[1]!.body).toContain("pi-ratking could not accept the fleet send request");
+    expect(calls[1]!.body).toContain("Connection timed out");
+    expect(calls[1]!.body).not.toContain("private transport exception");
+    respond(calls[1]!);
+    await vi.waitFor(() => expect(receipts).toMatchObject([{ inbox: "TransportError", desk: "delivered" }]));
+  });
+
   it("does not copy a credential-shaped value refused by pi-ratking", async () => {
     const { calls, note, receipts, respond } = await setup();
     const fakeToken = ["ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].join("_");
@@ -245,8 +264,24 @@ describe("owner_note environment reports", () => {
     expect(JSON.stringify(receipts)).not.toContain(fakeToken);
   });
 
+  // Optional integration gate: the private workspace module is not a Muster dependency.
+  const ratkingRoot = process.env.ENV_REPORT_GUARD_TEST_ROOT;
+  it.skipIf(!ratkingRoot)("passes the wire record to Rat King's real credential guard before delivery", async () => {
+    const resolve = createRequire(join(ratkingRoot!, "packages/pi-ratking/package.json")).resolve;
+    const { guardOutbound } = await import(pathToFileURL(resolve("@rat-king/ratking-client/secret-guard")).href);
+    const { calls, note, receipts, respond } = await setup();
+    const fixture = ["ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"].join("_");
+    await note({ kind: "credential", name: "example::build_token" }, `Provider error: ${fixture}`);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    const options = { record: calls[0]!.record, encrypt: calls[0]!.encrypt };
+    expect(guardOutbound(options)).toMatchObject({ _tag: "Refused", found: { field: "record" } });
+    respond(calls[0]!, "SecretInMessage");
+    await vi.waitFor(() => expect(receipts).toMatchObject([{ inbox: "SecretInMessage", desk: "local only" }]));
+    expect(calls).toHaveLength(1);
+  });
+
   it("lets a rowless named desk report and keeps its own copy locally", async () => {
-    const { calls, note, receipts, respond } = await setup(true);
+    const { calls, note, receipts, respond } = await setup({ asDesk: true });
     expect(await note({ kind: "service", name: "build" }, "Connection timed out")).not.toHaveProperty("isError");
     await vi.waitFor(() => expect(calls).toHaveLength(1));
     expect(calls[0]).toMatchObject({ to: "fleet/env-reports", record: { reporter: "pilot/desk", project: "pilot" } });
