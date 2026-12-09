@@ -2313,9 +2313,10 @@ describe("worker skill launch", () => {
     expect((await runWith(h, projectUpdate(dir, {}))).policy.roles.worker?.skills).toEqual(["fixture", "missing"]);
     const row = { ...result.row, brief: "/brief.md" };
     expect(workPrompt(row, undefined)).toContain("Skills aren't preloaded: call skill_find");
-    for (const role of ["desk", "hawk", "judge"] as const) {
+    for (const role of ["desk", "hawk"] as const) {
       expect(workPrompt({ ...row, role }, undefined)).not.toContain("skill_find");
     }
+    expect(workPrompt({ ...row, role: "judge" }, undefined)).toContain("If the brief names a skill that isn't loaded, find it with skill_find.");
     expect(workPrompt(row, "Custom prompt")).toBe("Custom prompt");
   });
 

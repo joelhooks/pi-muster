@@ -904,7 +904,7 @@ export const ROLE_DEFAULTS: Readonly<Record<Role, RoleDefaults>> = {
   hawk: { model: "claude-bridge/claude-opus-5-5", thinking: "high", compactAt: 400_000, noSkills: false },
   boss: { model: "claude-bridge/claude-opus-5-5", thinking: "high", compactAt: 400_000, noSkills: false },
   worker: { model: "openai-codex/gpt-6.1-sol", thinking: "medium", compactAt: 200_000, noSkills: true },
-  judge: { model: "claude-bridge/claude-opus-5-5", thinking: "high", compactAt: 350_000, noSkills: false },
+  judge: { model: "claude-bridge/claude-opus-5-5", thinking: "high", compactAt: 350_000, noSkills: true },
 };
 
 /** A model a role may run instead of its default, with the jobs it suits. */
