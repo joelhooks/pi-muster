@@ -5615,6 +5615,9 @@ const readPeonReport = (packet: Packet) => Effect.try({
     failures: [`report file: restore ${packet.report}`] }),
 });
 
+const blindReviewPrompt = (file: string) =>
+  `Blind review brief: ${file}. For a packet over 200 changed lines or with a named risk, run agent_launch role:"judge" with brief:"${file}" and no prompt.`;
+
 const verifyPeonPacket = (project: Project, packet: Packet & { peon: PeonPacketSource }) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const lane = yield* findLane(project, packet.lane);
@@ -5642,7 +5645,7 @@ const verifyPeonPacket = (project: Project, packet: Packet & { peon: PeonPacketS
       const next: Packet = { ...latest, state, verification: { at: now, checks, baseSha: proof.baseSha, paths }, updatedAt: now };
       return [withPacket(current, next), next] as const;
     }));
-    return { packet: verified, checks, reviewFile, note: [peonCustodyAlarm(packet.peon), `Blind review brief: ${reviewFile}. Run agent_launch role:"judge" with brief:"${reviewFile}" and no prompt to review.`].filter(Boolean).join("\n") };
+    return { packet: verified, checks, reviewFile, note: [peonCustodyAlarm(packet.peon), blindReviewPrompt(reviewFile)].filter(Boolean).join("\n") };
   }));
 });
 
@@ -5723,7 +5726,7 @@ export const packetVerify = (dir: string, id: string) =>
     return { packet: verified, checks, reviewFile, note: [
       branch && row.clone ? `updated clone.branch to ${branch} (was ${row.clone.branch})` : null,
       snapshotResult.note,
-      reviewFile ? `Blind review brief: ${reviewFile}. Run agent_launch role:"judge" with brief:"${reviewFile}" and no prompt; brief copies it to a remote judge's machine, a prompt path does not.` : null,
+      reviewFile ? `${blindReviewPrompt(reviewFile)} The brief parameter copies it to a remote judge's machine; a prompt path does not.` : null,
     ].filter(Boolean).join("\n") || null };
   });
 
