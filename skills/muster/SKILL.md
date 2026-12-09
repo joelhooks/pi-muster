@@ -19,7 +19,7 @@ A shared platform's desk keeps main and the deploy gate; tenant desks own their 
 
 ## When to add people
 
-Bosses, the hawk, judges and arbiters are opt-in for a named risk. Record the risk on the lane or in the launch before opening the role. Examples: many packets touching shared files, a long unattended run, or customer money. Pick the role that addresses that risk, and remove it when the need ends. There is no standing judge slot.
+Bosses, the hawk, judges and arbiters are opt-in for a named risk. For a boss, hawk or judge, record the `risk` and `until` in `agent_launch`. Use an ISO timestamp or a named event such as “the ship train lands.” Examples of risks: many packets touching shared files, a long unattended run, or customer money. Pick the role that addresses the risk and close it when the need ends. `project_status` flags a passed timestamp or 72 hours without an end; the owner checks named events. It never closes a role for you. Long-lived hawks and bosses can cost more than workers. There is no standing judge slot.
 
 - Fan out only when the critical path needs a second writer now. Every extra lane costs owner attention and a cold prefix.
 - Parallel lanes need disjoint write scopes. One writer per checkout; everyone else reviews a named hash.

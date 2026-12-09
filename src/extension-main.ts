@@ -664,6 +664,8 @@ export default function muster(host: ExtensionAPI) {
       machine: Type.Optional(Type.String({ description: "Saved Muster machine; default local. Fork and restore reuse the row machine." })),
       name: Type.String({ description: "Catalog and Herdr agent name, [a-z][a-z0-9_-]{0,31}" }),
       role: Type.Optional(StringEnum(["desk", "hawk", "boss", "worker", "judge"] as const)),
+      risk: Type.Optional(Type.String({ description: "Launch, fork, or restore a hawk, boss, or judge: why this role is needed" })),
+      until: Type.Optional(Type.String({ description: "Launch, fork, or restore a hawk, boss, or judge: an ISO timestamp with timezone, or a named event the owner checks. Status alarms only; never closes the role." })),
       lane: Type.Optional(Type.String()),
       label: Type.Optional(Type.String({ description: "Pane and session name, shaped `<emoji> <Callsign> · <role>` (e.g. \"🐦 Yaffle · muster desk\"). Omitted: the row's claim in ~/.local/state/switchboard/callsigns.jsonl, then the parent or existing label" })),
       cwd: Type.Optional(Type.String()),

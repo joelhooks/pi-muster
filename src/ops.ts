@@ -296,6 +296,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
   const lane = yield* findLane(project, params.lane ?? parent?.lane ?? existing?.lane ?? "");
   if (lane.state !== "open") return yield* input(`lane ${lane.slug} is ${lane.state}`);
   if (!role) return yield* input("a remote agent needs a role");
+  const standing = standingMetadata(role, params, existing);
   if (params.action === "restore" && !existing) return yield* input(`no row ${name} to restore`);
   if (params.action !== "restore" && existing && !["planned", "failed"].includes(existing.state) && !(existing.state === "interrupted" && !existing.sessionFile)) return yield* input(`row ${name} is ${existing.state}; restore it or choose another name`);
   if (parent && !parent.sessionFile) return yield* input("fork needs a parent session file");
@@ -409,7 +410,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
       cloneNotes.push(...(yield* ensureBaseRef(remoteSource, baseFetch)));
       const allocated = yield* cloneFor(remoteSource, name, lane, project.mode, allocation => Effect.gen(function* () {
         const now = iso(env);
-        checkpoint = yield* persistClone(dir, { name, machine: nameOfMachine, intercomAddress: `${name}@${machine.herdr}`, role, lane: lane.slug, side: null,
+        checkpoint = yield* persistClone(dir, { name, machine: nameOfMachine, intercomAddress: `${name}@${machine.herdr}`, role, ...standing, lane: lane.slug, side: null,
           cwd: allocation.path, clone: recordedClone(source, allocation), profile: remoteProfile, owner: env.sessionId,
           ...launchOwnerName(env.home, dir, env.sessionId, liveOwner), sessionId: existing?.sessionId ?? mintSessionId(name, env.now()),
           sessionFile: null, parentSessionFile: parent?.sessionFile ?? null, pane: null, brief: syncedBrief?.brief ?? existing?.brief ?? null,
@@ -447,7 +448,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
       if (note) restoreNotes.push(note);
     }
     const now = iso(env);
-    let row: AgentRow = restoreSleepMode({ name, machine: nameOfMachine, intercomAddress: `${name}@${machine.herdr}`, role, lane: lane.slug, side: null, cwd, clone,
+    let row: AgentRow = restoreSleepMode({ name, machine: nameOfMachine, intercomAddress: `${name}@${machine.herdr}`, role, ...standing, lane: lane.slug, side: null, cwd, clone,
       profile: remoteProfile, owner: params.action === "restore" && existing ? existing.owner : env.sessionId,
       ...(params.action === "restore" && existing ? (existing.ownerName ? { ownerName: existing.ownerName } : {}) : launchOwnerName(env.home, dir, env.sessionId, liveOwner)),
       sessionId: checkpoint?.sessionId ?? existing?.sessionId ?? mintSessionId(name, env.now()), sessionFile, parentSessionFile,
@@ -2668,6 +2669,8 @@ export interface AgentLaunchInput {
   readonly side?: boolean | undefined;
   readonly name: string;
   readonly role?: Role | undefined;
+  readonly risk?: string | undefined;
+  readonly until?: string | undefined;
   readonly lane?: string | undefined;
   readonly label?: string | undefined;
   readonly cwd?: string | undefined;
@@ -4092,7 +4095,10 @@ const earlyLaunchFailure = (job: LaunchJob, exit: string) => Effect.gen(function
 export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowMs = 3_000 } = {}) => Effect.gen(function* () {
   const params = yield* decodeWith(decodeAgentLaunchRequest, raw);
   if (params.sleepMinutes !== undefined && params.action !== "restart") return yield* input("sleepMinutes requires action: restart");
-  if (params.action === "adopt" || params.action === "restart") return yield* agentLaunchForeground(dir, params);
+  if (params.action === "adopt" || params.action === "restart") {
+    if (hasStandingMetadata(params)) return yield* input("risk and until require action: launch, fork, or restore");
+    return yield* agentLaunchForeground(dir, params);
+  }
   const env = yield* MusterEnv;
   const roster = (yield* loadRoster).roster;
   const id = randomUUID();
@@ -4132,6 +4138,9 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
     const lane = yield* findLane(project, side?.lane ?? params.lane ?? parent?.lane ?? existing?.lane ?? "");
     if (lane.state !== "open") return yield* input(`lane ${lane.slug} is ${lane.state}`);
     if (!role) return yield* input("a new agent needs role and lane");
+    const standingRole = params.action === "restore" ? existing?.role : role;
+    if (hasStandingMetadata(params) && !isRiskRole(standingRole)) return yield* input("risk and until are for hawk, boss, or judge rows");
+    const standing = standingMetadata(standingRole, params, existing);
     const label = params.label ?? claimedLabel(env.home, project.slug, params.name, role) ?? parent?.profile.label ?? existing?.profile.label;
     if (!label) return yield* input("a new agent needs a label");
     const cwd = params.cwd ?? parent?.cwd ?? existing?.cwd ?? lane.repo ?? project.dir;
@@ -4163,7 +4172,7 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
       request: parent && !project.agents.includes(parent) && parent.sessionFile ? { ...params, from: parent.sessionFile } : params };
     // Switchboard, 2026-10-28: the reservation carried no ownerName, so a rowless owner's launch receipt had no name to mail.
     const reservedOwnerName = params.action === "restore" && existing ? (existing.ownerName ? { ownerName: existing.ownerName } : {}) : launchOwnerName(env.home, dir, env.sessionId, yield* liveSelfName);
-    const reserved: AgentRow = { ...(existing ? restoreSleepMode(existing) : {}), ...reservedOwnerName, machine, name: params.name, role, side: side ? { parent: side.name } : null, lane: lane.slug,
+    const reserved: AgentRow = { ...(existing ? restoreSleepMode(existing) : {}), ...reservedOwnerName, machine, name: params.name, role, ...standing, side: side ? { parent: side.name } : null, lane: lane.slug,
       cwd: machine === "local" ? cwd : mapPath(cwd, yield* machineConfig(machine)), clone: existing?.clone ?? null, profile: params.action === "restore" && existing ? existing.profile : profile, sessionId: launchJob.sessionId,
       sessionFile: existing?.sessionFile ?? null, parentSessionFile: parent?.sessionFile ?? null, pane: existing?.pane ?? null,
       owner: params.action === "restore" && existing ? existing.owner : env.sessionId, brief, state, delivery: "none",
@@ -4545,7 +4554,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
         if (note) skillNotes.push(note);
       }
       const { retirePending: _unretired, ...unmarked } = existing;
-      row = { ...restoreSleepMode(unmarked, wake), ...(wake ? {
+      row = { ...restoreSleepMode(unmarked, wake), ...standingMetadata(existing.role, params, existing), ...(wake ? {
         pane: wakeShell ? unmarked.pane : null,
         events: [...(unmarked.events ?? []), { type: "WAKE_RESTORE", at: iso(env), detail: wake.reason }],
       } : {}), profile: { ...restoredProfile, skills: restoredSkills.paths, appendSystemPrompt: withHiddenSkills(restoredProfile.appendSystemPrompt, restoredSkills.hidden) }, cwd, sessionFile, owner: existing.owner, state: yield* stepAgent(name, existing.state, { type: "RESTORE" }) };
@@ -4560,6 +4569,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       const role = side ? "desk" : params.role ?? parent?.role ?? existing?.role;
       const laneSlug = side?.lane ?? params.lane ?? parent?.lane ?? existing?.lane;
       if (!role || !laneSlug) return yield* input("a new agent needs role and lane");
+      const standing = standingMetadata(role, params, existing);
       // A fork copies its parent's whole history, as restart did (drovr-desk-3, 2.47 GB, 2026-11-11). A standing fork
       // takes the same distill path: a snapshot, the distiller, the receipt checks; any doubt forks the parent as before.
       const forked = params.action === "fork" && parent && warmSource
@@ -4584,7 +4594,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
         const source = lane.repo ?? project.dir;
         const allocated = yield* cloneFor(source, name, lane, project.mode, allocation => Effect.gen(function* () {
           const now = iso(env);
-          checkpoint = yield* persistClone(dir, { machine: "local", name, role, side: side ? { parent: side.name } : null, lane: lane.slug,
+          checkpoint = yield* persistClone(dir, { machine: "local", name, role, ...standing, side: side ? { parent: side.name } : null, lane: lane.slug,
             cwd: allocation.path, clone: recordedClone(source, allocation), profile: profileFor(role, { label }),
             owner: env.sessionId, ...launchOwnerName(env.home, dir, env.sessionId, yield* liveSelfName), sessionId: existing?.sessionId ?? mintSessionId(name, env.now()),
             sessionFile: null, parentSessionFile, pane: null, brief: params.brief ?? existing?.brief ?? null,
@@ -4642,6 +4652,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
         machine: "local",
         name,
         role,
+        ...standing,
         side: side ? { parent: side.name } : null,
         lane: laneSlug,
         cwd,
@@ -5087,6 +5098,25 @@ const dropReaderHeartbeat = (project: Project, row: AgentRow) => Effect.gen(func
 }).pipe(Effect.catch(() => Effect.succeed("reader heartbeat not removed (host unreachable); the crash sweep may report this close as a crash")));
 
 const standingRole = (row: AgentRow) => row.role === "desk" || row.role === "hawk" || row.role === "boss";
+
+const isRiskRole = (role: Role | undefined) => role === "hawk" || role === "boss" || role === "judge";
+type StandingMetadata = Pick<AgentRow, "risk" | "until">;
+const hasStandingMetadata = ({ risk, until }: StandingMetadata) => risk !== undefined || until !== undefined;
+function standingMetadata(role: Role | undefined, params: StandingMetadata, existing?: AgentRow): StandingMetadata {
+  const prior = existing?.role === role ? existing : undefined;
+  return isRiskRole(role) ? { risk: params.risk ?? prior?.risk, until: params.until ?? prior?.until } : { risk: undefined, until: undefined };
+}
+
+function standingLine(row: AgentRow, nowMs: number): string[] {
+  if (!isRiskRole(row.role) || row.state === "closed") return [];
+  const elapsed = Math.max(0, nowMs - Date.parse(row.createdAt));
+  const dayMs = 86_400_000;
+  // Date.parse also accepts some ordinary words and numbers. Only timezone-qualified ISO timestamps are deadlines.
+  const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/u;
+  const deadline = row.until === undefined ? undefined : timestamp.test(row.until) ? Date.parse(row.until) : NaN;
+  const pastEnd = deadline === undefined ? elapsed >= 3 * dayMs : nowMs >= deadline;
+  return [`standing: ${row.name} ${row.role}, risk ${JSON.stringify(row.risk ?? "not recorded")}, open ${Math.floor(elapsed / dayMs)}d, until ${row.until ?? "not recorded"}${pastEnd ? " · past its end" : ""}`];
+}
 
 const keepStandingName = (project: Project, row: AgentRow) => {
   if (project.policy?.comms && project.policy.comms !== "ratking") return null;
@@ -6946,6 +6976,7 @@ export function board(project: Project, agents: readonly AgentLine[], openDesk: 
     `desk: ${openDesk} open for Joel`,
     ...(gates ? [gates] : []),
     ...(due ? [`${due}. Reconfirm the outcome; work drifting to another project's outcome goes to that project's desk.`] : []),
+    ...project.agents.flatMap(row => standingLine(row, nowMs)),
     "agents (cost = cacheRead×0.1 + cacheWrite×1.25 + input, input-token equivalents):",
     ...[...grouped, ...orphans].map(
       (agent) => {

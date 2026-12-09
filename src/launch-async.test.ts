@@ -81,6 +81,32 @@ describe("asynchronous launch admission", () => {
     expect((await runWith(h, load(dir))).agents).toHaveLength(0);
   });
 
+  it.each([
+    { role: "hawk", end: "time" }, { role: "boss", end: "event" }, { role: "judge", end: "omitted" },
+  ] as const)("keeps a $role's $end end condition through launch and only alarms in status", async ({ role, end }) => {
+    const { h, dir, request } = await setup();
+    const until = end === "time" ? new Date(h.now.getTime() + 60_000).toISOString() : end === "event" ? "Dec 7 train lands" : undefined;
+    const risk = "shared release files";
+    const launch = await runWith(h, agentLaunch(dir, { ...request, role, risk, until }));
+    expect(launch.row).toMatchObject({ risk, until });
+    expect(readLaunchJob(h.home, launch.jobId).request.risk).toBe(risk);
+    expect(readLaunchJob(h.home, launch.jobId).request.until).toBe(until);
+    expect((await runWith(h, runLaunchJob(dir, launch.jobId))).kind).toBe("action");
+    const before = await runWith(h, projectStatus(dir, { act: false }));
+    expect(before.board).toContain(`standing: worker ${role}, risk "${risk}", open 0d, until ${until ?? "not recorded"}`);
+    expect(before.board).not.toContain("past its end");
+    h.now = new Date(h.now.getTime() + (end === "time" ? 60_000 : 72 * 3_600_000));
+    const after = await runWith(h, projectStatus(dir, { act: true }));
+    expect(after.board.includes("past its end")).toBe(end !== "event");
+    expect((await runWith(h, load(dir))).agents[0]).toMatchObject({ state: "running", risk, ...(until ? { until } : {}) });
+  });
+
+  it("refuses standing metadata on worker launches before spawning", async () => {
+    const { h, dir, request } = await setup();
+    expect((await failWith(h, agentLaunch(dir, { ...request, risk: "release" }))).message).toContain("hawk, boss, or judge");
+    expect(spawned.calls).toHaveLength(0);
+  });
+
   it("refuses duplicate names, including another launch in flight", async () => {
     const { h, dir, request } = await setup();
     await runWith(h, agentLaunch(dir, request));
