@@ -88,7 +88,8 @@ describe("asynchronous launch admission", () => {
     const until = end === "time" ? new Date(h.now.getTime() + 60_000).toISOString() : end === "event" ? "Dec 7 train lands" : undefined;
     const risk = "shared release files";
     const launch = await runWith(h, agentLaunch(dir, { ...request, role, risk, until }));
-    expect(launch.row).toMatchObject({ risk, until });
+    expect(launch.row.risk).toBe(risk);
+    expect(launch.row.until).toBe(until);
     expect(readLaunchJob(h.home, launch.jobId).request.risk).toBe(risk);
     expect(readLaunchJob(h.home, launch.jobId).request.until).toBe(until);
     expect((await runWith(h, runLaunchJob(dir, launch.jobId))).kind).toBe("action");
