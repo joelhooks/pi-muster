@@ -9,6 +9,11 @@ const lean = decodePolicy({ roles: { judge: { tools: ["read", "bash", "codemode"
 const argv = (profile = base) => buildArgv({ kind: "launch", sessionId: "s", sessionFile: null, parentSessionFile: null, profile, musterExtension: null, prompt: "go" });
 
 describe("role launch policy", () => {
+  it("omits the judge skill catalogue by default, with an explicit opt-in", () => {
+    expect(argv(profileFor("judge", { label: "judge" }))).toContain("-ns");
+    expect(argv(profileFor("judge", { label: "judge", noSkills: false }))).not.toContain("-ns");
+  });
+
   it("emits no tool flag without a policy, and --tools plus the prompt files with one, before the prompt", () => {
     expect(argv()).not.toContain("--tools");
     const args = argv(withRoleLaunch(base, lean, "judge"));

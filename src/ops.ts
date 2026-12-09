@@ -3231,8 +3231,9 @@ export const workPrompt = (row: AgentRow, prompt: string | undefined) => {
     case "desk":
       return `Read your brief at ${row.brief}. You are this project's desk: Joel talks to you here. Say hello in one line, then wait for him.`;
     case "hawk":
-    case "judge":
       return `Read your brief at ${row.brief} and take up the role it describes. Report only through the channels it names.`;
+    case "judge":
+      return `Read your brief at ${row.brief} and take up the role it describes. Report only through the channels it names. If the brief names a skill that isn't loaded, find it with skill_find.`;
     default:
       return `Read your brief at ${row.brief} and do the work it describes. Skills aren't preloaded: call skill_find with your task's key words and read any skill that matches before you start. FYI, progress and done go through owner_note; a blocking question uses owner_note kind=question. Answer threaded questions with ratking reply and the message id. Intercom ask/reply is only for live back-and-forth. When your result is committed, call packet_report once with the commit and your checks.`;
   }
