@@ -26,7 +26,7 @@ if (process.argv[2]) {
 }
 cpSync(oldEffect, join(root, "node_modules", "effect"), { recursive: true });
 cpSync(join(repo, "extensions", "pi-muster.ts"), join(root, "extensions", "pi-muster.ts"));
-cpSync(join(repo, "src", "reload-stale.ts"), join(root, "src", "reload-stale.ts"));
+for (const file of ["reload-stale.ts", "owner-note-access.ts"]) cpSync(join(repo, "src", file), join(root, "src", file));
 writeFileSync(join(root, "node_modules", ".package-lock.json"), "old installed tree");
 writeFileSync(join(root, "src", "extension-main.ts"), `
 import { Schema } from "effect";
