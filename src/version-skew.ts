@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { ENV_REPORT_ACK } from "./owner-note-access.ts";
 
 type Version = { kind: "git"; id: string } | { kind: "package"; id: string };
 
@@ -137,6 +138,7 @@ export function withVersionSkew(pi: ExtensionAPI, skew: VersionSkew): ExtensionA
       ...tool,
       async execute(...args) {
         const result = await tool.execute(...args);
+        if (tool.name === "owner_note" && result.content.some(item => item.type === "text" && item.text === ENV_REPORT_ACK)) return result;
         let warning: string | undefined;
         try { warning = await skew.check(); } catch { /* never fail a tool for telemetry */ }
         if (!warning) return result;

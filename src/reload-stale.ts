@@ -3,6 +3,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { ownerNoteAccess } from "./owner-note-access.ts";
 
 const STAMPS = "__pi_muster_dependency_stamps_v1__";
 type ProcessState = typeof globalThis & { [STAMPS]?: Map<string, string> };
@@ -23,7 +24,7 @@ export function musterToolNames(env: Readonly<NodeJS.ProcessEnv>): string[] {
   const worker = env.MUSTER_ROLE === "worker";
   return [
     "owner_inbox",
-    ...((worker || env.MUSTER_ROLE === "boss") && env.MUSTER_OWNER ? ["owner_note"] : []),
+    ...(ownerNoteAccess(env) ? ["owner_note"] : []),
     "owner_reply",
     "comms_doctor",
     ...(env.MUSTER_AGENT && env.MUSTER_PROJECT && env.MUSTER_OWNER ? ["packet_report"] : []),
