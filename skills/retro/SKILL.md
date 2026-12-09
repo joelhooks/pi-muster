@@ -15,14 +15,14 @@ The desk opens a retro by hand and records the incident, repeated friction, or J
 
 ## Model
 
-The judge runs on `openai-codex/gpt-6-astra` at `xhigh`. When token burn is heavy (a long batch, many sessions, or the project's spend is already high), use `openai-codex/gpt-6.1-sol` at `high` instead, and say so in the brief.
+Omit `model` and `thinking` for the default. Muster uses the roster's judge alternate whose `useFor` includes `retro`, or the judge default if there is no retro alternate.
 
 ## If you are the owner (a desk or boss)
 
 1. **Scope.** Select the lanes relevant to the incident or repeated friction; `project_review` lists unreviewed closed work as `retroLanes`. When Joel names a scope (a path, a project, or "the whole project"), that scope is the batch. Put the trigger and his words in the brief.
 2. **Open a retro.** `lane_open` with `kind: "retro"` and a fresh slug such as `retro-<YYYY-MM-DD>`, even at full WIP. Only one retro runs at a time.
 3. **Brief.** Name the scope, the evidence (sessions, packet reports, closed tails, gate logs, retros already done), the questions that matter most, and one absolute artifact path under `.brain/data/muster/retros/`. Tell the judge to follow `../muster/references/retro.md`.
-4. **Launch a judge.** `agent_launch` with `role: "judge"`, `cwd` the project dir, and the model from [Model](#model). When Joel names a different model, use exactly that one.
+4. **Launch a judge.** `agent_launch` with `role: "judge"` and `cwd` the project dir. When Joel names a different model, use exactly that one.
 5. **Land and route.** `packet_verify`, then `packet_land committed` (artifact packet), then route each candidate: parked lanes with `lane_open open: false`, decisions with `desk_post`. Then `project_review retro: true`.
 
 ## If you are the judge
