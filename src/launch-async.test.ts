@@ -26,7 +26,7 @@ vi.mock("node:child_process", async importOriginal => ({
   },
 }));
 import { agentClose, agentLaunch as launch, agentLaunchForeground, laneOpen, launchResultText, projectOpen, projectStatus, readLaunchJob, runLaunchJob } from "./ops.ts";
-import { load, mutate } from "./store.ts";
+import { guardCatalogWriter, load, mutate, projectPath } from "./store.ts";
 import { MusterEnv } from "./runtime.ts";
 const agentLaunch = (dir: string, request: Parameters<typeof launch>[1], startupWindowMs = 10) => launch(dir, request, { startupWindowMs }).pipe(Effect.map(result => { if (!("jobId" in result)) throw new Error("expected asynchronous admission"); return result; }));
 import { failWith, harness, makeRepo, runWith } from "./test-support.ts";
@@ -99,7 +99,10 @@ describe("asynchronous launch admission", () => {
     h.now = new Date(h.now.getTime() + (end === "time" ? 60_000 : 72 * 3_600_000));
     const after = await runWith(h, projectStatus(dir, { act: true }));
     expect(after.board.includes("past its end")).toBe(end !== "event");
-    expect((await runWith(h, load(dir))).agents[0]).toMatchObject({ state: "running", risk, ...(until ? { until } : {}) });
+    const { agents, writerSchemaVersion } = await runWith(h, load(dir));
+    expect(agents[0]).toMatchObject({ state: "running", risk, ...(until ? { until } : {}) });
+    expect(writerSchemaVersion).toBe(9);
+    expect((await failWith(h, guardCatalogWriter(projectPath(dir), writerSchemaVersion ?? 0, 8))).message).toContain("schema 9 > 8");
   });
 
   it("refuses standing metadata on worker launches before spawning", async () => {
