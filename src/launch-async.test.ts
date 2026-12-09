@@ -26,7 +26,7 @@ vi.mock("node:child_process", async importOriginal => ({
   },
 }));
 import { agentClose, agentLaunch as launch, agentLaunchForeground, laneOpen, launchResultText, projectOpen, projectStatus, readLaunchJob, runLaunchJob } from "./ops.ts";
-import { load, mutate } from "./store.ts";
+import { guardCatalogWriter, load, mutate, projectPath } from "./store.ts";
 import { MusterEnv } from "./runtime.ts";
 const agentLaunch = (dir: string, request: Parameters<typeof launch>[1], startupWindowMs = 10) => launch(dir, request, { startupWindowMs }).pipe(Effect.map(result => { if (!("jobId" in result)) throw new Error("expected asynchronous admission"); return result; }));
 import { failWith, harness, makeRepo, runWith } from "./test-support.ts";
@@ -79,6 +79,36 @@ describe("asynchronous launch admission", () => {
     expect(spawned.calls).toHaveLength(0);
     expect(h.herdr.calls).toHaveLength(before);
     expect((await runWith(h, load(dir))).agents).toHaveLength(0);
+  });
+
+  it.each([
+    { role: "hawk", end: "time" }, { role: "boss", end: "event" }, { role: "judge", end: "omitted" },
+  ] as const)("keeps a $role's $end end condition through launch and only alarms in status", async ({ role, end }) => {
+    const { h, dir, request } = await setup();
+    const until = end === "time" ? new Date(h.now.getTime() + 60_000).toISOString() : end === "event" ? "Dec 7 train lands" : undefined;
+    const risk = "shared release files";
+    const launch = await runWith(h, agentLaunch(dir, { ...request, role, risk, until }));
+    expect(launch.row.risk).toBe(risk);
+    expect(launch.row.until).toBe(until);
+    expect(readLaunchJob(h.home, launch.jobId).request.risk).toBe(risk);
+    expect(readLaunchJob(h.home, launch.jobId).request.until).toBe(until);
+    expect((await runWith(h, runLaunchJob(dir, launch.jobId))).kind).toBe("action");
+    const before = await runWith(h, projectStatus(dir, { act: false }));
+    expect(before.board).toContain(`standing: worker ${role}, risk "${risk}", open 0d, until ${until ?? "not recorded"}`);
+    expect(before.board).not.toContain("past its end");
+    h.now = new Date(h.now.getTime() + (end === "time" ? 60_000 : 72 * 3_600_000));
+    const after = await runWith(h, projectStatus(dir, { act: true }));
+    expect(after.board.includes("past its end")).toBe(end !== "event");
+    const { agents, writerSchemaVersion } = await runWith(h, load(dir));
+    expect(agents[0]).toMatchObject({ state: "running", risk, ...(until ? { until } : {}) });
+    expect(writerSchemaVersion).toBe(9);
+    expect((await failWith(h, guardCatalogWriter(projectPath(dir), writerSchemaVersion ?? 0, 8))).message).toContain("schema 9 > 8");
+  });
+
+  it("refuses standing metadata on worker launches before spawning", async () => {
+    const { h, dir, request } = await setup();
+    expect((await failWith(h, agentLaunch(dir, { ...request, risk: "release" }))).message).toContain("hawk, boss, or judge");
+    expect(spawned.calls).toHaveLength(0);
   });
 
   it("refuses duplicate names, including another launch in flight", async () => {

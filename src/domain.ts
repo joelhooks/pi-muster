@@ -301,7 +301,11 @@ export const decodeWakeReceipt = Schema.decodeUnknownSync(Schema.Struct({
   ready: Schema.Boolean, receiptSaved: Schema.Boolean, permanent: Schema.NullOr(Schema.Boolean),
 }));
 
+const StandingText = Schema.String.check(Schema.isPattern(/^(?=.*\S)[^\p{Cc}\p{Zl}\p{Zp}]+$/u));
+const standingFields = { risk: Schema.optional(StandingText), until: Schema.optional(StandingText) };
+
 export const AgentLaunchRequest = Schema.Struct({
+  ...standingFields,
   action: Schema.Literals(["launch", "fork", "restore", "adopt", "restart"]),
   name: AgentName,
   machine: Schema.optional(Schema.String), role: Schema.optional(Role), lane: Schema.optional(Schema.String),
@@ -356,6 +360,7 @@ export const AgentRow = Schema.Struct({
   events: Schema.optionalKey(Schema.Array(Schema.Struct({ type: Schema.String, at: Iso, detail: Schema.String }))),
   name: AgentName,
   role: Role,
+  ...standingFields,
   /** Design-only desk, sharing its parent's lane; absent in older catalogs. */
   side: Schema.NullOr(Schema.Struct({ parent: AgentName })).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   lane: Slug,

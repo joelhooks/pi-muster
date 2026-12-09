@@ -23,7 +23,7 @@ const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 20_000;
 
 /** Bump whenever persisted fields are added, including nested structs, and teach requiredWriterSchema what needs it. Never a git SHA. */
-export const CATALOG_WRITER_SCHEMA_VERSION = 8; // 8: peon packets and receipt history; 7: lane workerTools; 6: policy machines.deny; 5: Lean Loadout
+export const CATALOG_WRITER_SCHEMA_VERSION = 9; // 9: standing-role risk and until; 8: peon packets and receipt history; 7: lane workerTools; 6: policy machines.deny; 5: Lean Loadout
 
 /**
  * The oldest writer that can rewrite this content without losing or misreading it.
@@ -31,6 +31,8 @@ export const CATALOG_WRITER_SCHEMA_VERSION = 8; // 8: peon packets and receipt h
  * fenced out only where a newer field or value is actually present.
  */
 export function requiredWriterSchema(project: Project): number {
+  // Older writers drop the reason and end condition, even on a closed row the owner may restore.
+  if (project.agents.some(row => row.risk !== undefined || row.until !== undefined)) return 9;
   // Older writers drop the bundle identity and permanent transcript custody receipt.
   if (project.packets.some(packet => packet.peon)) return 8;
   // An older writer drops workerTools on decode, and the lane's workers would launch with the wider role list.
