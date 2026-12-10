@@ -122,6 +122,10 @@ const NOTES_BRIDGE_RUNTIME: readonly string[] = [".pi/notes-bridge/events.jsonl"
  * A gate's time limit comes from project policy (rule hunt, 2026-10-17: a fixed 45 minutes cut off slower suites).
  * Running past it is a prompt naming the policy to raise, not a bare timeout.
  */
+/** Lines Muster reads from a worker-worktree create receipt, wherever they fall in it. */
+export const CLONE_RECEIPT_KEYS = "^(allocation-intent|allocation-source|base|worktree|branch|backend|slim|source|author|harvest|remove):";
+export const lastLineMatch = (text: string, pattern: RegExp): RegExpExecArray | undefined => [...text.matchAll(pattern)].at(-1) as RegExpExecArray | undefined;
+
 export const gateTimeoutMs = (project: Project) => (project.policy?.gateTimeoutMin ?? DEFAULT_GATE_TIMEOUT_MIN) * 60_000;
 const gateTimedOut = (project: Project) => (error: { readonly message: string }) => /^timed out after/.test(error.message)
   ? new GuardFailed({ guard: "gate-timeout", message: `gate ran past ${gateTimeoutMs(project) / 60_000} minutes and was stopped; nothing was landed. If the suite is slow rather than hung, raise it with project_update policy: { gateTimeoutMin: N } and packet_land again.` })
@@ -2878,14 +2882,17 @@ else
 fi
 "$@" >>"$receipt"
 status=$?
-head -n 24 "$receipt"
+# Key lines anywhere in the receipt (a hydrate prints the whole install log first), then the tail for error context.
+grep -E ${shellQuote(CLONE_RECEIPT_KEYS)} "$receipt"
+tail -n 12 "$receipt"
 exit "$status"`;
     const args = ["create", source, slug, ...(requestedBase !== null ? ["--base", requestedBase] : []), ...(hydrate ? ["--hydrate"] : [])];
     const result = yield* proc.run("sh", ["-c", capture, "muster-clone", receipt, workerWorktree, ...args], { cwd: source, timeoutMs: hydrate ? 900_000 : 300_000 }).pipe(Effect.result);
-    const out = result._tag === "Success" ? result.success.stdout : yield* must("head", ["-n", "24", receipt], { cwd: "/", timeoutMs: 10_000 }).pipe(Effect.orElseSucceed(() => ""));
-    const path = /^worktree:[ \t]+(.+)$/m.exec(out)?.[1]?.trim();
-    const branch = /^branch:[ \t]+(.+)$/m.exec(out)?.[1]?.trim();
-    const reported = /^base:[ \t]+(.+)[ \t]+([0-9a-f]{40}|[0-9a-f]{64})[ \t]*$/m.exec(out);
+    const out = result._tag === "Success" ? result.success.stdout : yield* must("grep", ["-E", CLONE_RECEIPT_KEYS, receipt], { cwd: "/", timeoutMs: 10_000 }).pipe(Effect.orElseSucceed(() => ""));
+    // worker-worktree prints its result block last, so the last match wins over any install-log line.
+    const path = lastLineMatch(out, /^worktree:[ \t]+(.+)$/gm)?.[1]?.trim();
+    const branch = lastLineMatch(out, /^branch:[ \t]+(.+)$/gm)?.[1]?.trim();
+    const reported = lastLineMatch(out, /^base:[ \t]+(.+)[ \t]+([0-9a-f]{40}|[0-9a-f]{64})[ \t]*$/gm);
     const base = reported?.[1] && reported[2] ? { ref: reported[1].trim(), sha: reported[2] } : null;
     let allocation: CloneAllocation | undefined;
     if (path && isAbsolute(path) && branch && base) {

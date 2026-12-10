@@ -53,7 +53,7 @@ When a larger squash changes the same paths, a dirty clone fails verification, o
 - A gone clone verifies against the source checkout (including its remote-tracking refs and squash patch-id); land it with `landedAs`, or record `rejected` / `no_changes` with evidence when the source lacks the commit.
 - After a worker starts a sibling branch, verify its next packet before landing or closing: successful verification records the containing branch in `clone.branch`.
 - A worker merges the target branch into its clone and reruns the full gate before reporting. A packet that does not land clean costs a round trip.
-- Workers stage by path. A clone keeps its source's ignored files, such as `.env*` and `node_modules`, and `git add -A` with a loose ignore file sweeps them in.
+- Workers stage by path. Since 2026-12-10 `worker-worktree.sh` strips inherited secret files (`.env*` included) and keeps only allowlisted ignored paths (build and cache dirs, committed `.worker-clone-keep` entries), so a worker that needs a secret leases it at run time. Staging by path still matters: `git add -A` with a loose ignore file sweeps in whatever the worker generated.
 - A watch that waits on results re-fires on items already handled unless it keeps a seen set. Append handled ids to a file, and arm the next watch in a later tool call, never in the same batch as the write. A Muster desk needs no watch for its own queue: the desk feed keeps the cursor.
 - Never edit a script while a pane runs it; bash reads the file as it goes.
 - `shitrat push` can exit 0 on failure. It pushed only when its JSON says `ok:true`. Gate pushes with `if <gate>; then push; fi`, never `gate | grep && push`.

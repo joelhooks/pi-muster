@@ -11,7 +11,7 @@ import { runWith, harness, makeRepo, sh } from "./test-support.ts";
 
 afterEach(() => vi.unstubAllEnvs());
 
-async function fixture(mode: Mode = "rift-merge", base?: string, remote = false, failure?: "head" | "hydrate" | "create" | "transport") {
+async function fixture(mode: Mode = "rift-merge", base?: string, remote = false, failure?: "head" | "hydrate" | "create" | "transport" | "noisy") {
   vi.stubEnv("MUSTER_FLEET_COMPUTE", "off");
   const h = harness();
   const origin = makeRepo(join(h.root, "origin"));
@@ -44,7 +44,8 @@ mkdir -p "$(dirname "$target")"
 git clone -q "$source" "$target"
 if [ -e ${shellQuote(injectCreateFailure)} ]; then echo 'injected create failure' >&2; exit 1; fi
 git -C "$target" checkout -q -b "worker/$3" "$sha"
-printf 'worktree: %s\\nbranch: worker/%s\\nbase: %s %s\\n' "$target" "$3" "$base" "$sha"
+${failure === "noisy" ? `printf 'worktree: /decoy/from-install-log\\n'; i=0; while [ $i -lt 40 ]; do echo "pnpm progress line $i"; i=$((i+1)); done
+` : ""}printf 'worktree: %s\\nbranch: worker/%s\\nbase: %s %s\\n' "$target" "$3" "$base" "$sha"
 `);
   if (failure === "hydrate") writeFileSync(h.workerWorktree, `if [ "\${6:-}" = --hydrate ]; then
   grep -qFx "worktree: $target" ${shellQuote(receipts)}/*.clone-receipt
@@ -146,6 +147,13 @@ describe.each([false, true])("clone local base (remote=%s)", remote => {
       expect(existsSync(`${s.target}.trashed`)).toBe(true);
       expect(readdirSync(s.receipts)).toEqual([]);
     }
+  });
+  // front-desk, 2026-12-10: a pnpm 11 hydrate log of ~25 lines pushed the result block past head -n 24, and a
+  // clean clone was recorded uncertified.
+  it("finds the result block after a long install log, and ignores an earlier look-alike line", async () => {
+    const s = await fixture("rift-merge", undefined, remote, "noisy");
+    const result = await s.launch({ hydrate: true });
+    expect(result.row).toMatchObject({ state: "running", cwd: s.target, clone: { source: s.dir, branch: "worker/worker", base: { ref: "main", sha: s.initial } } });
   });
   it("recovers the certified allocation when the helper's output is lost", async () => {
     const s = await fixture("rift-merge", undefined, remote, "transport");
