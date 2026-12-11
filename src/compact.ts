@@ -49,6 +49,16 @@ export function piCompactsFirst(threshold: number, contextWindow: number, settin
 
 type PiCompactionLookup = (model?: unknown) => PiCompaction | undefined;
 
+/**
+ * Pi 1.9.0-p17 (flowing-pi patch 9, Castor, 2026-12-11) takes a per-session line and compacts inside the run, between
+ * requests, without aborting it. compact-at only fires at agent_end, and a worker on one brief has no agent_end until it
+ * is done: approval-binder ran 22 hours at a median 263k prompt with compact-at 200000 and never compacted below Pi's
+ * 400k line. Where the API exists, Muster hands Pi the line and stands down; older Pis keep the agent_end path.
+ */
+interface InRunThreshold { setCompactionThreshold(tokens: number | null): void }
+const inRunThreshold = (pi: unknown): InRunThreshold | undefined =>
+  typeof (pi as Partial<InRunThreshold>).setCompactionThreshold === "function" ? pi as InRunThreshold : undefined;
+
 // Snapshot at session_start: a disk edit must not move the estimated auto line of an already-running Pi.
 // Resolve the active model against that same snapshot (Pi 0.79 ignores the model argument).
 const snapshotPiCompaction = (cwd: string): PiCompactionLookup | undefined => {
@@ -72,6 +82,21 @@ export function registerCompaction(pi: ExtensionAPI, env: Readonly<Record<string
   let phase: "armed" | "waiting-for-pi" | "handled" | "retrying-fallback" = "armed";
   let piCompaction: PiCompactionLookup | undefined;
   let cooldown = 0;
+  // True while Pi holds the line for this session; agent_end then has nothing to do.
+  let handedToPi = false;
+  const native = inRunThreshold(pi);
+
+  const handOver = (ctx: ExtensionContext) => {
+    handedToPi = false;
+    if (!native) return;
+    try {
+      native.setCompactionThreshold(threshold);
+      handedToPi = true;
+    } catch (error) {
+      // Pi refuses a line at or above the model's window; the agent_end path still stands down near Pi's own line.
+      if (ctx.hasUI) ctx.ui.notify(`compact-at: Pi refused ${threshold} in-run (${error instanceof Error ? error.message : String(error)}); compacting between runs`, "warning");
+    }
+  };
 
   const restore = (ctx: ExtensionContext) => {
     let value = parseThreshold(env.PI_COMPACT_AT);
@@ -92,6 +117,7 @@ export function registerCompaction(pi: ExtensionAPI, env: Readonly<Record<string
   pi.on("session_start", (_event, ctx) => {
     piCompaction = snapshot(ctx.cwd);
     restore(ctx);
+    handOver(ctx);
   });
   // MacLeod, 2026-10-26: a run that grew from the kept tail past the threshold before its first agent_end never saw
   // tokens at or below it, so a landed compaction left compact-at disarmed for good (flowing-pi ccanary: 238K, 276K,
@@ -99,7 +125,7 @@ export function registerCompaction(pi: ExtensionAPI, env: Readonly<Record<string
   pi.on("session_compact", () => { phase = "armed"; cooldown = COOLDOWN_ENDS; });
 
   pi.on("agent_end", (_event, ctx) => {
-    if (threshold === null) return;
+    if (threshold === null || handedToPi) return;
     const usage = ctx.getContextUsage();
     const tokens = usage?.tokens;
     if (tokens === null || tokens === undefined) return;
@@ -156,6 +182,7 @@ export function registerCompaction(pi: ExtensionAPI, env: Readonly<Record<string
       threshold = value;
       phase = "armed";
       pi.appendEntry(ENTRY_TYPE, { threshold: value === null ? "off" : value });
+      handOver(ctx);
       ctx.ui.notify(`compact-at: ${value ?? "off"}`, "info");
     },
   });

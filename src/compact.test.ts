@@ -149,4 +149,49 @@ describe("compact-at and Pi's own auto-compaction", () => {
     expect(broken.compacted).toEqual([450_000, 460_000]);
     expect(broken.notes).toContain("compact-at: compaction failed: provider exploded");
   });
+  // approval-binder, 2026-12-11: one brief, no agent_end for 22 hours, so compact-at 200000 never fired.
+  describe("on a Pi that compacts in-run at a per-session line (p17)", () => {
+    const nativeHarness = (refuse?: string) => {
+      const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
+      const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
+      const lines: Array<number | null> = [];
+      const pi = {
+        registerFlag: () => {}, appendEntry: () => {}, getFlag: () => undefined,
+        registerCommand: (name: string, spec: { handler: (args: string, ctx: unknown) => Promise<void> }) => commands.set(name, spec.handler),
+        on: (name: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(name, handler),
+        setCompactionThreshold: (tokens: number | null) => { if (refuse) throw new Error(refuse); lines.push(tokens); },
+      };
+      let tokens = 0;
+      const compacted: number[] = [];
+      const notes: string[] = [];
+      const ctx = {
+        cwd: "/repo", model: { provider: "claude-bridge", id: "claude-opus-5-5" }, hasUI: true,
+        sessionManager: { getEntries: () => [] },
+        getContextUsage: () => ({ tokens, contextWindow: 1_000_000, percent: null }),
+        compact: () => { compacted.push(tokens); },
+        ui: { notify: (text: string) => { notes.push(text); } },
+      };
+      registerCompaction(pi as never, { PI_COMPACT_AT: "200000" }, () => () => ({ enabled: true, reserveTokens: 600_000 }));
+      handlers.get("session_start")?.({}, ctx);
+      return { lines, compacted, notes, turn: (at: number) => { tokens = at; handlers.get("agent_end")?.({}, ctx); }, command: (args: string) => commands.get("compact-at")!(args, ctx) };
+    };
+    it("hands Pi the role line at session start and never compacts at agent_end itself", () => {
+      const h = nativeHarness();
+      expect(h.lines).toEqual([200_000]);
+      h.turn(260_000); h.turn(260_000); h.turn(390_000);
+      expect(h.compacted).toEqual([]);
+    });
+    it("hands Pi a live /compact-at change, including off", async () => {
+      const h = nativeHarness();
+      await h.command("150000");
+      await h.command("off");
+      expect(h.lines).toEqual([200_000, 150_000, null]);
+    });
+    it("falls back to compacting between runs, and says so, when Pi refuses the line", () => {
+      const h = nativeHarness("threshold 200000 is at or above the model's 200000 window");
+      expect(h.notes[0]).toContain("Pi refused 200000 in-run");
+      h.turn(260_000);
+      expect(h.compacted).toEqual([260_000]);
+    });
+  });
 });
