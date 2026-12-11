@@ -1670,8 +1670,9 @@ const verifyRemotePacket = (project: Project, lane: Lane | undefined, row: Agent
   const dirty = yield* remote.run("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: row.cwd, timeoutMs: 30_000 });
   const generated = [...(lane?.generated ?? []), ...DEFAULT_GENERATED];
   const paths = parsePorcelainZ(dirty.stdout).filter(path => !isGenerated(path, generated));
-  // Compare hashes, not file contents; private files never cross the transport.
-  const hashes = paths.length ? yield* remoteNode(row.machine, machine, `import {readFileSync} from 'node:fs';import {createHash} from 'node:crypto';console.log(JSON.stringify(process.argv.slice(2).map(p=>{try{return createHash('sha256').update(readFileSync(process.argv[1]+'/'+p)).digest('hex')}catch{return null}})));`, [row.cwd, ...paths]) : "[]";
+  // Compare hashes, not file contents; private files never cross the transport. Paths go on stdin: a clone holding an
+  // untracked store or cache tree has more paths than ssh argv can carry (cliproxy, 2026-12-11: E2BIG at 790 KB).
+  const hashes = paths.length ? yield* remoteNode(row.machine, machine, `import {readFileSync} from 'node:fs';import {createHash} from 'node:crypto';const paths=JSON.parse(readFileSync(0,'utf8'));console.log(JSON.stringify(paths.map(p=>{try{return createHash('sha256').update(readFileSync(process.argv[1]+'/'+p)).digest('hex')}catch{return null}})));`, [row.cwd], 120_000, false, JSON.stringify(paths)) : "[]";
   const remoteHashes = yield* decodeJsonWith(Schema.decodeUnknownSync(Schema.Array(Schema.NullOr(Schema.String))), hashes);
   const differing = paths.filter((path, i) => {
     const local = join(sourceOf(project, lane, row), path);

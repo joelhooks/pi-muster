@@ -1476,6 +1476,27 @@ describe("remote owner operations", () => {
     const verified = await s.run(packetVerify(s.dir, commit));
     expect(verified.checks).toContainEqual({ name: "expected repo", outcome: "pass" });
   });
+  // cliproxy, 2026-12-11 (Astra bake-off row a1-sol on pennywise): an untracked .bench/pnpm-store left in the clone put
+  // every path in the ssh argv and packet_verify died with E2BIG at 790 KB. Paths now go on stdin.
+  it("verifies a remote clone whose dirty paths cannot fit in ssh argv", async () => {
+    const s = setup(); await s.open(); const launched = await s.launch(); const cwd = launched.row.cwd;
+    writeFileSync(join(cwd, "work.txt"), "packet\n"); sh(cwd, "add", "work.txt"); sh(cwd, "commit", "-qm", "remote packet");
+    const commit = sh(cwd, "rev-parse", "HEAD").trim();
+    const store = join(cwd, ".bench", "pnpm-store");
+    mkdirSync(store, { recursive: true });
+    const count = Math.ceil((128 * 1024 + 64 * 1024) / 120);
+    for (let i = 0; i < count; i++) writeFileSync(join(store, `${String(i).padStart(5, "0")}-${"s".repeat(90)}`), "x");
+    vi.stubEnv("MUSTER_MACHINE", "remote"); vi.stubEnv("MUSTER_REMOTE_ROW", JSON.stringify(launched.row)); vi.stubEnv("MUSTER_PROJECT_SLUG", "probe");
+    await s.run(packetReport({ dir: "/not-on-remote", agent: launched.row.name, owner: launched.row.owner, cwd, commit, summary: "remote packet", checks: [] }).pipe(Effect.provideService(MusterEnv, { ...s.env, sessionId: launched.row.sessionId, home: join(s.h.root, "remote-home") })));
+    vi.unstubAllEnvs(); vi.stubEnv("MUSTER_FLEET_COMPUTE", "off"); vi.stubEnv("MUSTER_MACHINE", "");
+    // The untracked store differs from the source, so verify ends in a named check failure, not a spawn error.
+    const error = await s.run(Effect.flip(packetVerify(s.dir, commit)));
+    expect(error._tag).toBe("PacketCheckFailed");
+    const failures = "failures" in error ? (error.failures as readonly string[]).join("\n") : "";
+    expect(failures).toContain("dirty paths");
+    expect(failures).toContain(".bench/pnpm-store/00000-");
+    expect(s.calls.filter(call => call.command === "ssh").every(call => call.args.join(" ").length < 128 * 1024)).toBe(true);
+  });
   // Switchboard, #10 review: a failed read of the source's roots must name its cause, not just fail.
   it("names the exit code when the worker's machine cannot read the source repo", async () => {
     const s = setup(); await s.open(); const launched = await s.launch(); const cwd = launched.row.cwd;

@@ -386,10 +386,10 @@ export const onRemote = <A, E, R>(name: string, machine: MachineConfig, effect: 
 });
 
 /** Small read-only probes run in one bounded SSH process. JSON is decoded by the caller's domain schema. */
-export const remoteNode = (name: string, machine: MachineConfig, script: string, args: readonly string[] = [], timeoutMs = 30_000, direct = false) => Effect.gen(function* () {
+export const remoteNode = (name: string, machine: MachineConfig, script: string, args: readonly string[] = [], timeoutMs = 30_000, direct = false, input?: string) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const runner = yield* Proc;
-  const result = yield* sshProc(name, machine, runner, env.home, direct).run("node", ["--input-type=module", "-e", script, ...args], { cwd: "/", timeoutMs });
+  const result = yield* sshProc(name, machine, runner, env.home, direct).run("node", ["--input-type=module", "-e", script, ...args], { cwd: "/", timeoutMs, ...(input === undefined ? {} : { input }) });
   if (result.code !== 0) return yield* new ProcError({ command: `node on ${name}`, code: result.code, stderr: result.stderr, message: `machine ${name}: ${result.stderr.slice(-1000)}` });
   return result.stdout;
 });
