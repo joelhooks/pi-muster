@@ -19,6 +19,7 @@ Most lane rework traces back to the brief, not the worker. These eighteen patter
 - **Canary before handoff.** A change to shared machinery (a renderer, the test harness, the launch path) runs the full consumer run or a canary that touches every path, before reporting.
 - **Acceptance at the output.** Test what a person sees: the rendered text, the exact typed line, the frame at the narrowest width. Cover every input kind in a case matrix (local and remote, launch, restore and fork, legacy rows). Name what must survive. Reread acceptance lines for contradictions.
 - **Zero is not a pass.** A check that ran no tests is a skip. A test that passed on rerun hasn't been repaired.
+- **State in files, not in the head.** A long brief will be compacted mid-run. Have the worker write its progress, lists and counts to a file as it goes, and report counts from that file. Compaction kept every written entry in the 2026-12-11 cost trial, but a running count the worker kept in its replies drifted (612 claimed, 602 written).
 
 ## Reporting and landing
 
