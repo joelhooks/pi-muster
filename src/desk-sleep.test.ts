@@ -462,3 +462,39 @@ it("caps local launches at four per rolling hour and sends self-owned copies to 
   f.h.now = new Date(f.h.now.getTime() + 20 * 60_000);
   expect(await f.run(f.wake("cap-4"))).toMatchObject({ result: "restored" });
 });
+
+// Ratpress, 2026-12-03: mail sat unread after Herdr lost the desk's workspace. Wake rebuilds a gone space as restore does
+// (restore → laneOpen → ensureSpace); project_status only reports it.
+it.each([false, true])("a wake rebuilds a missing space once and restores the desk into it (owner pass first: %s)", async ownerPass => {
+  const f = await fixture();
+  f.enable();
+  await f.state("running");
+  f.drain(f.row);
+  const dead = (await f.run(load(f.dir))).spaceId!;
+  for (const [id, pane] of f.h.herdr.panes) if (pane.workspace_id === dead) f.h.herdr.panes.delete(id);
+  f.h.herdr.workspaces.delete(dead);
+  if (ownerPass) {
+    const status = await f.run(projectStatus(f.dir));
+    expect(status.notes).toContain(`project doze: workspace ${dead} is missing; space not rebuilt`);
+    expect((await f.current()).state).toBe("asleep");
+    expect(f.h.herdr.calls.some(call => call.method === "workspace.create")).toBe(false);
+  }
+  f.h.herdr.calls.length = 0;
+  const receipt = await f.run(f.wake());
+  expect(receipt).toMatchObject({ result: "restored", ready: true });
+  const project = await f.run(load(f.dir));
+  expect(project.spaceId).not.toBe(dead);
+  expect(f.h.herdr.workspaces.has(project.spaceId!)).toBe(true);
+  expect(f.h.herdr.calls.filter(call => call.method === "workspace.create")).toHaveLength(1);
+  const restored = await f.current();
+  expect(restored).toMatchObject({ state: "running", sleep: { minutes: 3 } });
+  expect(f.h.herdr.panes.get(receipt.pane!)?.workspace_id).toBe(project.spaceId);
+  expect(restored.pane?.paneId).toBe(receipt.pane);
+  // The next sleep and wake find the rebuilt space live and create no second one.
+  f.drain(restored);
+  f.h.now = new Date(f.h.now.getTime() + 10 * 60_000);
+  f.h.herdr.calls.length = 0;
+  expect(await f.run(f.wake("mail-2"))).toMatchObject({ result: "restored", ready: true });
+  expect(f.h.herdr.calls.some(call => call.method === "workspace.create")).toBe(false);
+  expect((await f.run(load(f.dir))).spaceId).toBe(project.spaceId);
+});
