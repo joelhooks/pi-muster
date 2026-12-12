@@ -1105,6 +1105,24 @@ fs.fsyncSync = fd => {
     expect(s.host.initialPrompts.at(-1)).not.toContain("did not carry");
   });
 
+  it("says loudly when the closed old Pi wrote no pi-until suspension, and stays quiet when it did", async () => {
+    const arm = (file: string) => appendFileSync(file, JSON.stringify({ type: "custom", customType: "pi-until-started",
+      data: { receipt: { id: "sig1", label: "signup check", kind: "until", intervalMs: 60_000 } }, id: "sig1", parentId: null, timestamp: new Date().toISOString() }) + "\n");
+    const lost = await setup();
+    arm(lost.launch.row.sessionFile!);
+    const missing = (await lost.run(agentLaunch(lost.dir, { action: "restart", name: lost.launch.row.name }))).notes.join("\n");
+    expect(missing).toContain(`pi-until handoff missing: the old Pi (${lost.launch.row.sessionId})`);
+    expect(missing).toContain('sig1 "signup check"');
+    const kept = await setup();
+    arm(kept.launch.row.sessionFile!);
+    const dir = join(kept.h.home, ".pi/agent/pi-until/handoff");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${kept.launch.row.sessionId}.json`), "{}");
+    const fine = (await kept.run(agentLaunch(kept.dir, { action: "restart", name: kept.launch.row.name }))).notes.join("\n");
+    expect(fine).toContain("pi-until watches hand off to the successor");
+    expect(fine).not.toContain("handoff missing");
+  });
+
   // rats-nest-desk, 2026-10-14: a fork copies ancestors' entries, so a restart listed 12 watches for 2 live.
   it("leaves out watches started before the parent session began, and lists one line per label", () => {
     const at = (iso: string) => iso;

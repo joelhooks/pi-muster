@@ -3401,6 +3401,12 @@ export function claimedLabel(home: string, project: string, agent: string, role:
   return found ? `${found.emoji} ${found.callsign} · ${role ?? agent}` : undefined;
 }
 
+/** pi-until's proof that a quitting Pi suspended its watches: its own suspension file, or a successor's claim or receipt of it. */
+export const untilHandoffWritten = (home: string, sessionId: string): boolean => {
+  const dir = join(home, ".pi/agent/pi-until/handoff");
+  if (existsSync(join(dir, `${sessionId}.json`))) return true;
+  return ["claimed", "receipts"].some(sub => { try { return readdirSync(join(dir, sub)).some(name => name.startsWith(`${sessionId}!`)); } catch { return false; } });
+};
 /** pi-until's local telemetry, the one place a cancel is recorded (pi-until writes no session entry for it). */
 const untilTelemetryPath = (home: string, env: Readonly<Record<string, string | undefined>> = process.env) =>
   env.PI_UNTIL_TELEMETRY_FILE?.trim() || join(home, ".pi/agent/pi-until/events.jsonl");
@@ -3886,6 +3892,13 @@ try {
         notes.push(!idle ? `sleep handover: old pane ${oldPane.paneId}/${oldPane.terminalId} became active or uncertain; left it open, inspect before closing` : oldPane.openedByMuster
           ? yield* closeRestartShell(dir, oldPane, false, old.machine).pipe(Effect.catch(error => Effect.succeed(`old pane close failed: ${error.message}; close only ${oldPane.paneId}/${oldPane.terminalId}`)))
           : adoptedSelfNote(oldPane));
+        // Bastion, 2026-12-12: two takeover restarts closed the old pane and pi-until never wrote its suspension, so the
+        // successor waited on handoff-pending watches that could never arrive. Silent loss becomes a loud note.
+        if (!remote && idle && oldPane.openedByMuster && watches.length) {
+          let written = untilHandoffWritten(env.home, old.sessionId);
+          for (let attempt = 0; !written && attempt < 10; attempt++) { yield* env.sleep(300); written = untilHandoffWritten(env.home, old.sessionId); }
+          if (!written) notes.push(`⚠ pi-until handoff missing: the old Pi (${old.sessionId}) wrote no suspension after its pane closed, so its watches will never reach the successor, and until list there shows them handoff-pending until the deadline. Tell the successor to re-arm these now under new ids: ${watches.join("; ")}`);
+        }
         notes.push(yield* renameRestart(binding, old.name));
         if (sleeping && takenFrom !== undefined) notes.push(yield* tellTakenOwner(project, old, takenFrom, overrides.takeover!.reason));
       }
