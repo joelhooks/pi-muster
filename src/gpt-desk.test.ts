@@ -32,3 +32,15 @@ describe("desk-class roles never run on GPT", () => {
     await runWith(h, projectUpdate(dir, { policy: { roles: { desk: { model: null } } } }));
   });
 });
+
+describe("Joel's named GPT desk exception", () => {
+  it("lets Bastion (security/desk) run on Astra 6.3 and nothing else", () => {
+    const bastion = { project: "security", row: "desk" };
+    expect(deskModelRefusal("desk", "cliproxy-codex/gpt-6.3-astra", undefined, bastion)).toBeNull();
+    expect(deskModelRefusal("desk", "cliproxy-codex/gpt-6.3-astra:max", undefined, bastion)).toBeNull();
+    expect(deskModelRefusal("desk", "cliproxy-codex/gpt-6.2-sol", undefined, bastion)).toMatch(/cannot run/);
+    expect(deskModelRefusal("desk", "cliproxy-codex/gpt-6.3-astra", undefined, { project: "security", row: "hawk" })).toMatch(/cannot run/);
+    expect(deskModelRefusal("desk", "cliproxy-codex/gpt-6.3-astra", undefined, { project: "drovr", row: "desk" })).toMatch(/cannot run/);
+    expect(deskModelRefusal("desk", "cliproxy-codex/gpt-6.3-astra")).toMatch(/cannot run/);
+  });
+});

@@ -3626,7 +3626,7 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
   }
   const notes = [...selected.notes];
   if (scoped) notes.push(`restart source proven by worker scope and pane binding: ${pane.pane_id}/${pane.terminal_id}`);
-  const deskRefusal = deskModelRefusal(old.role, selected.profile.model);
+  const deskRefusal = deskModelRefusal(old.role, selected.profile.model, undefined, { project: project.slug, row: old.name });
   if (deskRefusal) return yield* input(deskRefusal);
   const modelNote = yield* checkRunnableModel(selected.profile.model, old.cwd, { tokens: selected.live.contextTokens }, { ...selected.profile.policy?.env, ...selected.profile.env });
   if (modelNote) notes.push(modelNote);
@@ -4689,7 +4689,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       catch: (error) => input(String(error instanceof Error ? error.message : error)),
     });
     row = { ...row, profile: { ...row.profile, model: resolvedModel.model, thinking: params.thinking ?? resolvedModel.thinking ?? row.profile.thinking } };
-    const deskRefusal = deskModelRefusal(row.role, row.profile.model);
+    const deskRefusal = deskModelRefusal(row.role, row.profile.model, undefined, { project: project.slug, row: row.name });
     if (deskRefusal) return yield* input(deskRefusal);
     const modelNote = yield* checkRunnableModel(row.profile.model, row.cwd, params.action === "restore"
       ? { tokens: restoreTokens } : undefined, { ...row.profile.policy?.env, ...row.profile.env });

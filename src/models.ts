@@ -32,9 +32,15 @@ export const GPT_DESK_RULING = { ruling: "move them, gpt cant be a desl only tas
 const DESK_CLASS: readonly Role[] = ["desk", "hawk", "boss"];
 export const isGptRoute = (model: string) => /^(openai-codex|cliproxy-codex|openai)\//i.test(model) || /(^|\/)gpt-/i.test(model);
 /** Harm: a desk, hawk or boss on GPT, which Joel ruled out. Workers and judges are unaffected. */
-export function deskModelRefusal(role: Role, model: string, aliases: Readonly<Record<string, string>> = DEFAULT_ALIASES): string | null {
+/** Joel's named exceptions to GPT_DESK_RULING: one row of one project, on one exact route. The rule stands for every other desk. */
+export const GPT_DESK_EXCEPTIONS: ReadonlyArray<{ project: string; row: string; model: string; ruling: string; date: string }> = [
+  // Joel, 2026-12-12 14:40Z (Switchboard session 01a23c83), Bastion is security/desk.
+  { project: "security", row: "desk", model: "cliproxy-codex/gpt-6.3-astra", ruling: "put bastion on astra 6.3 with persistent", date: "2026-12-12" },
+];
+export function deskModelRefusal(role: Role, model: string, aliases: Readonly<Record<string, string>> = DEFAULT_ALIASES, at?: { project: string; row: string }): string | null {
   const name = model.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, "");
   const route = name.includes("/") ? name : aliases[name] ?? name;
+  if (at && GPT_DESK_EXCEPTIONS.some(e => e.project === at.project && e.row === at.row && e.model === route)) return null;
   return DESK_CLASS.includes(role) && isGptRoute(route)
     ? `${role} rows cannot run on ${route}. Joel, ${GPT_DESK_RULING.date}: "${GPT_DESK_RULING.ruling}". GPT routes are for workers and judges. Next: the same call with model: "opus".`
     : null;
