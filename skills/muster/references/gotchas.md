@@ -86,3 +86,4 @@ Restore is not an ownership handover. To take the catalog's open rows explicitly
 - `agent_close` removes a worker's clone. Its restore command still names that cwd, so restore into a fresh clone (`cwd`) or fork from the row.
 - A pane that comes back after `/new` may be on the pane's default model. Restore from the catalog when the context is worth keeping.
 - A desk restored with a plain `pi --session` loses its queue digest. Its row carries `HERDR_DESK_PROJECT` and the desk extension.
+- A sleeping desk wakes only if its Rat King name is in the nest alarm's `alarm.wakeOnMail` list on Sloat. A desk put to sleep (`sleepMinutes`) without being listed never wakes, and its mail waits unread with no error anywhere: Ratpress lost Dec 3–5 that way, and the live canary test on 2026-12-12 proved it. Before sleeping a desk, ask rats-nest/rats-nest-desk to list it.
