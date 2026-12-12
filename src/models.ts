@@ -30,12 +30,14 @@ function refuse(model: string, project?: string, role?: Role) {
 /** Joel, 2026-12-06 22:46Z (Switchboard session 01a23c83): desk-class roles never run on GPT; workers and judges may. */
 export const GPT_DESK_RULING = { ruling: "move them, gpt cant be a desl only task workers", date: "2026-12-06" } as const;
 const DESK_CLASS: readonly Role[] = ["desk", "hawk", "boss"];
-export const isGptRoute = (model: string) => /^(openai-codex|cliproxy-codex|openai)\//i.test(model) || /(^|\/)gpt-/i.test(model);
+export const isGptRoute = (model: string) => /^(openai-codex|cliproxy-codex(-persistent)?|openai)\//i.test(model) || /(^|\/)gpt-/i.test(model);
 /** Harm: a desk, hawk or boss on GPT, which Joel ruled out. Workers and judges are unaffected. */
 /** Joel's named exceptions to GPT_DESK_RULING: one row of one project, on one exact route. The rule stands for every other desk. */
 export const GPT_DESK_EXCEPTIONS: ReadonlyArray<{ project: string; row: string; model: string; ruling: string; date: string }> = [
   // Joel, 2026-12-12 14:40Z (Switchboard session 01a23c83), Bastion is security/desk.
   { project: "security", row: "desk", model: "cliproxy-codex/gpt-6.3-astra", ruling: "put bastion on astra 6.3 with persistent", date: "2026-12-12" },
+  // Joel, 2026-12-12 15:05Z, same session: "update pi as needed to get persistemt or uae medium". Persistent mode is this provider alias.
+  { project: "security", row: "desk", model: "cliproxy-codex-persistent/gpt-6.3-astra", ruling: "put bastion on astra 6.3 with persistent", date: "2026-12-12" },
 ];
 export function deskModelRefusal(role: Role, model: string, aliases: Readonly<Record<string, string>> = DEFAULT_ALIASES, at?: { project: string; row: string }): string | null {
   const name = model.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, "");

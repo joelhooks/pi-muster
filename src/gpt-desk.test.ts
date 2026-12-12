@@ -42,5 +42,7 @@ describe("Joel's named GPT desk exception", () => {
     expect(deskModelRefusal("desk", "cliproxy-codex/gpt-6.3-astra", undefined, { project: "security", row: "hawk" })).toMatch(/cannot run/);
     expect(deskModelRefusal("desk", "cliproxy-codex/gpt-6.3-astra", undefined, { project: "drovr", row: "desk" })).toMatch(/cannot run/);
     expect(deskModelRefusal("desk", "cliproxy-codex/gpt-6.3-astra")).toMatch(/cannot run/);
+    expect(deskModelRefusal("desk", "cliproxy-codex-persistent/gpt-6.3-astra:max", undefined, bastion)).toBeNull();
+    expect(deskModelRefusal("desk", "cliproxy-codex-persistent/gpt-6.3-astra", undefined, { project: "drovr", row: "desk" })).toMatch(/cannot run/);
   });
 });
