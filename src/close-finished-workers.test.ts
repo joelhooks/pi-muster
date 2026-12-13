@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { FINISHED_WORKER_IDLE_MS, agentLaunchForeground, finishedWorkerHold, laneOpen, packetLand, packetReport, packetVerify, projectOpen, projectStatus } from "./ops.ts";
+import { FINISHED_WORKER_IDLE_MS, agentLaunchForeground, finishedWorkerHold, refusalCause, sweepSkipAlarm, laneOpen, packetLand, packetReport, packetVerify, projectOpen, projectStatus } from "./ops.ts";
 import { load, mutate } from "./store.ts";
 import { forkHarness, harness, makeRepo, runWith, sh } from "./test-support.ts";
 
@@ -119,6 +119,34 @@ describe("owner pass closes finished workers", () => {
     expect((await f.current()).state).toBe("landed");
   });
 
+  it("leaves a worker in a pane Muster did not open, with one alarm", async () => {
+    const f = await fixture();
+    f.idle();
+    await runWith(f.h, mutate(f.dir, project => Effect.succeed([{ ...project, agents: project.agents.map(row => ({ ...row, pane: row.pane && { ...row.pane, openedByMuster: false } })) }, undefined] as const)));
+    const first = await f.status();
+    expect((await f.current()).state).toBe("landed");
+    expect(f.h.herdr.panes.has(f.row.pane!.paneId)).toBe(true);
+    expect(f.text(first)).toContain("auto-close refused: worker is a finished worker but stays open: its pane was not opened by Muster");
+    f.idle();
+    expect(f.text(await f.status())).not.toContain("auto-close refused");
+  });
+
+  // A landed worker running a long gate for its next packet: Herdr keeps the pane working, and the journal shows the call.
+  it("leaves a worker whose journal has a tool call with no result, even when the pane reads idle", async () => {
+    const f = await fixture();
+    appendFileSync(f.row.sessionFile!, JSON.stringify({ type: "message", id: "m-gate", parentId: null, timestamp: "2026-09-29T05:00:00.000Z",
+      message: { role: "assistant", content: [{ type: "toolCall", id: "call-gate", name: "bash", arguments: { command: "muster-heavy gate" } }], stopReason: "toolUse" } }) + "\n");
+    f.idle();
+    const first = await f.status();
+    expect((await f.current()).state).toBe("landed");
+    expect(f.text(first)).toContain("tool call with no result");
+    appendFileSync(f.row.sessionFile!, JSON.stringify({ type: "message", id: "m-result", parentId: "m-gate", timestamp: "2026-09-29T05:01:00.000Z",
+      message: { role: "toolResult", toolCallId: "call-gate", content: [{ type: "text", text: "ok" }] } }) + "\n");
+    f.idle();
+    await f.status();
+    expect((await f.current()).state).toBe("closed");
+  });
+
   it("leaves a worker with an armed pi-until watch, with one alarm", async () => {
     const f = await fixture();
     appendFileSync(f.row.sessionFile!, JSON.stringify({ type: "custom", customType: "pi-until-started", id: "e-w1", parentId: null, timestamp: "2026-09-29T05:00:00.000Z",
@@ -144,10 +172,27 @@ describe("owner pass closes finished workers", () => {
     expect(alarm.length).toBeGreaterThan(0);
     expect(alarm[0]).toContain("no harvest proof");
     expect(alarm[0]).toContain("agent_close name:worker");
+    // A new HEAD with the same cause does not alarm again.
+    f.commit(f.row.cwd, "unlanded-2.txt", "still not landed");
     f.idle();
     const second = await f.status();
     expect(f.text(second)).not.toContain("auto-close refused");
     expect((await f.current()).state).toBe("landed");
+  });
+});
+
+describe("alarm dedupe", () => {
+  it("says a pass-wide skip once until the pass succeeds or the cause changes", () => {
+    const dir = `/sweep-${Math.random()}`;
+    expect(sweepSkipAlarm(dir, "launch sidecar: bad json at 12")).toContain("auto-close of finished workers skipped");
+    expect(sweepSkipAlarm(dir, "launch sidecar: bad json at 40")).toBeNull();
+    expect(sweepSkipAlarm(dir, "catalog locked")).toContain("catalog locked");
+    expect(sweepSkipAlarm(dir, null)).toBeNull();
+    expect(sweepSkipAlarm(dir, "catalog locked")).toContain("catalog locked");
+  });
+  it("compares refusal causes without commit ids and counts", () => {
+    expect(refusalCause("unreachable: /c; HEAD 0123456789abcdef0123456789abcdef01234567")).toBe(refusalCause("unreachable: /c; HEAD fedcba9876543210fedcba9876543210fedcba98"));
+    expect(refusalCause("dirty: /c")).not.toBe(refusalCause("unreachable: /c"));
   });
 });
 
