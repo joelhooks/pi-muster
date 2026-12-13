@@ -83,6 +83,7 @@ Restore is not an ownership handover. To take the catalog's open rows explicitly
 - Owner mail is Rat King mail, separate from Joel's desk queue; pi-ratking shows it. `owner_inbox` and `owner_reply` are retired refusals: use `ratking pending` and `ratking reply`, and drop them from recurring passes at their next re-arm. A failed send is retried for up to about 3 minutes, then returns NOT DELIVERED; send it again. Nothing is parked, so a long wait is the retry, not a hang.
 
 - `IllegalTransition … expected verified` from `agent_close` can mean the desk still has the pre-`3332978` CLOSE caller loaded; restart the desk before judging the landed fix, and do not treat a retry on old code as live proof.
+- The owner pass (`project_status`, act) closes your own local workers that are landed, have no open packet, sit in an idle pane and whose journal has been quiet 30 minutes. A clone without harvest proof or an armed watch leaves the row open with one `auto-close refused:` line; close it by hand after fixing the cause.
 - `agent_close` removes a worker's clone. Its restore command still names that cwd, so restore into a fresh clone (`cwd`) or fork from the row.
 - A pane that comes back after `/new` may be on the pane's default model. Restore from the catalog when the context is worth keeping.
 - A desk restored with a plain `pi --session` loses its queue digest. Its row carries `HERDR_DESK_PROJECT` and the desk extension.
