@@ -68,7 +68,7 @@ import {
 } from "./herdr.ts";
 import type { PaneInfo, Proof } from "./herdr.ts";
 import { untilJournalLines } from "./restart-snapshot.ts";
-import { effectiveDistill, fleetDistill, restartDistill } from "./restart-distill.ts";
+import { effectiveDistill, fleetDistill, restartDistill, restartToolsSettled } from "./restart-distill.ts";
 import type { AgentEvent } from "./machines.ts";
 import { PANE_GONE_STATES, PROCESS_STATES, stepPacket, stepLaunchJob, stepAgent, stepDelivery, stepLane, stepProject } from "./machines.ts";
 import { basePathsExceptLanding, blindReviewNote, changedLines, evidenceNote, reviewBrief, staleEvidence } from "./packet-evidence.ts";
@@ -6385,8 +6385,13 @@ export const packetLand = (dir: string, params: PacketLandInput) =>
         return [updated, recorded.packet] as const;
       }),
     );
-    const tokens = yield* publishTokens(yield* load(dir));
-    return { packet: saved, note, notes: [tokens] };
+    const landedProject = yield* load(dir);
+    const tokens = yield* publishTokens(landedProject);
+    const worker = landedProject.agents.find(agent => agent.name === packet.agent);
+    const done = outcome !== "rejected" && worker?.role === "worker" && worker.state !== "closed" &&
+      !landedProject.packets.some(other => !other.peon && other.agent === packet.agent && !TERMINAL_PACKET_STATES.includes(other.state));
+    const next = done ? [`Next: agent_close ${packet.agent} when it has no more work; the owner pass closes it after ${FINISHED_WORKER_IDLE_MS / 60_000}m idle.`] : [];
+    return { packet: saved, note, notes: [tokens, ...next] };
   });
 
 // ---------- desk ----------
@@ -6479,6 +6484,100 @@ export interface StatusInput {
   /** Explicit handover: adopt all non-closed rows without restarting their panes. */
   readonly takeover?: boolean | undefined;
 }
+
+/**
+ * Sloat memory sweep, 2026-12-13: 54 finished worker rows held about 54 GiB in a slice that does not swap, and only a
+ * hand sweep across 11 desks freed it. A worker is finished when its row is `landed` (committed or no_changes; a rejected
+ * packet sends the row back to running for rework), every packet it reported is terminal, no launch is in flight, its
+ * pane is idle or done, and its journal has been quiet this long. Several packets can come from one session, so the quiet
+ * journal is what tells a finished worker from one working toward its next packet.
+ */
+export const FINISHED_WORKER_IDLE_MS = 30 * 60_000;
+const AUTOCLOSE_REFUSED = "AUTOCLOSE_REFUSED";
+/** A refusal's cause without the commit ids and counts that change between passes, so a new HEAD alone does not re-alarm. */
+export const refusalCause = (why: string) => why.replace(/\b[0-9a-f]{7,64}\b/g, "<sha>").replace(/\d+/g, "#");
+/** The last pass-wide skip per project, kept for this process only, so one broken read is not repeated every pass. */
+const lastSweepSkip = new Map<string, string>();
+/** The pass-wide skip alarm, or null when the last pass in this process already said the same; null message clears. */
+export function sweepSkipAlarm(dir: string, message: string | null): string | null {
+  if (message === null) { lastSweepSkip.delete(dir); return null; }
+  const alarm = `auto-close of finished workers skipped: ${message}`;
+  const repeat = lastSweepSkip.get(dir) === refusalCause(alarm);
+  lastSweepSkip.set(dir, refusalCause(alarm));
+  return repeat ? null : alarm;
+}
+
+/** Why a row is not a finished worker the pass may close; null when it is one. Pure. */
+export function finishedWorkerHold(project: Project, row: AgentRow, owner: string, pane: { readonly agent_status?: string | undefined } | undefined, journalMtimeMs: number | null, nowMs: number, launchInFlight: boolean): string | null {
+  if (row.role !== "worker" || row.side) return "not a worker";
+  if (row.owner !== owner) return "owned by another session";
+  if (row.state !== "landed") return `state ${row.state}`;
+  if (row.machine !== "local") return "remote row";
+  const packets = project.packets.filter(packet => !packet.peon && packet.agent === row.name);
+  if (!packets.length) return "no packet";
+  if (packets.some(packet => !TERMINAL_PACKET_STATES.includes(packet.state))) return "open packet";
+  if (launchInFlight) return "launch in flight";
+  if (!pane || (pane.agent_status !== "idle" && pane.agent_status !== "done")) return `pane ${pane?.agent_status ?? "missing"}`;
+  if (journalMtimeMs === null) return "no journal";
+  if (nowMs - journalMtimeMs < FINISHED_WORKER_IDLE_MS) return "journal active";
+  return null;
+}
+
+/**
+ * Owner pass only: close this session's finished workers through agent_close, which keeps the transcript and leaves the
+ * restore command on the row. A clone without harvest proof, an armed pi-until watch or any other refusal leaves the row
+ * open with one alarm, recorded as a row event so an unchanged refusal is not repeated every pass.
+ */
+const closeFinishedWorkers = (dir: string, panes: readonly PaneInfo[], sources: ReapSources) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const project = yield* load(dir);
+  const jobs = yield* Effect.try({ try: () => readLaunchJobs(env.home), catch: error => new InputError({ message: `launch sidecar: ${String(error)}` }) });
+  const closed: { name: string; note: string }[] = [];
+  const alarms: string[] = [];
+  const now = env.now().getTime();
+  for (const row of project.agents) {
+    const pane = row.pane ? panes.find(candidate => candidate.terminal_id === row.pane!.terminalId) : undefined;
+    const mtime = row.sessionFile ? sessionMtimeMs(row.sessionFile) : null;
+    if (finishedWorkerHold(project, row, env.sessionId, pane, mtime, now, findLaunchJob(jobs, project.slug, row) !== undefined)) continue;
+    let refusal: string | null = null;
+    // Herdr's Pi integration reports working from agent_start until agent_settled, so a long tool call keeps the pane
+    // working. The journal is the second witness: a tool call with no result means the turn is not over.
+    let settled = false;
+    try { settled = restartToolsSettled(row.sessionFile!); } catch { settled = false; }
+    // agent_close leaves the Pi in a pane Muster did not open running: the row would read closed and free nothing.
+    if (!row.pane?.openedByMuster) refusal = "its pane was not opened by Muster, so agent_close would leave its Pi running; /quit that Pi first";
+    else if (!settled) refusal = "its journal has a tool call with no result (or does not read), so its turn may not be over";
+    if (!refusal && row.clone) {
+      // agent_close would close the pane and then keep the clone; prove the harvest first so the row stays whole.
+      const assessment = yield* cloneOnMachine(row, source => Effect.gen(function* () {
+        const proc = yield* Proc;
+        if ((yield* proc.run("test", ["-d", row.cwd], { cwd: "/", timeoutMs: 10_000 })).code !== 0) return null;
+        // Transcripts in the clone are rescued before removal, so they never block a close.
+        const transcripts = parsePorcelainZ(yield* git(row.cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all")).filter(isTranscriptPath);
+        return yield* cloneReapAssessment(project, row, source, false, sources, transcripts);
+      }), reapBase(project, row)).pipe(Effect.catch(error => Effect.succeed({ safe: false, force: false, detail: `clone check failed: ${error.message}` })));
+      if (assessment && !assessment.safe) refusal = `clone has no harvest proof: ${assessment.detail}`;
+    }
+    if (!refusal) {
+      const result = yield* agentClose(dir, { name: row.name }).pipe(Effect.result);
+      if (result._tag === "Success") {
+        closed.push({ name: row.name, note: `closed finished worker ${row.name} (landed, idle ${Math.floor((now - mtime!) / 60_000)}m); restore keeps its session${result.success.cloneError ? `; ${result.success.cloneError}` : ""}` });
+        continue;
+      }
+      refusal = result.failure.message;
+    }
+    const why = refusal.split("\n")[0]!.slice(0, 400);
+    const fresh = yield* mutate(dir, current => Effect.sync(() => {
+      const latest = current.agents.find(agent => agent.name === row.name);
+      if (!latest || latest.owner !== env.sessionId || latest.sessionId !== row.sessionId || latest.state === "closed") return [current, false] as const;
+      const prior = [...(latest.events ?? [])].reverse().find(event => event.type === AUTOCLOSE_REFUSED);
+      if (prior && refusalCause(prior.detail) === refusalCause(why)) return [current, false] as const;
+      return [withRow(current, { ...latest, events: [...(latest.events ?? []), { type: AUTOCLOSE_REFUSED, at: iso(env), detail: why }] }), true] as const;
+    }));
+    if (fresh) alarms.push(`auto-close refused: ${row.name} is a finished worker but stays open: ${why}; close by hand: agent_close name:${row.name}`);
+  }
+  return { closed, alarms };
+});
 
 export const projectStatus = (dir: string, params: StatusInput = {}, judge?: WatchdogJudge) =>
   Effect.gen(function* () {
@@ -6908,6 +7007,20 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         }));
         if (recorded && landing) autolandNotes.push(`autoland: ${packet.id.slice(0, 8)} → ${landing.sha.slice(0, 8)}${landing.how === "squash" ? ` (PR #${landing.pr})` : ""}`);
       }
+    }
+    if (act && !endSession) {
+      const sweep = yield* closeFinishedWorkers(dir, panes, reapSources).pipe(
+        Effect.tap(() => Effect.sync(() => sweepSkipAlarm(dir, null))),
+        Effect.catch(error => Effect.sync(() => {
+          const alarm = sweepSkipAlarm(dir, error.message);
+          return { closed: [], alarms: alarm ? [alarm] : [] };
+        })));
+      for (const { name, note } of sweep.closed) {
+        autolandNotes.push(note);
+        const index = lines.findIndex(line => line.name === name);
+        if (index >= 0) lines[index] = { ...lines[index]!, state: "closed", pane: null, action: "closed: finished worker" };
+      }
+      recoveryNotes.push(...sweep.alarms);
     }
     const final = yield* load(dir);
     const label = yield* keepSpaceLabel(final, act);
