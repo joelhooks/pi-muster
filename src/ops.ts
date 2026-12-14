@@ -6848,24 +6848,36 @@ function readLifecycleMemory(dir: string): Record<string, string> {
 const LIMIT_RANK: Record<string, number> = { warn: 1, alarm: 2 };
 
 /** Which alarms are new since the last pass, and the memory to keep. Pure. */
-export function freshLifecycleAlarms(prior: Readonly<Record<string, string>>, alarms: readonly LifecycleAlarm[], keep: readonly string[]): { fresh: LifecycleAlarm[]; next: Record<string, string> } {
+export function freshLifecycleAlarms(prior: Readonly<Record<string, string>>, alarms: readonly LifecycleAlarm[], keep: readonly string[], cap = Infinity): { fresh: LifecycleAlarm[]; next: Record<string, string>; deferred: Record<string, number> } {
   const next: Record<string, string> = {};
   for (const key of keep) if (prior[key] !== undefined) next[key] = prior[key];
   const fresh: LifecycleAlarm[] = [];
+  const deferred: Record<string, number> = {};
+  const shown: Record<string, number> = {};
   for (const alarm of alarms) {
     const before = prior[alarm.key];
-    if (alarm.rank === undefined) {
-      next[alarm.key] = alarm.kind;
-      if (before !== alarm.kind) fresh.push(alarm);
-      continue;
-    }
     // A ranked alarm keeps the highest level it reached until it clears, so 20, 19, 20 clones is one crossing, not three.
     const was = LIMIT_RANK[before ?? ""] ?? 0;
-    next[alarm.key] = was > alarm.rank ? before! : alarm.kind;
-    if (was < alarm.rank) fresh.push(alarm);
+    const isNew = alarm.rank === undefined ? before !== alarm.kind : was < alarm.rank;
+    const kind = alarm.rank !== undefined && was > alarm.rank ? before! : alarm.kind;
+    const kindClass = alarm.key.split(":", 1)[0]!;
+    if (isNew && (shown[kindClass] ?? 0) >= cap) {
+      // Over the pass's share: unsaid, so the memory keeps what it had and a later pass says it.
+      deferred[kindClass] = (deferred[kindClass] ?? 0) + 1;
+      if (before !== undefined) next[alarm.key] = before;
+      continue;
+    }
+    next[alarm.key] = kind;
+    if (isNew) { fresh.push(alarm); shown[kindClass] = (shown[kindClass] ?? 0) + 1; }
   }
-  return { fresh, next };
+  return { fresh, next, deferred };
 }
+/**
+ * New lifecycle alarms said per class (lane, deliver, packet, clone, limit) in one pass. The first pass over drovr's
+ * catalog found 247 stale packets and 95 outlived clones; the rest wait for later passes instead of flooding the board.
+ */
+export const LIFECYCLE_ALARMS_PER_CLASS = 10;
+const LIFECYCLE_CLASS_LABEL: Record<string, string> = { lane: "lane", deliver: "owed-proof", packet: "stale-packet", clone: "outlived-clone", limit: "clone-limit" };
 
 const lifecycleSweep = (dir: string, act: boolean, panes: readonly PaneInfo[], presence: ReadonlyMap<string, boolean | null>, holds: ReadonlyMap<string, string>) => Effect.gen(function* () {
   const env = yield* MusterEnv;
@@ -6885,7 +6897,8 @@ const lifecycleSweep = (dir: string, act: boolean, panes: readonly PaneInfo[], p
     alarms.push({ key: `lane:${slug}`, kind: `close failed: ${alarmKind(why)}`, text: `lane finished but open: ${slug}: the owner pass could not close it: ${why}; close by hand: lane_close ${JSON.stringify({ slug })}` });
   }
   const prior = readLifecycleMemory(dir);
-  const { fresh, next } = freshLifecycleAlarms(prior, alarms, plan.keep);
+  const { fresh, next, deferred } = freshLifecycleAlarms(prior, alarms, plan.keep, LIFECYCLE_ALARMS_PER_CLASS);
+  for (const [kindClass, count] of Object.entries(deferred)) notes.push(`${count} more ${LIFECYCLE_CLASS_LABEL[kindClass] ?? kindClass} alarms wait for later passes (${LIFECYCLE_ALARMS_PER_CLASS} a pass, so the board is not flooded)`);
   if (act && JSON.stringify(Object.entries(prior).sort()) !== JSON.stringify(Object.entries(next).sort())) {
     const path = lifecycleMemoryPath(dir);
     yield* Effect.try({ try: () => {

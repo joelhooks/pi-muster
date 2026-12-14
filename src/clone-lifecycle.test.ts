@@ -292,6 +292,18 @@ describe("lifecycle alarm dedupe", () => {
     expect(pass([])).toEqual([]);
     expect(pass([alarm("limit:h:r", "warn", 1)])).toEqual(["warn"]);
   });
+  it("says at most the cap of new alarms per class in a pass and leaves the rest unsaid for later passes", () => {
+    const many = [...Array.from({ length: 5 }, (_, i) => alarm(`packet:${i}`, "reported")), alarm("lane:a", "finished"), alarm("limit:h:r", "alarm", 2)];
+    const first = freshLifecycleAlarms({ "packet:4": "verified" }, many, [], 2);
+    expect(first.fresh.map(entry => entry.key)).toEqual(["packet:0", "packet:1", "lane:a", "limit:h:r"]);
+    expect(first.deferred).toEqual({ packet: 3 });
+    expect(first.next).toEqual({ "packet:0": "reported", "packet:1": "reported", "packet:4": "verified", "lane:a": "finished", "limit:h:r": "alarm" });
+    const second = freshLifecycleAlarms(first.next, many, [], 2);
+    expect(second.fresh.map(entry => entry.key)).toEqual(["packet:2", "packet:3"]);
+    const third = freshLifecycleAlarms(second.next, many, [], 2);
+    expect(third.fresh.map(entry => entry.key)).toEqual(["packet:4"]);
+    expect(freshLifecycleAlarms(third.next, many, [], 2).fresh).toEqual([]);
+  });
   it("carries a key it could not judge this pass", () => {
     expect(freshLifecycleAlarms({ "clone:x": "open: landed", "clone:y": "kept" }, [], ["clone:x"]).next).toEqual({ "clone:x": "open: landed" });
   });
