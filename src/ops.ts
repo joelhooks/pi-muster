@@ -200,8 +200,28 @@ const sessionRestore = (profile: LaunchProfile, file: string | null, project: Pr
  * path-scoped dcg allow doesn't scope its target, so a worker told only "clean it" piled scratch up (remote1, 2026-10-15).
  */
 export function scratchCleanupNote(scratch: string): string {
-  return `Your scratch path is ${scratch}. This row owns it. Clean your disposable scratch before close with \`gio trash <path>\` on Linux or \`trash <path>\` on macOS: it is reversible and dcg allows it. Never use \`rm -rf\` or \`find -delete\`. Report anything that must survive. Close removes the directory only if empty. If dcg refuses cleanup, stop and report the path and size; do not try a second destructive command.`;
+  return `Your scratch path is ${scratch}. This row owns it. Leave disposable scratch there: agent_close deletes the whole directory when the row closes, unless it holds git metadata. Move anything that must survive out of it before you report, and say where. Do not delete or trash scratch yourself: no \`rm -rf\`, no \`find -delete\`, no \`gio trash\` (the Trash is never emptied and fills the host's disk).`;
 }
+
+/** Deletes a closed row's remote scratch on its host (pennywise, 2026-12-14: rows told to \`gio trash\` their scratch piled
+ * 150 GiB into a Trash nothing empties). Walks without following links; any \`.git\` keeps the whole directory. Prints one JSON line. */
+export const SCRATCH_REMOVE_SCRIPT = `import {existsSync,lstatSync,readdirSync,rmSync} from 'node:fs'; import {join} from 'node:path';
+const dir=process.argv[1]; const out=v=>console.log(JSON.stringify(v));
+if(!existsSync(dir)) { out({result:'absent'}); process.exit(0); }
+const top=lstatSync(dir); if(!top.isDirectory()||top.isSymbolicLink()) { out({result:'kept',why:'not a plain directory'}); process.exit(0); }
+let files=0, bytes=0; const stack=[dir];
+while(stack.length){ const cur=stack.pop(); for(const name of readdirSync(cur)){ const path=join(cur,name);
+  if(name==='.git') { out({result:'kept',why:'git metadata at '+path.slice(dir.length+1)}); process.exit(0); }
+  const st=lstatSync(path); if(st.isDirectory()) stack.push(path); else { files++; bytes+=st.size; } } }
+rmSync(dir,{recursive:true}); out({result:'removed',files,bytes});`;
+const scratchReceipt = (scratch: string, raw: string) => {
+  try {
+    const got = JSON.parse(raw.trim().split("\n").at(-1) ?? "") as { result?: string; why?: string; files?: number; bytes?: number };
+    if (got.result === "removed") return `owned scratch removed: ${scratch} (${got.files ?? 0} files, ${Math.round((got.bytes ?? 0) / 1048576)} MiB)`;
+    if (got.result === "absent") return `no scratch left: ${scratch}`;
+    return `scratch kept: ${scratch}: ${got.why ?? "unknown"}; remove it by hand if it is disposable`;
+  } catch { return `scratch kept: ${scratch}: no readable receipt from the host`; }
+};
 
 /** Current and legacy scratch note paths. This filters profile inputs; it does not authorize deletion. */
 export const isScratchNote = (path: string, promptDir: string) => dirname(path) === promptDir && /^m-[0-9a-f-]{36}\.(?:context\.)?prompt\.txt$/.test(basename(path));
@@ -1032,9 +1052,9 @@ const remoteClose = (dir: string, project: Project, row: AgentRow, params: Agent
   if (isAbsolute(remoteHome)) {
     notes.push(...(yield* cleanupRemoteBrief(row.machine, machine, join(remoteHome, ".cache/muster-transfers", project.slug, row.name))));
     const scratch = join(remoteHome, ".cache", project.slug, row.name);
-    const runner = yield* Proc;
-    const removed = yield* sshProc(row.machine, machine, runner, env.home).run("rmdir", ["--", scratch], { cwd: "/", timeoutMs: 10_000 });
-    notes.push(removed.code === 0 ? `empty owned scratch removed: ${scratch}` : `scratch kept (nonempty or unavailable): ${scratch}; no destructive retry`);
+    notes.push(yield* remoteNode(row.machine, machine, SCRATCH_REMOVE_SCRIPT, [scratch], 120_000).pipe(
+      Effect.map(raw => scratchReceipt(scratch, raw)),
+      Effect.catch(error => Effect.succeed(`scratch kept: ${scratch}: ${error.message.slice(-200)}`))));
   }
 
   const closed = yield* mutate(dir, current => Effect.gen(function* () {

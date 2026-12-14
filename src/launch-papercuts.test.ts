@@ -1,9 +1,10 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
-import { isScratchNote, readableBrief, scratchCleanupNote } from "./ops.ts";
+import { isScratchNote, readableBrief, scratchCleanupNote, SCRATCH_REMOVE_SCRIPT } from "./ops.ts";
 
 describe("launch papercuts (drovr, 2026-10-11)", () => {
   it("recognises only Muster's own per-attempt scratch note, so a retry replaces it instead of stacking", () => {
@@ -20,11 +21,41 @@ describe("launch papercuts (drovr, 2026-10-11)", () => {
     await expect(Effect.runPromise(readableBrief(join(dir, "never.md")))).rejects.toThrow("brief is not readable");
   }, 10_000);
   // Ernestine for Joel, 2026-10-15: workers reached for a recursive force delete, dcg denied it, and scratch piled up on remote1.
-  it("names a cleanup dcg allows in the remote scratch note, and forbids the denied deletes", () => {
+  // pennywise and front-desk, 2026-12-14: rows told to `gio trash` scratch filled a Trash nothing empties (150 GiB).
+  it("tells the row that close deletes its scratch, and forbids deleting or trashing it by hand", () => {
     const note = scratchCleanupNote("/home/alice/.cache/drovr/merge-train");
     expect(note).toContain("Your scratch path is /home/alice/.cache/drovr/merge-train.");
-    expect(note).toContain("`gio trash <path>` on Linux");
-    expect(note).toContain("`trash <path>` on macOS");
-    expect(note).toMatch(/Never use `rm -r[f]` or `find -delete`/);
+    expect(note).toContain("agent_close deletes the whole directory");
+    expect(note).toContain("no `gio trash`");
+    expect(note).not.toMatch(/with `gio trash/);
+  });
+
+  describe("remote scratch removal on close", () => {
+    const run = (dir: string) => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", SCRATCH_REMOVE_SCRIPT, dir], { encoding: "utf8" }).trim());
+    it("deletes a plain scratch tree and counts what it removed", () => {
+      const dir = join(mkdtempSync(join(tmpdir(), "scratch-")), "row");
+      mkdirSync(join(dir, "mysql/data"), { recursive: true });
+      writeFileSync(join(dir, "gate.log"), "x".repeat(10));
+      writeFileSync(join(dir, "mysql/data/ibdata1"), "y".repeat(20));
+      expect(run(dir)).toEqual({ result: "removed", files: 2, bytes: 30 });
+      expect(existsSync(dir)).toBe(false);
+    });
+    it("keeps the whole tree when any git metadata is inside", () => {
+      const dir = join(mkdtempSync(join(tmpdir(), "scratch-")), "row");
+      mkdirSync(join(dir, "copy/.git"), { recursive: true });
+      writeFileSync(join(dir, "note.txt"), "keep");
+      expect(run(dir)).toEqual({ result: "kept", why: "git metadata at copy/.git" });
+      expect(existsSync(join(dir, "note.txt"))).toBe(true);
+    });
+    it("removes a link without touching what it points at, and reports an absent directory", () => {
+      const base = mkdtempSync(join(tmpdir(), "scratch-"));
+      const outside = join(base, "outside");
+      mkdirSync(outside); writeFileSync(join(outside, "precious"), "p");
+      const dir = join(base, "row");
+      mkdirSync(dir); symlinkSync(outside, join(dir, "link"));
+      expect(run(dir).result).toBe("removed");
+      expect(existsSync(join(outside, "precious"))).toBe(true);
+      expect(run(dir)).toEqual({ result: "absent" });
+    });
   });
 });
