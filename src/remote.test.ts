@@ -1332,10 +1332,11 @@ describe("remote owner operations", () => {
     expect(launched.argv).toContain(`@${launched.row.brief}`);
     const context = launched.row.profile.appendSystemPrompt.at(-1)!;
     expect(readFileSync(context, "utf8")).toContain("review with spaces.svx");
-    expect(readFileSync(context, "utf8")).toContain("do not try a second destructive command");
+    expect(readFileSync(context, "utf8")).toContain("agent_close deletes the whole directory");
     const closed = await s.run(agentClose(s.dir, { name: launched.row.name }));
     expect(existsSync(launched.row.brief!)).toBe(false); expect(existsSync(brief)).toBe(true); expect(existsSync(reference)).toBe(true);
     expect(closed.notes.join(" ")).toContain("private input removed"); expect(existsSync(launched.row.cwd)).toBe(false);
+    expect(closed.notes.join(" ")).toMatch(/owned scratch removed|no scratch left/);
   });
   it("names an unreadable owner brief before allocating a clone", async () => {
     const s = setup(); await s.open();
