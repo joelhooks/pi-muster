@@ -743,6 +743,13 @@ const cloneRetirementNotes = (row: AgentRow) => Effect.gen(function* () {
   return { keep, notes };
 }).pipe(Effect.catch(error => Effect.succeed({ keep: true, notes: [`clone kept: cannot establish pane safety: ${error.message}; close any panes in ${row.cwd}, then agent_close again to retire the clone`] })));
 
+// Unchanged proof plus a script failure must not retry every pass, but a fixed script must not be
+// shadowed forever: rats-nest, 2026-12-14, kept two harvested clones for four weeks on a Nov 16
+// transcript-rescue refusal the rescue script had long since fixed. Each retry records a fresh
+// CLONE_KEPT, so an unchanged failure retries at most once a day.
+export const KEPT_CLONE_RETRY_MS = 24 * 60 * 60_000;
+export const retryKeptClone = (prior: { readonly at: string; readonly detail: string }, detail: string, now: number) =>
+  !prior.detail.startsWith(detail) || !(now - Date.parse(prior.at) < KEPT_CLONE_RETRY_MS);
 const latestCloneEvent = (row: AgentRow) => [...(row.events ?? [])].reverse().find(event => event.type === "CLONE_KEPT" || event.type === "CLONE_REMOVED");
 
 type ReapSources = Map<string, { readonly origin: boolean; readonly fetched: boolean }>;
@@ -7049,8 +7056,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         const owned = act && (yield* requireOwner(row, env.sessionId, false, project.slug).pipe(Effect.result))._tag === "Success";
         if (owned && prior?.type === "CLONE_KEPT" && /^(unreachable|dirty|harvested):/.test(prior.detail)) {
           const assessment = yield* cloneOnMachine(row, source => cloneReapAssessment(project, row, source, false, reapSources), reapBase(project, row)).pipe(Effect.orElseSucceed(() => null));
-          // Unchanged proof plus a script failure must not retry every pass.
-          if (assessment?.safe && !prior.detail.startsWith(assessment.detail)) {
+          if (assessment?.safe && retryKeptClone(prior, assessment.detail, env.now().getTime())) {
             yield* retireClone(dir, row, false, false, reapSources);
             if (!(yield* clonePresent(row))) { clonePresence.set(row.name, false); continue; }
           }
