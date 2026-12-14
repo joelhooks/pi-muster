@@ -824,22 +824,57 @@ process.stdout.write(JSON.stringify(same));`, row.cwd, source], { cwd: source, t
   if (!cloneRoot || !retainedRoot || retainedRoot === cloneRoot || retainedRoot.startsWith(`${cloneRoot}/`)) {
     return { safe: false, force: false, detail: `rescue repository is inside clone: ${row.cwd}; HEAD ${head}` };
   }
+  // fleet issue #18, 2026-12-14: worker-worktree.sh remove proved only HEAD, and commits on a clone's other branches went to
+  // trash. Every local branch and tag tip HEAD does not already contain must be reachable from a source ref (rescue refs
+  // included) before a reap, and a forced close rescues each one beside HEAD.
+  const sideTips: { name: string; sha: string }[] = [];
+  for (const line of (yield* git(row.cwd, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(*objecttype)", "refs/heads", "refs/tags")).split("\n")) {
+    const [refname, object, type, peeled, peeledType] = line.split("\t");
+    if (!refname) continue;
+    const sha = peeled ? peeled : object!;
+    if ((peeled ? peeledType : type) !== "commit" || sha === head) continue;
+    if ((yield* run(row.cwd, "merge-base", "--is-ancestor", sha, head)).code === 0) continue;
+    sideTips.push({ name: refname.startsWith("refs/heads/") ? refname.slice("refs/heads/".length) : `tag-${refname.slice("refs/tags/".length)}`, sha });
+  }
+  const unharvestedTips = Effect.gen(function* () {
+    const missing: { name: string; sha: string }[] = [];
+    for (const tip of sideTips) {
+      const present = (yield* run(source, "cat-file", "-e", `${tip.sha}^{commit}`)).code === 0;
+      const holder = present ? yield* run(source, "for-each-ref", "--contains", tip.sha, "--count=1", "--format=%(refname)", "refs/") : null;
+      if (!holder || holder.code !== 0 || !holder.stdout.trim()) missing.push(tip);
+    }
+    return missing;
+  });
+  const branchRefusal = (missing: readonly { name: string; sha: string }[]) =>
+    ({ safe: false, force: false, detail: `unharvested branches: ${missing.map(tip => tip.name).sort().join(", ")}: ${row.cwd}; HEAD ${head}; their commits are on no source ref; land them, or agent_close force: true to keep each in a rescue ref and retire the clone` });
   for (const ref of [rescueRef, `refs/muster/rescue/${row.name}`]) {
     const retained = yield* run(source, "rev-parse", "--verify", `${ref}^{commit}`);
     if (retained.code === 0 && retained.stdout.trim() === head) {
-      return { safe: true, force: true, detail: `rescued: ${source} ${ref}; HEAD ${head}` };
+      const missing = rescue ? [] : yield* unharvestedTips;
+      if (missing.length) return branchRefusal(missing);
+      if (!rescue || !sideTips.length) return { safe: true, force: true, detail: `rescued: ${source} ${ref}; HEAD ${head}` };
     }
   }
   if (rescue) {
+    const missing = yield* unharvestedTips;
     // Fetch objects without updating any existing ref or FETCH_HEAD. Atomic
     // create-only update refuses a conflicting rescue, even from another closer.
-    yield* must("git", ["fetch", "--no-write-fetch-head", "--no-tags", "-q", "--", row.cwd, head], { cwd: source, timeoutMs: 30_000 });
-    yield* git(source, "update-ref", rescueRef, head, "");
+    yield* must("git", ["fetch", "--no-write-fetch-head", "--no-tags", "-q", "--", row.cwd, head, ...missing.map(tip => tip.sha)], { cwd: source, timeoutMs: 30_000 });
+    const headKept = yield* run(source, "rev-parse", "--verify", `${rescueRef}^{commit}`);
+    if (headKept.code !== 0) yield* git(source, "update-ref", rescueRef, head, "");
+    const tipRefs = missing.map(tip => ({ ...tip, ref: `refs/muster/rescue/${row.name}-${tip.name}-${tip.sha}` }));
+    if (tipRefs.length) yield* must("git", ["update-ref", "--stdin"], { cwd: source, timeoutMs: 30_000, input: tipRefs.map(tip => `create ${tip.ref} ${tip.sha}\n`).join("") });
     const retained = yield* run(source, "rev-parse", "--verify", `${rescueRef}^{commit}`);
-    return { safe: retained.code === 0 && retained.stdout.trim() === head, force: true,
-      detail: retained.code === 0 && retained.stdout.trim() === head
-        ? `rescued: ${source} ${rescueRef}; HEAD ${head}`
-        : `rescue verification failed: ${rescueRef}; HEAD ${head}` };
+    let kept = retained.code === 0 && retained.stdout.trim() === head;
+    for (const tip of tipRefs) {
+      const check = yield* run(source, "rev-parse", "--verify", `${tip.ref}^{commit}`);
+      if (check.code !== 0 || check.stdout.trim() !== tip.sha) kept = false;
+    }
+    const branches = tipRefs.length ? `; branches ${tipRefs.map(tip => tip.ref).join(", ")}` : "";
+    return { safe: kept, force: true,
+      detail: kept
+        ? `rescued: ${source} ${rescueRef}; HEAD ${head}${branches}`
+        : `rescue verification failed: ${rescueRef}; HEAD ${head}${branches}` };
   }
   // One refresh per source/machine per status pass, including failed refreshes.
   // Individual clone-object fetches below remain necessary for reachability proof.
@@ -891,6 +926,10 @@ process.stdout.write(JSON.stringify(same));`, row.cwd, source], { cwd: source, t
       const diff = paths.length ? yield* run(row.cwd, "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv", head, base, "--", ...paths) : { code: 0 };
       if (diff.code === 0) proof = `squash-equivalent on ${base}`;
     }
+  }
+  if (proof) {
+    const missing = yield* unharvestedTips;
+    if (missing.length) return branchRefusal(missing);
   }
   const dirt = dirty.length ? `; harness-only paths ${dirty.map(path => JSON.stringify(path)).sort().join(", ")}` : "";
   // aih-support-sweep, 2026-10-26: a bare "unreachable" read as a dead host. It means no landing holds this HEAD.
