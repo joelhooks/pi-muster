@@ -102,7 +102,7 @@ import { dataDir, projectPath, closedDir, create, exists, load, mutate, reportsD
 import { readRegistry } from "./registry.ts";
 import { watchFallback } from "./desk-local.ts";
 import { pushRemoteBinding, stderrClass, syncRemoteBindings } from "./remote.ts";
-import { TOKEN_SOURCE, TOKEN_TTL_MS, deriveTokens, lacksTurnEvidence, deployPosture, deployPostureLine, laneDeployLevel, flowLine, landedNotLive, openDeskItems, wipRefusal } from "./tokens.ts";
+import { TOKEN_SOURCE, TOKEN_TTL_MS, awaitingProof, deriveTokens, lacksTurnEvidence, deployPosture, deployPostureLine, laneDeployLevel, flowLine, landedNotLive, openDeskItems, parkedOnJoel, wipRefusal } from "./tokens.ts";
 import { forkSessionAt } from "./session-tree.ts";
 import { traceProjectTasks, type TaskTrace } from "./task-status.ts";
 import type { LiveCounts } from "./tokens.ts";
@@ -118,6 +118,11 @@ const tabFullPrompt = (lane: string, workers: readonly AgentRow[], where = "") =
   `Next: agent_close a finished worker, or lane_open a new lane (e.g. slug "${lane}-2") and launch there.`;
 /** pi-notes' own runtime state in any repo a Pi runs in (session binding, status, trace log). Other bridge files, such as receipts, may hold review work. */
 const NOTES_BRIDGE_RUNTIME: readonly string[] = [".pi/notes-bridge/events.jsonl", ".pi/notes-bridge/session.json", ".pi/notes-bridge/status.json"];
+/**
+ * pi-notes' render cache (README: "Generated SVGs live in ignored local cache `.pi/notes-cache/diagrams/`"); it rebuilds
+ * on its own, on any machine. Fleet-desk census, 2026-12-14: 184 drovr judge clones were kept only for its diagrams.
+ */
+const NOTES_CACHE = ".pi/notes-cache/";
 /**
  * A gate's time limit comes from project policy (rule hunt, 2026-10-17: a fixed 45 minutes cut off slower suites).
  * Running past it is a prompt naming the policy to raise, not a bare timeout.
@@ -788,7 +793,7 @@ const cloneReapAssessment = (project: Project, row: AgentRow, source: string, re
   // when the source differs. Everything else needs a byte comparison.
   const candidates = dirty.filter(path => !preservedTranscripts.includes(path) && (isTranscriptPath(path) ||
     (!provenSidecars.includes(path) && !isGenerated(path, lane?.generated ?? []) &&
-    !isGenerated(path, [".rift", ".wzrrd/", ...(row.machine === "local" ? [".pi/notes-bridge/"] : [])]) && !NOTES_BRIDGE_RUNTIME.includes(path) && !/\.(log|pid)$/.test(path) &&
+    !isGenerated(path, [".rift", ".wzrrd/", NOTES_CACHE, ...(row.machine === "local" ? [".pi/notes-bridge/"] : [])]) && !NOTES_BRIDGE_RUNTIME.includes(path) && !/\.(log|pid)$/.test(path) &&
     !/^\.brain\/data\/[^/]+-status\.json$/.test(path))));
   const comparable = candidates.filter(path => !isTranscriptPath(path) && (isGenerated(path, generated) || path.startsWith(".pi/notes-bridge/")));
   // Exact templates from pi-notes 8a8c3da, initLocalBrain. Never allow a tracked edit by template hash.
@@ -6516,6 +6521,11 @@ export const FINISHED_WORKER_IDLE_MS = 30 * 60_000;
 const AUTOCLOSE_REFUSED = "AUTOCLOSE_REFUSED";
 /** A refusal's cause without the commit ids and counts that change between passes, so a new HEAD alone does not re-alarm. */
 export const refusalCause = (why: string) => why.replace(/\b[0-9a-f]{7,64}\b/g, "<sha>").replace(/\d+/g, "#");
+/**
+ * An alarm's kind: its text before the first detail (`;` or `(`), with paths, commit ids and counts masked. Alarms
+ * compare kinds, so a changed path, HEAD, age or error text alone does not say the same thing again.
+ */
+export const alarmKind = (text: string) => refusalCause(text.split(/[;(]/, 1)[0]!.replace(/\/[^\s:;,]*/g, "<path>")).trim();
 /** The last pass-wide skip per project, kept for this process only, so one broken read is not repeated every pass. */
 const lastSweepSkip = new Map<string, string>();
 /** The pass-wide skip alarm, or null when the last pass in this process already said the same; null message clears. */
@@ -6527,16 +6537,25 @@ export function sweepSkipAlarm(dir: string, message: string | null): string | nu
   return repeat ? null : alarm;
 }
 
-/** Why a row is not a finished worker the pass may close; null when it is one. Pure. */
-export function finishedWorkerHold(project: Project, row: AgentRow, owner: string, pane: { readonly agent_status?: string | undefined } | undefined, journalMtimeMs: number | null, nowMs: number, launchInFlight: boolean): string | null {
+/** The guards that need no pane or journal: role, owner, state, packets and launch. Null when the row may be finished. Pure. */
+export function finishedWorkerCandidateHold(project: Project, row: AgentRow, owner: string, launchInFlight: boolean): string | null {
   if (row.role !== "worker" || row.side) return "not a worker";
   if (row.owner !== owner) return "owned by another session";
   if (row.state !== "landed") return `state ${row.state}`;
-  if (row.machine !== "local") return "remote row";
   const packets = project.packets.filter(packet => !packet.peon && packet.agent === row.name);
   if (!packets.length) return "no packet";
   if (packets.some(packet => !TERMINAL_PACKET_STATES.includes(packet.state))) return "open packet";
   if (launchInFlight) return "launch in flight";
+  return null;
+}
+
+/**
+ * Why a row is not a finished worker the pass may close; null when it is one. A remote row passes the pane and journal
+ * time read on its own host. Pure.
+ */
+export function finishedWorkerHold(project: Project, row: AgentRow, owner: string, pane: { readonly agent_status?: string | undefined } | undefined, journalMtimeMs: number | null, nowMs: number, launchInFlight: boolean): string | null {
+  const candidate = finishedWorkerCandidateHold(project, row, owner, launchInFlight);
+  if (candidate) return candidate;
   if (!pane || (pane.agent_status !== "idle" && pane.agent_status !== "done")) return `pane ${pane?.agent_status ?? "missing"}`;
   if (journalMtimeMs === null) return "no journal";
   if (nowMs - journalMtimeMs < FINISHED_WORKER_IDLE_MS) return "journal active";
@@ -6546,28 +6565,128 @@ export function finishedWorkerHold(project: Project, row: AgentRow, owner: strin
 /**
  * Owner pass only: close this session's finished workers through agent_close, which keeps the transcript and leaves the
  * restore command on the row. A clone without harvest proof, an armed pi-until watch or any other refusal leaves the row
- * open with one alarm, recorded as a row event so an unchanged refusal is not repeated every pass.
+ * open with one alarm, recorded as a row event so a refusal of the same kind is not repeated every pass.
+ *
+ * Clone-lifecycle brief, 2026-12-14 (Joel: "i don't know why we need that any sitting around"): pennywise held 31
+ * rubicon-fitness clones because only local rows closed. A remote row closes on the same guards, read on its own host:
+ * Herdr's pane state there, and its journal's age and open tool calls. No evidence from that host holds the row with
+ * one alarm. A preview pass (act: false) says what it would close and refuse, and changes nothing.
  */
-const closeFinishedWorkers = (dir: string, panes: readonly PaneInfo[], sources: ReapSources) => Effect.gen(function* () {
+export const REMOTE_CLOSE_CAP = 4; // each remote close ingests and assesses over SSH; the rest wait for the next pass
+const FINISH_EVIDENCE_SCRIPT = `import * as fs from 'node:fs';
+const settled=file=>{const pending=new Set();let unidentified=false;const fd=fs.openSync(file,'r');
+try{const n=1048576,c=Buffer.alloc(n);let parts=[];
+const visit=line=>{if(!line.includes('"toolCall"')&&!line.includes('"toolResult"'))return;const m=JSON.parse(line).message;if(!m||typeof m!=='object')return;
+if(m.role==='assistant'&&Array.isArray(m.content))for(const b of m.content)if(b&&b.type==='toolCall'){if(typeof b.id==='string'&&b.id)pending.add(b.id);else unidentified=true}
+if(m.role==='toolResult'&&typeof m.toolCallId==='string')pending.delete(m.toolCallId)};
+const emit=tail=>{const l=(parts.length?Buffer.concat([...parts,tail]):tail).toString('utf8');parts=[];if(l.trim())visit(l)};
+for(let r=fs.readSync(fd,c,0,n,null);r>0;r=fs.readSync(fd,c,0,n,null)){let s=0;for(let e=c.indexOf(10,s);e!==-1&&e<r;e=c.indexOf(10,s)){emit(c.subarray(s,e));s=e+1}if(s<r)parts.push(Buffer.from(c.subarray(s,r)))}
+emit(Buffer.alloc(0))}finally{fs.closeSync(fd)}return !unidentified&&pending.size===0};
+console.log(JSON.stringify(JSON.parse(process.argv.at(-1)).map(({name,file})=>{let mtime=null,ok=null;try{mtime=fs.statSync(file).mtimeMs}catch{}try{ok=settled(file)}catch{}return {name,mtime,settled:ok}})));`;
+const decodeFinishEvidence = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ name: Schema.String, mtime: Schema.NullOr(Schema.Number), settled: Schema.NullOr(Schema.Boolean) })));
+
+/** What the status pass already learned about remote hosts: hosts that failed, and journal times from the watchdog probe. */
+interface RemotePassEvidence { readonly failedMachines: ReadonlySet<string>; readonly times: ReadonlyMap<string, number | null> }
+
+/** Pane, journal time and settled journal for remote candidates, one Herdr list and one Node probe per host. */
+const remoteFinishEvidence = (rows: readonly AgentRow[], remote: RemotePassEvidence, now: number) => Effect.gen(function* () {
+  const evidence = new Map<string, { pane: PaneInfo | undefined; mtime: number | null; settled: boolean }>();
+  const missing = new Map<string, string>();
+  const quiet = new Map<string, string>();
+  for (const machineName of new Set(rows.map(row => row.machine))) {
+    const probe: AgentRow[] = [];
+    for (const row of rows.filter(row => row.machine === machineName)) {
+      // The watchdog probe already read this journal's time this pass: a recent one needs no second SSH call.
+      const seen = row.sessionFile ? remote.times.get(`${machineName}:${row.sessionFile}`) : undefined;
+      if (!row.sessionFile) quiet.set(row.name, "no journal");
+      else if (typeof seen === "number" && now - seen < FINISHED_WORKER_IDLE_MS) quiet.set(row.name, "journal active");
+      else probe.push(row);
+    }
+    if (!probe.length) continue;
+    if (remote.failedMachines.has(machineName)) {
+      for (const row of probe) missing.set(row.name, `no remote evidence from ${machineName} (the host did not answer this pass), so the pass cannot see its pane or journal`);
+      continue;
+    }
+    const read = yield* Effect.gen(function* () {
+      const machine = yield* machineConfig(machineName);
+      const panes = yield* onRemote(machineName, machine, paneList());
+      const raw = yield* remoteNode(machineName, machine, FINISH_EVIDENCE_SCRIPT, [JSON.stringify(probe.map(row => ({ name: row.name, file: row.sessionFile })))], 60_000);
+      return { panes, journals: yield* decodeJsonWith(decodeFinishEvidence, raw) };
+    }).pipe(Effect.catch(error => Effect.succeed(error.message)));
+    for (const row of probe) {
+      if (typeof read === "string") { missing.set(row.name, `no remote evidence from ${machineName} (${read.split("\n")[0]!.slice(0, 200)}), so the pass cannot see its pane or journal`); continue; }
+      const journal = read.journals.find(entry => entry.name === row.name);
+      if (!journal) { missing.set(row.name, `no remote evidence from ${machineName} (its probe skipped this row)`); continue; }
+      evidence.set(row.name, { pane: read.panes.find(pane => pane.terminal_id === row.pane?.terminalId), mtime: journal.mtime, settled: journal.settled === true });
+    }
+  }
+  return { evidence, missing, quiet };
+});
+
+const closeFinishedWorkers = (dir: string, panes: readonly PaneInfo[], sources: ReapSources, remote: RemotePassEvidence, act: boolean) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const project = yield* load(dir);
   const jobs = yield* Effect.try({ try: () => readLaunchJobs(env.home), catch: error => new InputError({ message: `launch sidecar: ${String(error)}` }) });
   const closed: { name: string; note: string }[] = [];
   const alarms: string[] = [];
+  /** Every row's hold or refusal this pass, for the outlived-clone alarm. */
+  const holds = new Map<string, string>();
   const now = env.now().getTime();
+  const inFlight = (row: AgentRow) => findLaunchJob(jobs, project.slug, row) !== undefined;
+  const remoteRows = project.agents.filter(row => row.machine !== "local" && !finishedWorkerCandidateHold(project, row, env.sessionId, inFlight(row)));
+  const remoteRead = yield* remoteFinishEvidence(remoteRows, remote, now);
+  let remoteCloses = 0;
+  const refuse = (row: AgentRow, refusal: string) => Effect.gen(function* () {
+    const why = refusal.split("\n")[0]!.slice(0, 400);
+    holds.set(row.name, why);
+    const repeat = (latest: AgentRow) => {
+      const prior = [...(latest.events ?? [])].reverse().find(event => event.type === AUTOCLOSE_REFUSED);
+      return prior !== undefined && alarmKind(prior.detail) === alarmKind(why);
+    };
+    const fresh = act ? yield* mutate(dir, current => Effect.sync(() => {
+      const latest = current.agents.find(agent => agent.name === row.name);
+      if (!latest || latest.owner !== env.sessionId || latest.sessionId !== row.sessionId || latest.state === "closed" || repeat(latest)) return [current, false] as const;
+      return [withRow(current, { ...latest, events: [...(latest.events ?? []), { type: AUTOCLOSE_REFUSED, at: iso(env), detail: why }] }), true] as const;
+    })) : !repeat(row);
+    if (fresh) alarms.push(`auto-close ${act ? "refused" : "would refuse"}: ${row.name} is a finished worker but stays open: ${why}; close by hand: agent_close name:${row.name}${act ? "" : " (preview; act: false)"}`);
+  });
   for (const row of project.agents) {
-    const pane = row.pane ? panes.find(candidate => candidate.terminal_id === row.pane!.terminalId) : undefined;
-    const mtime = row.sessionFile ? sessionMtimeMs(row.sessionFile) : null;
-    if (finishedWorkerHold(project, row, env.sessionId, pane, mtime, now, findLaunchJob(jobs, project.slug, row) !== undefined)) continue;
-    let refusal: string | null = null;
+    let pane: PaneInfo | undefined;
+    let mtime: number | null;
+    let settled = false;
+    if (row.machine === "local") {
+      pane = row.pane ? panes.find(candidate => candidate.terminal_id === row.pane!.terminalId) : undefined;
+      mtime = row.sessionFile ? sessionMtimeMs(row.sessionFile) : null;
+    } else {
+      const candidate = finishedWorkerCandidateHold(project, row, env.sessionId, inFlight(row));
+      if (candidate) { holds.set(row.name, candidate); continue; }
+      const quiet = remoteRead.quiet.get(row.name);
+      if (quiet) { holds.set(row.name, quiet); continue; }
+      const missing = remoteRead.missing.get(row.name);
+      if (missing) { yield* refuse(row, missing); continue; }
+      const seen = remoteRead.evidence.get(row.name)!;
+      ({ pane, mtime, settled } = seen);
+    }
+    const hold = finishedWorkerHold(project, row, env.sessionId, pane, mtime, now, inFlight(row));
+    if (hold) { holds.set(row.name, hold); continue; }
     // Herdr's Pi integration reports working from agent_start until agent_settled, so a long tool call keeps the pane
     // working. The journal is the second witness: a tool call with no result means the turn is not over.
-    let settled = false;
-    try { settled = restartToolsSettled(row.sessionFile!); } catch { settled = false; }
+    if (row.machine === "local") {
+      try { settled = restartToolsSettled(row.sessionFile!); } catch { settled = false; }
+    }
     // agent_close leaves the Pi in a pane Muster did not open running: the row would read closed and free nothing.
-    if (!row.pane?.openedByMuster) refusal = "its pane was not opened by Muster, so agent_close would leave its Pi running; /quit that Pi first";
-    else if (!settled) refusal = "its journal has a tool call with no result (or does not read), so its turn may not be over";
-    if (!refusal && row.clone) {
+    if (!row.pane?.openedByMuster) { yield* refuse(row, "its pane was not opened by Muster, so agent_close would leave its Pi running; /quit that Pi first"); continue; }
+    if (!settled) { yield* refuse(row, "its journal has a tool call with no result (or does not read), so its turn may not be over"); continue; }
+    const idle = `idle ${Math.floor((now - mtime!) / 60_000)}m`;
+    const where = row.machine === "local" ? "" : ` on ${row.machine}`;
+    if (!act) {
+      // A preview never fetches: harvest proof is checked when the act pass closes.
+      holds.set(row.name, "finished; closes on the next act pass");
+      closed.push({ name: row.name, note: `would close finished worker ${row.name}${where} (landed, ${idle}; harvest proof is checked at close; preview, act: false)` });
+      continue;
+    }
+    if (row.machine !== "local" && remoteCloses >= REMOTE_CLOSE_CAP) { holds.set(row.name, `remote close cap (${REMOTE_CLOSE_CAP} a pass) reached; next pass`); continue; }
+    if (row.clone) {
       // agent_close would close the pane and then keep the clone; prove the harvest first so the row stays whole.
       const assessment = yield* cloneOnMachine(row, source => Effect.gen(function* () {
         const proc = yield* Proc;
@@ -6576,27 +6695,207 @@ const closeFinishedWorkers = (dir: string, panes: readonly PaneInfo[], sources: 
         const transcripts = parsePorcelainZ(yield* git(row.cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all")).filter(isTranscriptPath);
         return yield* cloneReapAssessment(project, row, source, false, sources, transcripts);
       }), reapBase(project, row)).pipe(Effect.catch(error => Effect.succeed({ safe: false, force: false, detail: `clone check failed: ${error.message}` })));
-      if (assessment && !assessment.safe) refusal = `clone has no harvest proof: ${assessment.detail}`;
+      if (assessment && !assessment.safe) { yield* refuse(row, `clone has no harvest proof: ${assessment.detail}`); continue; }
     }
-    if (!refusal) {
-      const result = yield* agentClose(dir, { name: row.name }).pipe(Effect.result);
-      if (result._tag === "Success") {
-        closed.push({ name: row.name, note: `closed finished worker ${row.name} (landed, idle ${Math.floor((now - mtime!) / 60_000)}m); restore keeps its session${result.success.cloneError ? `; ${result.success.cloneError}` : ""}` });
-        continue;
-      }
-      refusal = result.failure.message;
+    if (row.machine !== "local") remoteCloses++;
+    const result = yield* agentClose(dir, { name: row.name }).pipe(Effect.result);
+    if (result._tag === "Success") {
+      holds.delete(row.name);
+      closed.push({ name: row.name, note: `closed finished worker ${row.name}${where} (landed, ${idle}); restore keeps its session${result.success.cloneError ? `; ${result.success.cloneError}` : ""}` });
+      continue;
     }
-    const why = refusal.split("\n")[0]!.slice(0, 400);
-    const fresh = yield* mutate(dir, current => Effect.sync(() => {
-      const latest = current.agents.find(agent => agent.name === row.name);
-      if (!latest || latest.owner !== env.sessionId || latest.sessionId !== row.sessionId || latest.state === "closed") return [current, false] as const;
-      const prior = [...(latest.events ?? [])].reverse().find(event => event.type === AUTOCLOSE_REFUSED);
-      if (prior && refusalCause(prior.detail) === refusalCause(why)) return [current, false] as const;
-      return [withRow(current, { ...latest, events: [...(latest.events ?? []), { type: AUTOCLOSE_REFUSED, at: iso(env), detail: why }] }), true] as const;
-    }));
-    if (fresh) alarms.push(`auto-close refused: ${row.name} is a finished worker but stays open: ${why}; close by hand: agent_close name:${row.name}`);
+    yield* refuse(row, result.failure.message);
   }
-  return { closed, alarms };
+  return { closed, alarms, holds };
+});
+
+/**
+ * Clone-lifecycle brief, 2026-12-14: 104 work lanes sat open or draining fleet-wide, and clones outlived their landings
+ * by days. Rubicon's worktree hygiene (rules 6 and 7) is the standard: harvest, land and remove the same day; limits
+ * alarm and never block. A finished work lane this session owns closes 2 h after it finished; any other finished lane,
+ * a lane parked without packets, a clone that outlives its landing and a repo crowding a host each alarm once.
+ */
+export const LANE_FINISHED_CLOSE_MS = 2 * 60 * 60_000;
+export const LANE_PARKED_ALARM_MS = 24 * 60 * 60_000;
+export const CLONE_OUTLIVED_MS = 24 * 60 * 60_000;
+export const CLONE_LIMIT_WARN = 10;
+export const CLONE_LIMIT_ALARM = 20;
+/** A reported or verified packet older than this many landWaitMin alarms with the call that moves it. */
+export const STALE_PACKET_WAITS = 4;
+
+export interface LifecycleAlarm {
+  /** What the alarm is about: one lane, row, or repo on a host. */
+  readonly key: string;
+  /** Compared with the last pass's kind for the key; a changed kind alarms again. */
+  readonly kind: string;
+  /** Set on ranked alarms (clone limits): only a rise alarms again. */
+  readonly rank?: number;
+  readonly text: string;
+}
+/** What the pass knows beyond the catalog: local Herdr terminals alive now, and packets parked on an open desk ask. */
+export interface LifecycleContext {
+  readonly liveTerminals: ReadonlySet<string>;
+  readonly parked: ReadonlySet<string>;
+}
+export interface LifecyclePlan {
+  /** `retry` marks a draining lane: its owner already asked lane_close, which waited only on rows and packets. */
+  readonly closeLanes: readonly { readonly slug: string; readonly finishedAt: number; readonly retry: boolean }[];
+  readonly alarms: readonly LifecycleAlarm[];
+  /** Keys this pass could not judge (a clone it could not inspect): the last pass's memory stands. */
+  readonly keep: readonly string[];
+}
+
+const hoursAgo = (nowMs: number, at: number) => `${Math.floor((nowMs - at) / 3_600_000)}h`;
+const ownerLabel = (row: AgentRow) => row.ownerName ?? row.owner;
+const latestMs = (times: readonly string[]) => Math.max(...times.map(at => Date.parse(at)).filter(Number.isFinite));
+
+/**
+ * One owner pass's lane and clone decisions. Pure. `presence` holds the pass's clone checks for closed rows (true,
+ * false, or null when it could not inspect); a live row's clone counts as present. `holds` names why each open row
+ * stayed open this pass.
+ */
+export function lifecyclePlan(project: Project, owner: string, nowMs: number, presence: ReadonlyMap<string, boolean | null>, holds: ReadonlyMap<string, string>, context: LifecycleContext = { liveTerminals: new Set(), parked: new Set() }): LifecyclePlan {
+  const closeLanes: { slug: string; finishedAt: number; retry: boolean }[] = [];
+  const alarms: LifecycleAlarm[] = [];
+  const keep: string[] = [];
+  // lane_deliver records proven or waived on a closed lane too, so a lane owed a proof closes like any other and its
+  // owed call is said once instead of holding the lane open (fleet-desk census, 2026-12-14: 92 lanes held only for it).
+  const owed = new Set(awaitingProof(project).map(lane => lane.slug));
+  for (const lane of project.lanes) {
+    if (lane.kind !== "work" || (lane.state !== "open" && lane.state !== "draining")) continue;
+    const rows = project.agents.filter(row => row.lane === lane.slug);
+    const packets = project.packets.filter(packet => packet.lane === lane.slug);
+    const live = rows.some(row => row.state !== "closed");
+    const call = `lane_close ${JSON.stringify({ slug: lane.slug })}`;
+    if (!live && packets.length && packets.every(packet => TERMINAL_PACKET_STATES.includes(packet.state))) {
+      // Finished when both last happened: the last packet outcome and the last row close.
+      const finishedAt = latestMs([...packets.map(packet => packet.updatedAt), ...rows.map(row => row.updatedAt)]);
+      // A draining lane is one its owner already asked to close; lane_close waited only on rows and packets, and nothing
+      // asked again (fleet-desk census, 2026-12-14: 70 lanes, 62 in drovr). It needs no 2 h wait.
+      const retry = lane.state === "draining";
+      if (!retry && nowMs - finishedAt < LANE_FINISHED_CLOSE_MS) continue;
+      const others = [...new Set(rows.filter(row => row.owner !== owner).map(ownerLabel))];
+      // Another session's lane is closed only when its intent is on record (draining) and lane_close touches no pane:
+      // with its root terminal gone, the close changes the catalog alone.
+      const rootGone = !lane.root || !context.liveTerminals.has(lane.root.terminalId);
+      const closes = rows.length > 0 && (!others.length || (retry && rootGone));
+      if (closes) closeLanes.push({ slug: lane.slug, finishedAt, retry });
+      else alarms.push({ key: `lane:${lane.slug}`, kind: retry ? "draining" : "finished", text: `lane finished but ${lane.state}: ${lane.slug}: every row closed and all ${packets.length} packets terminal ${hoursAgo(nowMs, finishedAt)} ago; ${others.length ? `rows belong to ${others.join(", ")}${retry ? " and its root pane is still open" : ""}` : "it has no rows"}, so this pass leaves it; close it: ${call}` });
+      if (owed.has(lane.slug)) alarms.push({
+        key: `deliver:${lane.slug}`, kind: `owed: ${lane.delivery}`,
+        text: `lane ${closes ? "closes" : "finished"} owing a live proof: ${lane.slug} is ${lane.delivery} since ${hoursAgo(nowMs, Date.parse(lane.deliveryAt ?? lane.updatedAt))} ago${closes ? "; closing drops it from the flow line, so this is the reminder" : ""}; record it: lane_deliver ${JSON.stringify({ slug: lane.slug, stage: "proven", evidence: "<what you saw live>" })} (or stage "waived" with why)`,
+      });
+      continue;
+    }
+    if (!packets.length && !live) {
+      const since = latestMs([lane.openedAt ?? lane.createdAt, lane.updatedAt, ...rows.map(row => row.updatedAt)]);
+      if (nowMs - since >= LANE_PARKED_ALARM_MS) alarms.push({ key: `lane:${lane.slug}`, kind: "parked", text: `lane idle: ${lane.slug} has no packets and no live rows for ${hoursAgo(nowMs, since)}; it may be parked work. If it is done: ${call}` });
+    }
+  }
+  const hosts = new Map<string, { machine: string; source: string; rows: AgentRow[] }>();
+  for (const row of project.agents) {
+    if (!row.clone || latestCloneEvent(row)?.type === "CLONE_REMOVED") continue;
+    const present = row.state === "closed" ? presence.get(row.name) ?? null : true;
+    if (present === false) continue;
+    const group = hosts.get(`${row.machine}\0${row.clone.source}`) ?? { machine: row.machine, source: row.clone.source, rows: [] };
+    group.rows.push(row);
+    hosts.set(`${row.machine}\0${row.clone.source}`, group);
+    const packets = project.packets.filter(packet => !packet.peon && packet.agent === row.name);
+    if (!packets.length || packets.some(packet => !TERMINAL_PACKET_STATES.includes(packet.state))) continue;
+    const key = `clone:${row.name}`;
+    if (present === null) { keep.push(key); continue; }
+    const landings = packets.filter(packet => packet.state === "committed" || packet.state === "no_changes");
+    const landedAt = latestMs((landings.length ? landings : packets).map(packet => packet.updatedAt));
+    if (nowMs - landedAt < CLONE_OUTLIVED_MS) continue;
+    const reason = row.state === "closed"
+      ? `row closed, clone kept: ${latestCloneEvent(row)?.detail ?? "cause unknown"}`
+      : `row ${row.state}: ${holds.get(row.name) ?? [...(row.events ?? [])].reverse().find(event => event.type === AUTOCLOSE_REFUSED)?.detail ?? "not checked this pass"}`;
+    const by = row.owner === owner ? "" : ` (owner ${ownerLabel(row)} runs the close)`;
+    alarms.push({
+      key, kind: row.state === "closed" ? `kept: ${alarmKind(latestCloneEvent(row)?.detail ?? "unknown")}` : `open: ${row.state}`,
+      text: `clone outlived its landing: ${row.name} keeps ${row.cwd} on ${row.machine} ${hoursAgo(nowMs, landedAt)} after its last landing; held: ${reason.slice(0, 300)}; next: agent_close name:${row.name}${by}`,
+    });
+  }
+  const wait = (project.policy?.landWaitMin ?? 30) * 60_000 * STALE_PACKET_WAITS;
+  for (const packet of project.packets) {
+    // Packets named in an open decision or approval wait on Joel by design, as in the flow line.
+    if ((packet.state !== "reported" && packet.state !== "verified") || context.parked.has(packet.id)) continue;
+    const age = nowMs - Date.parse(packet.reportedAt);
+    if (!(age > wait)) continue;
+    const next = packet.state === "reported" ? `packet_verify ${JSON.stringify({ id: packet.id })}` : `packet_land ${JSON.stringify({ id: packet.id, outcome: "committed" })} (or rejected or no_changes with evidence)`;
+    alarms.push({ key: `packet:${packet.id}`, kind: packet.state, text: `packet waiting: ${packet.id.slice(0, 12)} in lane ${packet.lane} from ${packet.agent} has sat ${packet.state} ${hoursAgo(nowMs, Date.parse(packet.reportedAt))} since it was reported (over ${STALE_PACKET_WAITS}x landWaitMin); next: ${next}` });
+  }
+  for (const { machine, source, rows } of hosts.values()) {
+    const rank = rows.length >= CLONE_LIMIT_ALARM ? 2 : rows.length >= CLONE_LIMIT_WARN ? 1 : 0;
+    if (!rank) continue;
+    const kept = rows.filter(row => row.state === "closed").map(row => row.name);
+    const landed = rows.filter(row => row.state === "landed").map(row => row.name);
+    const list = (names: string[]) => `${names.slice(0, 5).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}`;
+    alarms.push({
+      key: `limit:${machine}:${source}`, kind: rank === 2 ? "alarm" : "warn", rank,
+      text: `clone limit ${rank === 2 ? "alarm" : "warning"}: ${rows.length} clones of ${source} on ${machine} (warn at ${CLONE_LIMIT_WARN}, alarm at ${CLONE_LIMIT_ALARM}; launches are not blocked)${kept.length ? `; kept after close: ${list(kept)}` : ""}${landed.length ? `; landed and open: ${list(landed)}` : ""}; retire finished ones with agent_close`,
+    });
+  }
+  return { closeLanes, alarms, keep };
+}
+
+/** Alarm memory: the kind each lifecycle alarm last said, beside the catalog, so a restart does not repeat them. */
+const lifecycleMemoryPath = (dir: string) => join(dataDir(dir), "lifecycle-alarms.json");
+const decodeLifecycleMemory = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.String));
+function readLifecycleMemory(dir: string): Record<string, string> {
+  try { return { ...decodeLifecycleMemory(JSON.parse(readFileSync(lifecycleMemoryPath(dir), "utf8"))) }; } catch { return {}; }
+}
+const LIMIT_RANK: Record<string, number> = { warn: 1, alarm: 2 };
+
+/** Which alarms are new since the last pass, and the memory to keep. Pure. */
+export function freshLifecycleAlarms(prior: Readonly<Record<string, string>>, alarms: readonly LifecycleAlarm[], keep: readonly string[]): { fresh: LifecycleAlarm[]; next: Record<string, string> } {
+  const next: Record<string, string> = {};
+  for (const key of keep) if (prior[key] !== undefined) next[key] = prior[key];
+  const fresh: LifecycleAlarm[] = [];
+  for (const alarm of alarms) {
+    const before = prior[alarm.key];
+    if (alarm.rank === undefined) {
+      next[alarm.key] = alarm.kind;
+      if (before !== alarm.kind) fresh.push(alarm);
+      continue;
+    }
+    // A ranked alarm keeps the highest level it reached until it clears, so 20, 19, 20 clones is one crossing, not three.
+    const was = LIMIT_RANK[before ?? ""] ?? 0;
+    next[alarm.key] = was > alarm.rank ? before! : alarm.kind;
+    if (was < alarm.rank) fresh.push(alarm);
+  }
+  return { fresh, next };
+}
+
+const lifecycleSweep = (dir: string, act: boolean, panes: readonly PaneInfo[], presence: ReadonlyMap<string, boolean | null>, holds: ReadonlyMap<string, string>) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const project = yield* load(dir);
+  const now = env.now().getTime();
+  const desk = yield* Effect.sync(() => { try { return readDesk(queuePath(project.slug, env.home)); } catch { return []; } });
+  const plan = lifecyclePlan(project, env.sessionId, now, presence, holds, { liveTerminals: new Set(panes.map(pane => pane.terminal_id)), parked: parkedOnJoel(project, desk) });
+  const notes: string[] = [];
+  const alarms = [...plan.alarms];
+  for (const { slug, finishedAt, retry } of plan.closeLanes) {
+    const age = hoursAgo(now, finishedAt);
+    const what = retry ? `draining lane ${slug} (close retried)` : `finished lane ${slug}`;
+    if (!act) { notes.push(`would close ${what}: every row closed and every packet terminal ${age} ago (preview; act: false)`); continue; }
+    const result = yield* laneClose(dir, slug).pipe(Effect.result);
+    if (result._tag === "Success" && result.success.closed) { notes.push(`closed ${what}: every row closed and every packet terminal ${age} ago; ${result.success.paneNote ?? ""}`.trim()); continue; }
+    const why = result._tag === "Success" ? `still pending: ${result.success.pending.join(", ")}` : result.failure.message.split("\n")[0]!.slice(0, 300);
+    alarms.push({ key: `lane:${slug}`, kind: `close failed: ${alarmKind(why)}`, text: `lane finished but open: ${slug}: the owner pass could not close it: ${why}; close by hand: lane_close ${JSON.stringify({ slug })}` });
+  }
+  const prior = readLifecycleMemory(dir);
+  const { fresh, next } = freshLifecycleAlarms(prior, alarms, plan.keep);
+  if (act && JSON.stringify(Object.entries(prior).sort()) !== JSON.stringify(Object.entries(next).sort())) {
+    const path = lifecycleMemoryPath(dir);
+    yield* Effect.try({ try: () => {
+      mkdirSync(dirname(path), { recursive: true });
+      const tmp = `${path}.${process.pid}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`);
+      renameSync(tmp, path);
+    }, catch: error => new StoreError({ path, message: String(error) }) }).pipe(Effect.catch(error => Effect.sync(() => { notes.push(`lifecycle alarm memory not saved (${error.message}); these alarms may repeat next pass`); })));
+  }
+  return { notes, alarms: fresh.map(alarm => act ? alarm.text : `${alarm.text} (preview; act: false)`) };
 });
 
 export const projectStatus = (dir: string, params: StatusInput = {}, judge?: WatchdogJudge) =>
@@ -6674,6 +6973,8 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
     const launchJobs = yield* Effect.try({ try: () => readLaunchJobs(env.home), catch: error => new InputError({ message: `launch sidecar: ${String(error)}` }) });
     recoveryNotes.push(...undeliveredLaunchNotes(launchJobs, project.slug, env.sessionId, env.now().getTime()));
     const reapSources: ReapSources = new Map();
+    /** Closed rows' clone checks this pass: true, false, or null when the clone could not be inspected. */
+    const clonePresence = new Map<string, boolean | null>();
     for (const snapshot of project.agents) {
       const sleep = yield* checkDeskSleepStatus(project, snapshot, panes, act).pipe(Effect.catch(error =>
         Effect.succeed({ row: snapshot, action: error.message, hold: true })));
@@ -6688,8 +6989,9 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         if (!row.clone || latestCloneEvent(row)?.type === "CLONE_REMOVED") continue;
         const present = yield* clonePresent(row).pipe(Effect.catch(error => Effect.sync(() => {
           recoveryNotes.push(`clone kept: ${row.name} ${row.cwd}; cannot inspect: ${error.message}; retry: agent_close name:${row.name}`);
-          return false;
+          return null;
         })));
+        clonePresence.set(row.name, present);
         if (!present) continue;
         const prior = latestCloneEvent(row);
         const owned = act && (yield* requireOwner(row, env.sessionId, false, project.slug).pipe(Effect.result))._tag === "Success";
@@ -6698,7 +7000,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
           // Unchanged proof plus a script failure must not retry every pass.
           if (assessment?.safe && !prior.detail.startsWith(assessment.detail)) {
             yield* retireClone(dir, row, false, false, reapSources);
-            if (!(yield* clonePresent(row))) continue;
+            if (!(yield* clonePresent(row))) { clonePresence.set(row.name, false); continue; }
           }
         }
         const latest = (yield* load(dir)).agents.find(agent => agent.name === row.name)!;
@@ -7028,19 +7330,24 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         if (recorded && landing) autolandNotes.push(`autoland: ${packet.id.slice(0, 8)} → ${landing.sha.slice(0, 8)}${landing.how === "squash" ? ` (PR #${landing.pr})` : ""}`);
       }
     }
-    if (act && !endSession) {
-      const sweep = yield* closeFinishedWorkers(dir, panes, reapSources).pipe(
-        Effect.tap(() => Effect.sync(() => sweepSkipAlarm(dir, null))),
+    if (!endSession) {
+      // A preview pass (act: false) runs the same decisions and says what it would close or alarm on; it changes nothing.
+      const sweep = yield* closeFinishedWorkers(dir, panes, reapSources, { failedMachines: ingestion.failedMachines, times: remoteTimes }, act).pipe(
+        Effect.tap(() => Effect.sync(() => { if (act) sweepSkipAlarm(dir, null); })),
         Effect.catch(error => Effect.sync(() => {
-          const alarm = sweepSkipAlarm(dir, error.message);
-          return { closed: [], alarms: alarm ? [alarm] : [] };
+          const alarm = act ? sweepSkipAlarm(dir, error.message) : `auto-close preview skipped: ${error.message}`;
+          return { closed: [], alarms: alarm ? [alarm] : [], holds: new Map<string, string>() };
         })));
       for (const { name, note } of sweep.closed) {
         autolandNotes.push(note);
         const index = lines.findIndex(line => line.name === name);
-        if (index >= 0) lines[index] = { ...lines[index]!, state: "closed", pane: null, action: "closed: finished worker" };
+        if (act && index >= 0) lines[index] = { ...lines[index]!, state: "closed", pane: null, action: "closed: finished worker" };
       }
       recoveryNotes.push(...sweep.alarms);
+      const lifecycle = yield* lifecycleSweep(dir, act, panes, clonePresence, sweep.holds).pipe(
+        Effect.catch(error => Effect.succeed({ notes: [`lane and clone lifecycle check skipped: ${error.message}`], alarms: [] as string[] })));
+      autolandNotes.push(...lifecycle.notes);
+      recoveryNotes.push(...lifecycle.alarms);
     }
     const final = yield* load(dir);
     const label = yield* keepSpaceLabel(final, act);
