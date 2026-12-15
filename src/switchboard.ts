@@ -182,17 +182,18 @@ export interface AnswerPost {
   readonly title: string;
   readonly body?: string | undefined;
   readonly resolves: string;
+  readonly refs?: readonly string[] | undefined;
 }
 
 /**
  * The line that answers an item in its own project's queue. A long answer goes
  * in the body with a short title, because the title is what a sidebar shows.
  */
-export function answerPost(answer: string, item: Pick<InboxItem, "id">, kind: AnswerPost["kind"] = "done"): AnswerPost {
+export function answerPost(answer: string, item: Pick<InboxItem, "id">, kind: AnswerPost["kind"] = "done", refs?: readonly string[]): AnswerPost {
   const text = answer.trim().replace(/\s+/g, " ");
   if (!text) throw new Error("an answer needs text");
   const short = text.length <= 80 ? text : `${text.slice(0, 79)}…`;
-  return { from: "📞 switchboard", kind, title: short, ...(text.length > 80 ? { body: answer.trim() } : {}), resolves: item.id };
+  return { from: "📞 switchboard", kind, title: short, ...(text.length > 80 ? { body: answer.trim() } : {}), resolves: item.id, ...(refs?.length ? { refs: [...refs] } : {}) };
 }
 
 /** Sidebar `needs` for the Switchboard's own space. */

@@ -352,6 +352,7 @@ export function registerSwitchboard(pi: ExtensionAPI, deps: SwitchboardDeps) {
       id: Type.String({ description: "Item id, the part after # in [project#id]" }),
       answer: Type.String({ description: "Joel's answer, as he gave it" }),
       kind: Type.Optional(StringEnum(["done", "fyi"] as const)),
+      refs: Type.Optional(Type.Array(Type.String(), { description: "Written on the resolving line, e.g. ratking:<message id> of a signed go sent first" })),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const result = await deps.run(ctx, signal, deskAnswer(params), (value) =>

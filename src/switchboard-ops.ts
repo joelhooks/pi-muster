@@ -182,6 +182,8 @@ export interface DeskAnswerInput {
   readonly id: string;
   readonly answer: string;
   readonly kind?: "done" | "fyi" | undefined;
+  /** Written on the resolving line, as desk_post does (front-desk sec-027 pins a `ratking:<id>` go here). */
+  readonly refs?: readonly string[] | undefined;
 }
 
 /**
@@ -198,7 +200,7 @@ export const deskAnswer = (params: DeskAnswerInput) =>
     const item = open.find((candidate) => candidate.id === params.id);
     if (!item) return yield* new NotFound({ kind: "desk item", id: `${params.project}#${params.id}`, message: `no open item ${params.id} in ${params.project}'s queue` });
     const record = yield* Effect.try({
-      try: () => deskRecord(answerPost(params.answer, item, params.kind ?? "done"), env.createId().slice(0, 8), env.now()),
+      try: () => deskRecord(answerPost(params.answer, item, params.kind ?? "done", params.refs), env.createId().slice(0, 8), env.now()),
       catch: (error) => new InputError({ message: error instanceof Error ? error.message : String(error) }),
     });
     appendDesk(path, record);

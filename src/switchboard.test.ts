@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 
-import { queuePath, readDesk } from "./desk.ts";
+import { deskRecord, queuePath, readDesk } from "./desk.ts";
 import type { DeskItem, Project } from "./domain.ts";
 import { agentLaunchForeground as agentLaunch, projectOpen } from "./ops.ts";
 import { deskAnswer, inboxText, loadInbox, loadSystem, registryPath } from "./switchboard-ops.ts";
@@ -42,6 +42,14 @@ describe("inbox", () => {
     expect([...long.title].length).toBeLessThanOrEqual(80);
     expect(long.body).toBeTruthy();
     expect(() => answerPost("   ", { id: "d2" })).toThrow();
+  });
+
+  // front-desk sec-027: a card go counts only when the resolving line names its signed message.
+  it("writes refs on the resolving line, and none when absent", () => {
+    const post = answerPost("go: ship it", { id: "c7" }, "done", ["ratking:3n4abc"]);
+    expect(post.refs).toEqual(["ratking:3n4abc"]);
+    expect(deskRecord(post, "r1", new Date(0)).refs).toEqual(["ratking:3n4abc"]);
+    expect(answerPost("go", { id: "c7" })).not.toHaveProperty("refs");
   });
 });
 
@@ -175,11 +183,11 @@ describe("desk_answer", () => {
     expect(view.fleet).toMatchObject({ projects: 1, running: 1 });
 
     expect((await runWith(h, loadInbox)).map((group) => group.project)).toEqual(["probe"]);
-    const answered = await runWith(h, deskAnswer({ project: "probe", id: "p1", answer: "go with option B" }));
+    const answered = await runWith(h, deskAnswer({ project: "probe", id: "p1", answer: "go with option B", refs: ["ratking:3n4abc"] }));
     expect(answered.remaining).toBe(0);
     expect(answered.nudged).toHaveLength(1);
     expect(h.sent.at(-1)?.message).toContain("go with option B");
-    expect(readDesk(queuePath("probe", h.home)).at(-1)).toMatchObject({ kind: "done", resolves: "p1", from: "📞 switchboard" });
+    expect(readDesk(queuePath("probe", h.home)).at(-1)).toMatchObject({ kind: "done", resolves: "p1", from: "📞 switchboard", refs: ["ratking:3n4abc"] });
     expect(await runWith(h, loadInbox)).toMatchObject([{ project: "probe", items: [] }]);
     expect((await failWith(h, deskAnswer({ project: "probe", id: "p1", answer: "again" })))._tag).toBe("NotFound");
   });
