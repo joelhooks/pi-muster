@@ -62,6 +62,19 @@ describe("autoland evidence", () => {
       expect(calls.some(call => call.startsWith("git fetch"))).toBe(false);
     }
   });
+  // rats-nest, 2026-12-17 (fleet issue #122): a source left on another host made every git call fail as spawn ENOENT.
+  it("skips a packet whose source is not on this host, with one note and no git calls", async () => {
+    const f = await fixture();
+    const gone = join(f.h.root, "Users", "joel", "Code", "rat-king");
+    const project = { ...f.project, lanes: f.project.lanes.map(lane => ({ ...lane, repo: gone })),
+      agents: f.project.agents.map(row => ({ ...row, clone: null })) };
+    const calls: string[] = [];
+    f.h.proc = { run: (cmd, args, opts) => { calls.push(`${cmd} ${args.join(" ")}`); return liveProc.run(cmd, args, opts); } };
+    const notes: string[] = [];
+    expect(await runWith(f.h, findLanding(project, f.packet, { notes }))).toBeNull();
+    expect(notes).toEqual([`autoland: ${f.packet.id.slice(0, 8)} skipped; its source ${gone} is not on this host`]);
+    expect(calls).toEqual([]);
+  });
   it("fetches a real origin and finds an ancestor without changing the worktree", async () => {
     const f = await fixture();
     sh(f.origin, "fetch", "-q", f.row.cwd, f.packet.id); sh(f.origin, "merge", "--ff-only", "FETCH_HEAD");

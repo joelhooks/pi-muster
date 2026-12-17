@@ -37,6 +37,12 @@ export const findLanding = (project: Project, packet: Packet, options: { notes?:
     if (!row) return null;
     const lane = project.lanes.find(lane => lane.slug === packet.lane);
     const cwd = sourceOf(project, lane, row);
+    // rats-nest, 2026-12-17 (fleet issue #122): packets from a row that moved off Flagg keep a /Users/... source,
+    // and every git call failed as "spawn git ENOENT" (a missing cwd), twelve notes a pass. One note, no calls.
+    if (!existsSync(cwd)) {
+      options.notes?.push(`autoland: ${packet.id.slice(0, 8)} skipped; its source ${cwd} is not on this host`);
+      return null;
+    }
     const proc = yield* Proc;
     const deadline = Date.now() + 10_000;
     const run = (command: string, args: readonly string[], dir = cwd) => proc.run(command, args, {
