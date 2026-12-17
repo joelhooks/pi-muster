@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { FORBIDDEN_FLAGS, buildArgv, compactAlarm, mintSessionId, profileFor, sessionDirFor, sessionIdFromFile, shellPrelude, slimProblem, slimWatchNote } from "./argv.ts";
+import { FORBIDDEN_FLAGS, buildArgv, compactAlarm, mintSessionId, profileFor, sessionDirFor, sessionIdFromFile, shellPrelude, slimCapture, slimProblem, slimWatchNote } from "./argv.ts";
 import { roleDefaults } from "./domain.ts";
 
 const profile = profileFor("worker", {
@@ -78,6 +78,19 @@ describe("slim profile", () => {
     expect(slimProblem({ ...profile, extensions: ["/pi-ratking", "/h/.pi/agent/extensions/herdr-agent-state.ts"] })).toBeNull();
     // Restore keeps the stored profile, so the row stays slim.
     expect(buildArgv({ kind: "restore", sessionId: "ea", sessionFile: "/s/ea.jsonl", parentSessionFile: null, profile, musterExtension: "/muster" })).toContain("-ne");
+  });
+  // Switchboard ruling 3n4tzqz7h5vxo (capture-perf, 2026-12-17): slim sessions never reached the capture archive.
+  it("adds the capture hook beside herdr's integration, unless absent, listed or opted out", () => {
+    const herdr = "/h/.pi/agent/extensions/herdr-agent-state.ts";
+    const capture = "/h/.pi/agent/extensions/memory-capture";
+    const here = (path: string) => path === capture;
+    const slim = profileFor("desk", { label: "p", slim: true, extensions: ["/pi-ratking", herdr] });
+    expect(slimCapture(slim, here)).toBe(capture);
+    expect(slimCapture(slim, () => false)).toBeNull();
+    expect(slimCapture({ ...slim, env: { MUSTER_CAPTURE: "off" } }, here)).toBeNull();
+    expect(slimCapture({ ...slim, extensions: [...slim.extensions, `${capture}/`] }, here)).toBeNull();
+    expect(slimCapture(profileFor("desk", { label: "d", extensions: [herdr] }), here)).toBeNull();
+    expect(slimCapture(profileFor("desk", { label: "p", slim: true, extensions: ["/pi-ratking"] }), () => true)).toBeNull();
   });
   it("leaves ordinary profiles untouched", () => {
     const argv = buildArgv({ kind: "launch", sessionId: "d", sessionFile: null, parentSessionFile: null, profile: profileFor("desk", { label: "d" }), musterExtension: "/muster" });

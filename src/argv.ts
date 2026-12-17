@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentRow, LaunchProfile, Project, Role, RoleDefaults } from "./domain.ts";
 import { CLAUDE_COMPACT_AT_MAX, ROLE_DEFAULTS, policyComms } from "./domain.ts";
@@ -64,7 +66,9 @@ export function buildArgv(input: ArgvInput): string[] {
   if (profile.noSkills) argv.push("-ns");
   for (const skill of profile.skills) argv.push(...value("--skill", skill));
   // A slim role carries no Muster tools: it reaches its owner only through the extensions it names.
-  const extensions = input.musterExtension && !profile.slim ? [input.musterExtension, ...profile.extensions] : profile.extensions;
+  const named = input.musterExtension && !profile.slim ? [input.musterExtension, ...profile.extensions] : profile.extensions;
+  const capture = slimCapture(profile);
+  const extensions = capture ? [...named, capture] : named;
   for (const extension of new Set(extensions)) argv.push(...value("-e", extension));
   // Always explicit: without the flag the role default comes back, so "off" must say off.
   // Muster's extension registers --compact-at; a slim Pi does not load it and would reject the flag.
@@ -100,6 +104,24 @@ export function slimProblem(profile: Pick<LaunchProfile, "slim" | "extensions">)
   return profile.slim && !profile.extensions.some(path => path.endsWith(`/${HERDR_INTEGRATION}`))
     ? `slim needs herdr's integration in extensions (e.g. ~/.pi/agent/extensions/${HERDR_INTEGRATION}, absolute) so Herdr can report the session; without it launch proof and adopt fail`
     : null;
+}
+
+/** Opt a slim row out of transcript capture with this env on the row, and say why in the row's reason. */
+export const CAPTURE_OPT_OUT = "MUSTER_CAPTURE";
+export const MEMORY_CAPTURE = "memory-capture";
+/**
+ * Switchboard ruling 3n4tzqz7h5vxo (capture-perf, 2026-12-17): slim roles get captured by default. -ne skips the
+ * capture hook's discovery, so Palisade's and the ea-* sessions never reached the archive or index. The hook sits
+ * beside herdr's integration, which slim already requires, so its path is right for the target host. Skipped when
+ * absent here, already listed, or the row sets MUSTER_CAPTURE=off.
+ */
+export function slimCapture(profile: Pick<LaunchProfile, "slim" | "extensions" | "env">, exists: (path: string) => boolean = existsSync): string | null {
+  if (!profile.slim || profile.env[CAPTURE_OPT_OUT] === "off") return null;
+  if (profile.extensions.some(path => path.replace(/\/+$/, "").endsWith(`/${MEMORY_CAPTURE}`))) return null;
+  const herdr = profile.extensions.find(path => path.endsWith(`/${HERDR_INTEGRATION}`));
+  if (!herdr) return null;
+  const capture = join(dirname(herdr), MEMORY_CAPTURE);
+  return exists(capture) ? capture : null;
 }
 
 /**
