@@ -946,7 +946,7 @@ export const decodeRoster = Schema.decodeUnknownSync(Roster);
  * an additive or null optional field must never make the steer undecodable, which would drop routing and the pace hold. */
 const SteerIso = Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/));
 const SteerModel = Schema.String.check(Schema.isPattern(/^(?:sol|opus|[^/\s:]+\/[^/\s:]+)$/));
-const SteerPool = Schema.Struct({ pace: Schema.Number, dryDays: Schema.optionalKey(Schema.Unknown) });
+const SteerPool = Schema.Struct({ pace: Schema.Number, dryDays: Schema.optionalKey(Schema.Unknown), lastHour: Schema.optionalKey(Schema.Unknown) });
 export const FleetSteer = Schema.Struct({
   at: SteerIso,
   validUntil: SteerIso,
@@ -976,6 +976,9 @@ const steerFresh = (steer: FleetSteer, now: number) => {
 
 /** At or above this pace a fresh steer holds non-critical worker launches on that pool (Joel, 2026-10-10: the steer is the throttle, not a WIP count). */
 export const PACE_HOLD = 1.2;
+/** The hold trusts a steer only this long; routing still uses it for 3 h. Switchboard 3n4tirpd6jfyh (2026-12-17): a stale
+ * steer or a cool last hour must not hold launches, since limits alarm rather than block and a spent spike is not live heat. */
+export const HOLD_FRESH_MS = 30 * 60_000;
 /** cliproxy publishes the fleet's capacity here on each host; agents cite it instead of estimating (Ernestine, 2026-10-11). */
 export const FLEET_CAPACITY_FILE = "~/.local/state/muster/fleet-capacity.md";
 export const steerPool = (model: string): "claude" | "codex" | undefined =>
@@ -984,9 +987,12 @@ export const steerPool = (model: string): "claude" | "codex" | undefined =>
 /** One-line refusal for a worker launch on a pool running hot, or null. A missing or stale steer fails open; critical work and Haiku pass. */
 export function steerHold(steer: FleetSteer | undefined, now: number, model: string, workType?: string, critical = false): string | null {
   if (!steer || !steerFresh(steer, now) || critical || workType === "critical" || /haiku/i.test(model)) return null;
+  if (!(now - Date.parse(steer.at) < HOLD_FRESH_MS)) return null;
   const pool = steerPool(model);
   const reading = pool ? steer[pool] : undefined;
   if (!pool || !reading || !(reading.pace >= PACE_HOLD)) return null;
+  // The pool pace is a multi-hour read; a last hour below the line means the heat is spent, so pass.
+  if (typeof reading.lastHour === "number" && Number.isFinite(reading.lastHour) && reading.lastHour < PACE_HOLD) return null;
   return `pool ${pool} at ${reading.pace.toFixed(2)}× pace${typeof reading.dryDays === "number" && Number.isFinite(reading.dryDays) ? `, dry in ${reading.dryDays.toFixed(1)} d` : ""} (fleet steer at ${steer.at}): worker launch on ${model} held. Pass critical: true for critical-path work (keeps the routed model), use a Haiku scan or gather, or wait for the steer to cool. For capacity detail, read and cite ${FLEET_CAPACITY_FILE}; never estimate. Move a running row to another provider only by agent_launch restart with model, never /model mid-session`;
 }
 

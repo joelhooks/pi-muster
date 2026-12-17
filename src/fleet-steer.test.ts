@@ -155,7 +155,8 @@ describe("fleet steer work-type routes", () => {
 describe("fleet steer pace hold", () => {
   const sonnet = "claude-bridge/claude-sonnet-5-5";
   const haiku = "claude-bridge/claude-haiku-5-5";
-  const hot = (extra: object = {}) => JSON.stringify({ ...fresh, workerDefault: "sol", claude: { pace: 1.46, dryDays: 3.2 }, codex: { pace: 1.1 },
+  // 15 minutes old: inside the hold's 30-minute freshness (HOLD_FRESH_MS).
+  const hot = (extra: object = {}) => JSON.stringify({ ...fresh, at: "2026-09-29T05:45:00Z", workerDefault: "sol", claude: { pace: 1.46, dryDays: 3.2 }, codex: { pace: 1.1 },
     routes: { bugfix: { model: sonnet, thinking: "medium" }, scan: { model: haiku, thinking: "low" }, critical: { model: "opus", thinking: "high" } }, ...extra });
   const now = Date.parse("2026-09-29T06:00:00Z");
   beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(now); });
@@ -200,6 +201,14 @@ describe("fleet steer pace hold", () => {
     expect((await launch(hot(), { workType: "critical" })).row.profile.model).toBe(opus);
     expect((await launch(hot(), { workType: "scan" })).row.profile.model).toBe(haiku);
     expect((await launch(hot())).row.profile.model).toBe(sol);
+  });
+  // Switchboard 3n4tirpd6jfyh: a steer older than 30 minutes still routes but no longer holds.
+  it("routes from a 40-minute-old steer but does not hold on it", async () => {
+    expect((await launch(hot({ at: "2026-09-29T05:20:00Z" }), { model: "opus" })).row.profile.model).toBe(opus);
+  });
+  it("passes when the pool's last hour is below the line, and holds when it is not", async () => {
+    expect((await launch(hot({ claude: { pace: 1.46, lastHour: 0.7 } }), { model: "opus" })).row.profile.model).toBe(opus);
+    await expect(launch(hot({ claude: { pace: 1.46, lastHour: 1.4 } }), { model: "opus" })).rejects.toThrow("pool claude at 1.46× pace");
   });
   it("fails open when the steer is stale or missing", async () => {
     expect((await launch(hot({ validUntil: "2026-09-29T05:30:00Z" }), { model: "opus" })).row.profile.model).toBe(opus);
