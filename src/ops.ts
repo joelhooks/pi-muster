@@ -5977,8 +5977,12 @@ const riftMerge = (project: Project, packet: Packet, params: PacketLandInput, ta
       yield* proveLandingContent(source, target.kind === "bundle" ? target.base : target.row.clone?.base?.sha, packetHead, head);
       return { landedAs: head, note: "already on HEAD; content proven; nothing merged", gate: null, gateRan: false };
     }
-    const base = (yield* git(source, "merge-base", "HEAD", branch)).trim();
-    const incoming = (yield* git(source, "diff", "--name-only", "--no-renames", "-z", base, branch)).split("\0").filter(Boolean);
+    // Fleet issue #127: merge the packet's own head, never the branch tip. A worker that commits its next packet on
+    // the same branch before this one lands would otherwise carry that ungated commit in with it.
+    const ahead = Number((yield* git(source, "rev-list", "--count", `${packetHead}..${branch}`)).trim()) || 0;
+    const beyond = ahead ? `; ${branch} is ${ahead} commit(s) past the packet and those stay unlanded` : "";
+    const base = (yield* git(source, "merge-base", "HEAD", packetHead)).trim();
+    const incoming = (yield* git(source, "diff", "--name-only", "--no-renames", "-z", base, packetHead)).split("\0").filter(Boolean);
     const overlaps = dirty.filter((path) => !path.startsWith(".brain/data/muster/") && incoming.some((changed) =>
       path === changed || path.startsWith(`${changed}/`) || changed.startsWith(`${path}/`)));
     if (overlaps.length) return yield* new GuardFailed({ guard: "clean-source", message: `dirty tracked paths overlap the merge: ${overlaps.join(", ")}` });
@@ -6017,7 +6021,7 @@ const riftMerge = (project: Project, packet: Packet, params: PacketLandInput, ta
     });
     return yield* Effect.gen(function* () {
       yield* isolatedGit("read-tree", "HEAD");
-      const merge = yield* proc.run("git", ["-c", "user.name=shitratgit[bot]", "-c", "user.email=286405550+shitratgit[bot]@users.noreply.github.com", "merge", "--no-ff", "--no-commit", ...(target.kind === "bundle" ? ["--no-overwrite-ignore"] : []), branch], { cwd: source, env: indexEnv });
+      const merge = yield* proc.run("git", ["-c", "user.name=shitratgit[bot]", "-c", "user.email=286405550+shitratgit[bot]@users.noreply.github.com", "merge", "--no-ff", "--no-commit", ...(target.kind === "bundle" ? ["--no-overwrite-ignore"] : []), packetHead], { cwd: source, env: indexEnv });
       if (merge.code !== 0) {
         yield* abort();
         return yield* new GuardFailed({ guard: "merge", message: `merge of ${branch} failed and was aborted: ${(merge.stderr || merge.stdout).trim().slice(-800)}` });
@@ -6065,7 +6069,7 @@ const riftMerge = (project: Project, packet: Packet, params: PacketLandInput, ta
         if (committedTree !== receipt.tree) return yield* new GuardFailed({ guard: "gate-tree", message: `committed HEAD tree ${committedTree} differs from gated tree ${receipt.tree}; commit left intact for owner (receipt: ${gateEvidence?.receipt})` });
       }
       if (incoming.length) yield* git(source, "--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--", ...incoming);
-      return { landedAs: (yield* git(source, "rev-parse", "HEAD")).trim(), gate: gateEvidence, gateRan: !!params.gate, note: `merged ${branch} --no-ff as shitratgit[bot]; not pushed${receipt ? `; gate ran on ${receipt.host} at tree ${receipt.tree.slice(0, 12)} (run ${receipt.runId})` : ""}` };
+      return { landedAs: (yield* git(source, "rev-parse", "HEAD")).trim(), gate: gateEvidence, gateRan: !!params.gate, note: `merged ${branch} at ${packetHead.slice(0, 12)} --no-ff as shitratgit[bot]${beyond}; not pushed${receipt ? `; gate ran on ${receipt.host} at tree ${receipt.tree.slice(0, 12)} (run ${receipt.runId})` : ""}` };
     }).pipe(Effect.ensuring(Effect.sync(() => rmSync(scratch, { recursive: true }))));
   });
 
