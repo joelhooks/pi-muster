@@ -5677,10 +5677,28 @@ const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: Agent
       : Effect.fail(error)),
   );
   const baseName = repo.baseRef.replace(/^refs\/remotes\//, "");
-  const diffBase = `${diffBaseSha.slice(0, 12)} (${reason} ${baseName})`;
-  const paths = (yield* git("diff", "--no-renames", "--name-only", "-z", diffBaseSha, packet.id, "--")).split("\0").filter(Boolean);
-  const diff = yield* git("diff", "--no-ext-diff", "--no-textconv", diffBaseSha, packet.id, "--");
-  return { baseSha: repo.baseSha, diffBaseSha, diffBase, paths, diff };
+  // Fleet issue #126: a packet already on the base (an earlier landing carried it) has itself as merge-base, and the
+  // judge got an empty diff. Diff from the nearest earlier packet of the same row instead, then the clone base.
+  const packetSha = (yield* git("rev-parse", `${packet.id}^{commit}`)).trim();
+  let picked = { sha: diffBaseSha, label: `${reason} ${baseName}` };
+  if (diffBaseSha.trim() === packetSha) {
+    const isAncestor = (a: string) => run.run("git", ["merge-base", "--is-ancestor", a, packetSha], { cwd }).pipe(Effect.map(result => result.code === 0));
+    let nearest: { sha: string; distance: number } | null = null;
+    for (const earlier of project.packets.filter(other => other.agent === packet.agent && other.id !== packet.id && other.kind === "commit")) {
+      const known = (yield* run.run("git", ["cat-file", "-e", `${earlier.id}^{commit}`], { cwd })).code === 0;
+      if (!known || !(yield* isAncestor(earlier.id))) continue;
+      const distance = Number((yield* git("rev-list", "--count", `${earlier.id}..${packetSha}`)).trim());
+      if (distance > 0 && (!nearest || distance < nearest.distance)) nearest = { sha: earlier.id, distance };
+    }
+    if (nearest) picked = { sha: nearest.sha, label: `previous packet ${nearest.sha.slice(0, 12)}; the packet is already on ${baseName}` };
+    else if (cloneBase && cloneBase !== packetSha && (yield* isAncestor(cloneBase))) picked = { sha: cloneBase, label: `clone base; the packet is already on ${baseName}` };
+  }
+  const diffBase = `${picked.sha.slice(0, 12)} (${picked.label})`;
+  const paths = (yield* git("diff", "--no-renames", "--name-only", "-z", picked.sha, packet.id, "--")).split("\0").filter(Boolean);
+  const diff = yield* git("diff", "--no-ext-diff", "--no-textconv", picked.sha, packet.id, "--");
+  // Hoover's ask on #126: an empty diff fails the brief rather than shipping a judge nothing to read.
+  if (!diff.trim()) return yield* new GuardFailed({ guard: "review-diff", message: `the packet diff from ${diffBase} is empty; build the review brief by hand from the packet's real parent` });
+  return { baseSha: repo.baseSha, diffBaseSha: picked.sha, diffBase, paths, diff };
 });
 
 /** Legacy snapshots didn't save their diff base and could have used the clone base instead of the older merge-base. */
