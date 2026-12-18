@@ -1,6 +1,6 @@
 ---
 name: muster
-description: Run a project as a Herdr space of lanes with Muster 🐑, the project manager on top of Bellwether. Use when Joel says fan out, fan-out, fanout, spin up lanes, lane boss, hawk, desk, judge, or project space, or asks for pane workers, parallel writers, harvests, packet verification, landing lane work, the desk queue, stopping the line (freeze, pause everything), or a weekly project review. This skill holds judgment; the Muster tools enforce the mechanics.
+description: Run a project as a Herdr space of lanes with Muster 🐑, the project manager on top of Bellwether. Use when Joel says fan out, fan-out, fanout, spin up lanes, mega swarm, lane boss, hawk, desk, judge, or project space, or asks for pane workers, parallel writers, harvests, packet verification, landing lane work, the desk queue, stopping the line (freeze, pause everything), or a weekly project review. This skill holds judgment; the Muster tools enforce the mechanics.
 ---
 
 # Muster 🐑
@@ -25,6 +25,7 @@ Bosses, the hawk, judges and arbiters are opt-in for a named risk. For a boss, h
 - Parallel lanes need disjoint write scopes. One writer per checkout; everyone else reviews a named hash.
 - A short fan-out does not require a boss. The desk remains accountable unless a named coordination risk warrants one.
 - Read-only fan-out goes to peons first. Bare `peon_swarm({ briefs: [...] })` runs Luna research. For code review use `workType: "review"` or `peon: "change-review@1"` (Sol); for other judging, name a judge template that does not run on Luna. Pass evidence as `docs` or a pinned `checkout` (which needs `PEONS_CHECKOUT=on`), and watch with `peon_status`. A native subagent is the exception, for a read-only branch that must run commands or touch live state. Anything that writes, runs long, or needs restoration belongs in a lane.
+- **Mega swarm** (Joel, 2026-12-18: "Asterisk six three as a boss running deep seek agents in a swarm configuration on our local hardware ... that might change, like if we're using a different model as the driver"). Launch a boss on the roster alias `megaswarm` (`agent_launch` with `role: "boss"`, `model: "megaswarm"`). It fans read-only work out to our own DeepSeek with `dark-wizard/scripts/mega-swarm run --in briefs.jsonl --out results.jsonl`, run through `secrets_exec` with env `{"MEGA_SWARM_KEY": "pennywise::glm_swarm_key"}` on Sloat or pennywise. Run `mega-swarm doctor` first; if it fails, stop and name the reason, and never fall back to hosted DeepSeek. Width is 32, shared with other bulk callers; a 429 means back off. DeepSeek rules hold: gather only, no customer data, and the boss checks findings before anyone acts. Change the driver in the roster alias and the workers in `muster/mega-swarm.json`, not here.
 - Use a side desk when Joel wants to explore an evolving design alongside the main conversation. Keep execution with the parent desk; the side desk hands over briefs and decision notes.
 
 ## How to cut a lane
