@@ -213,13 +213,18 @@ export const verifyPacket = (project: Project, lane: Lane | undefined, row: Agen
       const fallback = yield* verifyGoneClone(yield* Proc, source, lane, row, packet.id, existsSync(source) && statSync(source).isDirectory());
       return { checks: [...checks, ...fallback.checks], branch: null };
     }
-    if (row.clone && cloneExists) {
+    // Fleet issue #181 (egghead, 2026-12-18): an artifact's evidence is its sha256. The clone's later HEAD says nothing
+    // about the file, and failing on it blocked a matched artifact after the worker merged up to main. Remote rows
+    // already skipped it.
+    if (row.clone && cloneExists && packet.kind === "artifact") {
+      checks.push(skip("clone base", "artifact packet: the sha256 is the evidence, not the clone's HEAD"));
+    } else if (row.clone && cloneExists) {
       const base = row.clone.base;
       if (!base) {
         checks.push(skip("clone base", `lane ${row.lane} has no recorded clone base (launched before bases were recorded)`));
       } else {
         // Work advances HEAD; the starting commit must remain in the packet's history.
-        const ref = packet.kind === "commit" ? packet.id : "HEAD";
+        const ref = packet.id;
         const contains = (yield* exitOf(row.cwd, ["merge-base", "--is-ancestor", base.sha, ref])) === 0;
         checks.push(contains
           ? pass("clone base", `${base.ref} ${base.sha}`)
