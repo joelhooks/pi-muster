@@ -80,7 +80,7 @@ beforeAll(async () => {
 afterEach(() => vi.unstubAllEnvs());
 
 /** A landed worker whose source has a GitHub origin and one open PR on its branch, with gh and shitrat recorded. */
-async function fixture({ ghFails = false, successorState = "open" } = {}) {
+async function fixture({ ghFails = false, ghGarbage = false, successorState = "open" } = {}) {
   vi.stubEnv("MUSTER_PROJECT", "");
   vi.stubEnv("MUSTER_FLEET_COMPUTE", "off");
   const { h, dir } = forkHarness(template, templateDir);
@@ -102,6 +102,7 @@ async function fixture({ ghFails = false, successorState = "open" } = {}) {
       gh.push(path);
       if (ghFails) return Effect.fail(new ProcError({ command: "gh", code: null, stderr: "", message: "spawn gh ENOENT" }));
       const json = (value: unknown) => Effect.succeed({ code: 0, stdout: JSON.stringify(value), stderr: "" });
+      if (ghGarbage) return json({ message: "an unexpected shape" });
       if (path.startsWith("repos/owner/repo/pulls?state=open")) {
         return json(path.includes(encodeURIComponent(`owner:${row.clone!.branch}`)) ? [{ number: 77, html_url: pull.url, head: { sha: id }, base: { ref: "main" } }] : []);
       }
@@ -176,5 +177,12 @@ describe("agent_close never drops an open PR", () => {
     expect(result.row.state).toBe("closed");
     expect(result.notes.some(note => /⚠ open-PR check for worker\/worker in owner\/repo unavailable/.test(note))).toBe(true);
     expect(await f.events()).toEqual([]);
+  });
+
+  it("closes anyway with a warning when GitHub answers with an unexpected shape", async () => {
+    const f = await fixture({ ghGarbage: true });
+    const result = await runWith(f.h, agentClose(f.dir, { name: "worker" }));
+    expect(result.row.state).toBe("closed");
+    expect(result.notes.some(note => /⚠ open-PR check for worker\/worker in owner\/repo unavailable \(unexpected pull list shape/.test(note))).toBe(true);
   });
 });

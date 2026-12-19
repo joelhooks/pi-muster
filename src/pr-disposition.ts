@@ -98,11 +98,13 @@ const Pulls = Schema.Array(Schema.Struct({
   number: Schema.Number, html_url: Schema.String,
   head: Schema.Struct({ sha: Schema.String }), base: Schema.Struct({ ref: Schema.String }),
 }));
-const decodePulls = Schema.decodeUnknownSync(Pulls);
+const decodeWith = <A>(decode: (raw: unknown) => A, what: string) => (raw: unknown) =>
+  Effect.try({ try: () => decode(raw), catch: () => new Error(`unexpected ${what} shape from gh api`) });
+const decodePulls = decodeWith(Schema.decodeUnknownSync(Pulls), "pull list");
 const Pull = Schema.Struct({ number: Schema.Number, html_url: Schema.String, state: Schema.String, merged_at: Schema.NullOr(Schema.String) });
-const decodePull = Schema.decodeUnknownSync(Pull);
+const decodePull = decodeWith(Schema.decodeUnknownSync(Pull), "pull");
 const Compare = Schema.Struct({ ahead_by: Schema.Number });
-const decodeCompare = Schema.decodeUnknownSync(Compare);
+const decodeCompare = decodeWith(Schema.decodeUnknownSync(Compare), "compare");
 
 const LOOKUP_MS = 15_000;
 
@@ -117,7 +119,8 @@ export const prCloseoutPlan = (project: Project, row: AgentRow, input: PrCloseou
   const run = (command: string, args: readonly string[], cwd: string) => proc.run(command, args, {
     cwd, timeoutMs: Math.max(1, deadline - Date.now()), env: { GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" },
   });
-  const cwd = existsSync(row.clone.source) ? row.clone.source : project.dir;
+  if (!existsSync(row.clone.source)) return { kind: "unavailable", note: `⚠ open-PR check for ${row.clone.branch} skipped: its source checkout ${row.clone.source} is gone, so its repo is unknown; check its PRs by hand` } as CloseoutPlan;
+  const cwd = row.clone.source;
   const origin = yield* run("git", ["remote", "get-url", "origin"], cwd).pipe(Effect.orElseSucceed(() => ({ code: -1, stdout: "", stderr: "" })));
   const repo = origin.code === 0 ? githubRepo(origin.stdout) : null;
   if (!repo) return { kind: "none" } as CloseoutPlan;
@@ -127,13 +130,14 @@ export const prCloseoutPlan = (project: Project, row: AgentRow, input: PrCloseou
     : Effect.fail(new Error(`gh api ${path} failed: ${(result.stderr || result.stdout).trim().split("\n").at(-1) ?? result.code}`))));
   const owner = repo.split("/")[0]!;
   return yield* Effect.gen(function* () {
-    const pulls = decodePulls(yield* gh(`repos/${repo}/pulls?state=open&per_page=100&head=${encodeURIComponent(`${owner}:${branch}`)}`))
+    const pulls = (yield* decodePulls(yield* gh(`repos/${repo}/pulls?state=open&per_page=100&head=${encodeURIComponent(`${owner}:${branch}`)}`)))
       .map(pull => ({ number: pull.number, url: pull.html_url, headSha: pull.head.sha, base: pull.base.ref }));
     if (!pulls.length) return { kind: "none" } as CloseoutPlan;
     let successor: SuccessorFact | null = null;
     if (input.successorPr !== undefined) {
       successor = yield* gh(`repos/${repo}/pulls/${input.successorPr}`).pipe(
-        Effect.map(raw => { const pull = decodePull(raw); return { number: pull.number, state: pull.state, merged: pull.merged_at !== null, url: pull.html_url }; }),
+        Effect.flatMap(decodePull),
+        Effect.map(pull => ({ number: pull.number, state: pull.state, merged: pull.merged_at !== null, url: pull.html_url })),
         Effect.orElseSucceed(() => null),
       );
     }
@@ -143,7 +147,7 @@ export const prCloseoutPlan = (project: Project, row: AgentRow, input: PrCloseou
         const packet = packetLandingProof(project.packets, row.name, pull.headSha);
         if (packet) { proofs.set(pull.number, packet); continue; }
         const ahead = yield* gh(`repos/${repo}/compare/${encodeURIComponent(pull.base)}...${pull.headSha}`).pipe(
-          Effect.map(raw => decodeCompare(raw).ahead_by), Effect.orElseSucceed(() => null));
+          Effect.flatMap(decodeCompare), Effect.map(compare => compare.ahead_by), Effect.orElseSucceed(() => null));
         if (ahead === 0) proofs.set(pull.number, `head ${pull.headSha.slice(0, 12)} is on ${pull.base}`);
       }
     }
