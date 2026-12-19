@@ -39,10 +39,15 @@ export const GPT_DESK_EXCEPTIONS: ReadonlyArray<{ project: string; row: string; 
   // Joel, 2026-12-12 15:05Z, same session: "update pi as needed to get persistemt or uae medium". Persistent mode is this provider alias.
   { project: "security", row: "desk", model: "cliproxy-codex-persistent/gpt-6.3-astra", ruling: "put bastion on astra 6.3 with persistent", date: "2026-12-12" },
 ];
+/** Joel, 2026-12-18 16:03Z (Switchboard session 01a23c83), later and narrower than GPT_DESK_RULING: "when i ask for a mega
+ * swarm, what i want is Asterisk six three as a boss running deep seek agents ... that might change, like if we're using a
+ * different model as the driver". A boss may run on whatever route the roster's megaswarm alias names; no other GPT boss. */
+export const MEGA_SWARM_ALIAS = "megaswarm";
 export function deskModelRefusal(role: Role, model: string, aliases: Readonly<Record<string, string>> = DEFAULT_ALIASES, at?: { project: string; row: string }): string | null {
   const name = model.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, "");
   const route = name.includes("/") ? name : aliases[name] ?? name;
   if (at && GPT_DESK_EXCEPTIONS.some(e => e.project === at.project && e.row === at.row && e.model === route)) return null;
+  if (role === "boss" && aliases[MEGA_SWARM_ALIAS] && route === aliases[MEGA_SWARM_ALIAS]) return null;
   return DESK_CLASS.includes(role) && isGptRoute(route)
     ? `${role} rows cannot run on ${route}. Joel, ${GPT_DESK_RULING.date}: "${GPT_DESK_RULING.ruling}". GPT routes are for workers and judges. Next: the same call with model: "opus".`
     : null;

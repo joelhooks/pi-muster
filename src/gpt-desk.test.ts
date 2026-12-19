@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { deskModelRefusal } from "./models.ts";
+import { DEFAULT_ALIASES, deskModelRefusal } from "./models.ts";
 import { projectOpen, projectUpdate } from "./ops.ts";
 import { failWith, harness, makeRepo, runWith } from "./test-support.ts";
 
@@ -44,5 +44,19 @@ describe("Joel's named GPT desk exception", () => {
     expect(deskModelRefusal("desk", "cliproxy-codex/gpt-6.3-astra")).toMatch(/cannot run/);
     expect(deskModelRefusal("desk", "cliproxy-codex-persistent/gpt-6.3-astra:max", undefined, bastion)).toBeNull();
     expect(deskModelRefusal("desk", "cliproxy-codex-persistent/gpt-6.3-astra", undefined, { project: "drovr", row: "desk" })).toMatch(/cannot run/);
+  });
+});
+
+describe("mega swarm boss (Joel, 2026-12-18)", () => {
+  const aliases = { ...DEFAULT_ALIASES, megaswarm: "cliproxy-codex/gpt-6.3-astra" };
+  it("lets a boss run on the megaswarm alias route, by alias or by route", () => {
+    expect(deskModelRefusal("boss", "megaswarm", aliases)).toBeNull();
+    expect(deskModelRefusal("boss", "cliproxy-codex/gpt-6.3-astra:high", aliases)).toBeNull();
+  });
+  it("still refuses desks and hawks on it, other GPT bosses, and any boss when no megaswarm alias exists", () => {
+    expect(deskModelRefusal("desk", "megaswarm", aliases)).toMatch(/cannot run/);
+    expect(deskModelRefusal("hawk", "cliproxy-codex/gpt-6.3-astra", aliases)).toMatch(/cannot run/);
+    expect(deskModelRefusal("boss", "cliproxy-codex/gpt-6.2-sol", aliases)).toMatch(/cannot run/);
+    expect(deskModelRefusal("boss", "cliproxy-codex/gpt-6.3-astra")).toMatch(/cannot run/);
   });
 });
