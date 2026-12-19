@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { turnLog, turnUnsupported } from "./turn-wake.ts";
 import { WORKER_SCOPE_SCRIPT } from "./worker-scope.ts";
+import { armDeskWake, deskWake, needsRenewal } from "./desk-wake-gate.ts";
 import { deskWakeConfigRefusal, deskWakeRefusal, DRAIN_ENV, MIN_DESK_IDLE_MS, readSleepDrain, UNREADABLE_SLEEP_JOURNAL, WAKE_PROMPT, sleepJournal, sleepRefusals, wakeNoticeText } from "./desk-sleep.ts";
 import { WAKE_MODEL_ERROR } from "../bin/muster-restore-args.mjs";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -3674,6 +3675,8 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
     if (old.machine !== "local") return yield* input("sleep must run against the desk's local catalog on its own host");
     if (!self && !old.pane?.openedByMuster) return yield* input("sleep needs a Muster-opened pane for an owner-side restart");
     yield* requireSleepEligible(project, old, pane, overrides.env?.HOME);
+    const unproven = yield* armDeskWake(wakeName(project, old), old.cwd);
+    if (unproven) return yield* input(`sleep refused: ${unproven}; the desk stays awake`);
   }
   const oldPane = adoptionBinding(old, pane);
   // Prefer the live Herdr path; the scope proof instead ties the Pi to the recorded row and journal.
@@ -3975,6 +3978,7 @@ try {
         }
         notes.push(yield* renameRestart(binding, old.name));
         if (sleeping && takenFrom !== undefined) notes.push(yield* tellTakenOwner(project, old, takenFrom, overrides.takeover!.reason));
+        if (sleeping) notes.push(yield* reRegisterDeskWake(project, row));
       }
       yield* paneRename(binding.paneId, row.profile.label).pipe(Effect.catch(() => Effect.void));
       if (proof.state === "proven") {
@@ -4012,6 +4016,19 @@ const readLaunchJobs = (home: string): LaunchJob[] => {
 const sleepWakeRefusal = (reason: string) => reason === "machine local is not wake-enabled"
   ? 'sleep refused: local wake is not enabled; set {"local":true} in ~/.config/muster/wake.json'
   : `sleep refused: ${reason}`;
+/** The Rat King name the alarm watches for this row. */
+const wakeName = (project: Project, row: AgentRow) => row.restore?.env.RATKING_NAME ?? rowRatkingName(project, row);
+/** A live sleep-mode desk registers after its Pi is up: the alarm deregisters a desk whose lease came back after it lapsed. */
+export const reRegisterDeskWake = (project: Project, row: AgentRow) => deskWake("sleep", wakeName(project, row), row.cwd).pipe(Effect.map(result => result.ok
+  ? `desk wake registered for ${wakeName(project, row)}`
+  : `⚠ desk wake registration failed for ${wakeName(project, row)}: ${result.error ?? "unknown"}; the board pass retries it`));
+/** Board pass: keep each local sleep-mode desk registered, renewing a day before expiry. */
+const renewDeskWake = (project: Project, row: AgentRow) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const probe = yield* deskWake("probe", wakeName(project, row), row.cwd);
+  if (!needsRenewal(probe, env.now().getTime())) return null;
+  return yield* reRegisterDeskWake(project, row);
+});
 const requireSleepEligible = (project: Project, row: AgentRow, pane: PaneInfo, launchHome?: string) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const refusal = deskWakeConfigRefusal(row, env) ?? (launchHome === undefined ? null : localWakeRefusal(env.home, env.wakeConfigHome, launchHome));
@@ -5292,7 +5309,9 @@ export const agentClose = (dir: string, params: AgentCloseInput) => Effect.gen(f
   Effect.flatMap(result => result.row.state !== "closed" ? Effect.succeed(result) : Effect.gen(function* () {
     const project = yield* load(dir);
     const nameNote = standingRole(result.row) ? keepStandingName(project, result.row) : yield* retireOrMark(dir, project, result.row);
-    const notes = [uncertifiedClone(result.row), nameNote, yield* dropReaderHeartbeat(project, result.row)].filter((note): note is string => !!note);
+    const released = row?.machine === "local" && row.sleep ? yield* deskWake("release", wakeName(project, row), row.cwd) : null;
+    const releaseNote = released && !released.ok ? `⚠ desk wake release failed: ${released.error ?? "unknown"}; the alarm drops it at expiry` : null;
+    const notes = [uncertifiedClone(result.row), nameNote, yield* dropReaderHeartbeat(project, result.row), releaseNote].filter((note): note is string => !!note);
     return notes.length ? { ...result, notes: [...result.notes, ...notes] } : result;
   })));
   return yield* row?.machine === "local" && row.sleep ? withMachineLaunchLock(restartLockName(project.slug, row.name), close) : close;
@@ -7065,6 +7084,10 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
       const sleep = yield* checkDeskSleepStatus(project, snapshot, panes, act).pipe(Effect.catch(error =>
         Effect.succeed({ row: snapshot, action: error.message, hold: true })));
       const { row } = sleep;
+      if (act && row.sleep && row.machine === "local" && row.role === "desk" && row.state !== "closed") {
+        const renewed = yield* renewDeskWake(project, row);
+        if (renewed) ingestion.notes.push(renewed);
+      }
       if (sleep.hold || row.state === "asleep") {
         const { action } = sleep;
         const pane = row.state !== "asleep" && row.pane ? byTerminal.get(row.pane.terminalId)?.pane_id ?? null : null;

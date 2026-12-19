@@ -5,7 +5,7 @@ import { Effect, Fiber, Option } from "effect";
 import { emptyReceipt, wakeDeadlineMs, WAKE_MODEL_ERROR, WAKE_READINESS_GRACE_MS, type RestoreReceipt, type RestoreRequest } from "../bin/muster-restore-args.mjs";
 import { decodeWakeAttempts, decodeWakeReceipt, type AgentRow, type Project } from "./domain.ts";
 import { InputError } from "./errors.ts";
-import { inspectWakeRestore, noticeWakeRestore, restoreWakeRow, WakeRestoreStop } from "./ops.ts";
+import { inspectWakeRestore, noticeWakeRestore, reRegisterDeskWake, restoreWakeRow, WakeRestoreStop } from "./ops.ts";
 import { readRegistry } from "./registry.ts";
 import { localWakeRefusal, withMachineLaunchLock } from "./remote.ts";
 import { MusterEnv, Proc } from "./runtime.ts";
@@ -108,6 +108,9 @@ export const wakeRestore = (request: RestoreRequest, deadlineMs = wakeDeadlineMs
         ...env, sessionId: row.owner, paneId: undefined,
       }));
       notice.target = { project, row: restored.row };
+      // The woken desk sleeps again on drain; the alarm deregistered it on wake, so register the new Pi now.
+      const registered = yield* reRegisterDeskWake(project, restored.row).pipe(Effect.catchCause(() => Effect.succeed("⚠ desk wake registration failed")));
+      if (registered.startsWith("⚠")) console.error(`muster-restore: ${registered}`);
       return answer({ ...base, result: "restored", session: restored.row.sessionId, pane: restored.row.pane?.paneId ?? null, reason, ready: restored.readiness === "proven" }, true);
     }).pipe(
       // Remote commands and diagnostic tails can contain private values.
