@@ -210,6 +210,16 @@ describe("fleet steer pace hold", () => {
     expect((await launch(hot({ claude: { pace: 1.46, lastHour: 0.7 } }), { model: "opus" })).row.profile.model).toBe(opus);
     await expect(launch(hot({ claude: { pace: 1.46, lastHour: 1.4 } }), { model: "opus" })).rejects.toThrow("pool claude at 1.46× pace");
   });
+  // Joel, 2026-12-19: hold on a likely shortage, not on heavy use. cliproxy's reset-aware forecast sends shortageLikely.
+  it("follows shortageLikely when the steer carries it, ignoring pace", async () => {
+    expect((await launch(hot({ claude: { pace: 2.1, lastHour: 2.4, shortageLikely: false } }), { model: "opus" })).row.profile.model).toBe(opus);
+    await expect(launch(hot({ claude: { pace: 0.9, lastHour: 0.8, shortageLikely: true, shortageAt: "2026-09-29T09:00:00Z" } }), { model: "opus" }))
+      .rejects.toThrow("pool claude shortage likely by 2026-09-29T09:00:00Z before relief, at 0.90× pace");
+    await expect(launch(hot({ claude: { pace: 0.9, shortageLikely: true } }), { model: "opus", critical: true })).resolves.toBeDefined();
+  });
+  it("falls back to the pace rule when shortageLikely is absent or not a boolean", async () => {
+    await expect(launch(hot({ claude: { pace: 1.46, lastHour: 1.4, shortageLikely: "maybe" } }), { model: "opus" })).rejects.toThrow("pool claude at 1.46× pace");
+  });
   it("fails open when the steer is stale or missing", async () => {
     expect((await launch(hot({ validUntil: "2026-09-29T05:30:00Z" }), { model: "opus" })).row.profile.model).toBe(opus);
     expect((await launch(undefined, { model: "opus" })).row.profile.model).toBe(opus);

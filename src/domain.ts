@@ -946,7 +946,8 @@ export const decodeRoster = Schema.decodeUnknownSync(Roster);
  * an additive or null optional field must never make the steer undecodable, which would drop routing and the pace hold. */
 const SteerIso = Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/));
 const SteerModel = Schema.String.check(Schema.isPattern(/^(?:sol|opus|[^/\s:]+\/[^/\s:]+)$/));
-const SteerPool = Schema.Struct({ pace: Schema.Number, dryDays: Schema.optionalKey(Schema.Unknown), lastHour: Schema.optionalKey(Schema.Unknown) });
+const SteerPool = Schema.Struct({ pace: Schema.Number, dryDays: Schema.optionalKey(Schema.Unknown), lastHour: Schema.optionalKey(Schema.Unknown),
+  shortageLikely: Schema.optionalKey(Schema.Unknown), shortageAt: Schema.optionalKey(Schema.Unknown) });
 export const FleetSteer = Schema.Struct({
   at: SteerIso,
   validUntil: SteerIso,
@@ -990,10 +991,21 @@ export function steerHold(steer: FleetSteer | undefined, now: number, model: str
   if (!(now - Date.parse(steer.at) < HOLD_FRESH_MS)) return null;
   const pool = steerPool(model);
   const reading = pool ? steer[pool] : undefined;
-  if (!pool || !reading || !(reading.pace >= PACE_HOLD)) return null;
-  // The pool pace is a multi-hour read; a last hour below the line means the heat is spent, so pass.
-  if (typeof reading.lastHour === "number" && Number.isFinite(reading.lastHour) && reading.lastHour < PACE_HOLD) return null;
-  return `pool ${pool} at ${reading.pace.toFixed(2)}× pace${typeof reading.dryDays === "number" && Number.isFinite(reading.dryDays) ? `, dry in ${reading.dryDays.toFixed(1)} d` : ""} (fleet steer at ${steer.at}): worker launch on ${model} held. Pass critical: true for critical-path work (keeps the routed model), use a Haiku scan or gather, or wait for the steer to cool. For capacity detail, read and cite ${FLEET_CAPACITY_FILE}; never estimate. Move a running row to another provider only by agent_launch restart with model, never /model mid-session`;
+  if (!pool || !reading) return null;
+  // A reset-aware forecast decides when the steer carries it (Joel, 2026-12-19, on the always-red gauge: "Are we likely to
+  // run out? Is kind of the question"). Pace above the line is ordinary heavy use; hold only when a shortage is likely
+  // before relief. A 30-day back-test found the ratio rule held launches about 100 times with no real shortage.
+  const forecast = typeof reading.shortageLikely === "boolean";
+  if (forecast && reading.shortageLikely !== true) return null;
+  if (!forecast) {
+    if (!(reading.pace >= PACE_HOLD)) return null;
+    // The pool pace is a multi-hour read; a last hour below the line means the heat is spent, so pass.
+    if (typeof reading.lastHour === "number" && Number.isFinite(reading.lastHour) && reading.lastHour < PACE_HOLD) return null;
+  }
+  const at = typeof reading.shortageAt === "string" && Number.isFinite(Date.parse(reading.shortageAt)) ? reading.shortageAt : undefined;
+  const why = forecast ? `shortage likely${at ? ` by ${at}` : ""} before relief, at ${reading.pace.toFixed(2)}× pace`
+    : `${reading.pace.toFixed(2)}× pace${typeof reading.dryDays === "number" && Number.isFinite(reading.dryDays) ? `, dry in ${reading.dryDays.toFixed(1)} d` : ""}`;
+  return `pool ${pool} ${forecast ? "" : "at "}${why} (fleet steer at ${steer.at}): worker launch on ${model} held. Pass critical: true for critical-path work (keeps the routed model), use a Haiku scan or gather, or wait for the steer to cool. For capacity detail, read and cite ${FLEET_CAPACITY_FILE}; never estimate. Move a running row to another provider only by agent_launch restart with model, never /model mid-session`;
 }
 
 /** The fresh steer's choice for a worker: the work type's route, else workerDefault. A stale steer chooses nothing. */
