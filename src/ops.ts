@@ -108,6 +108,7 @@ import { forkSessionAt } from "./session-tree.ts";
 import { traceProjectTasks, type TaskTrace } from "./task-status.ts";
 import type { LiveCounts } from "./tokens.ts";
 import type { DeployLevel } from "./domain.ts";
+import { PR_DISPOSITION_EVENT, closeSupersededPull, dispositionDetail, prCloseoutPlan, type CloseoutPlan, type PrCloseoutInput } from "./pr-disposition.ts";
 
 const MAX_WORKERS_PER_TAB = 4;
 /**
@@ -4985,12 +4986,47 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     );
   });
 
-export interface AgentCloseInput {
+export interface AgentCloseInput extends PrCloseoutInput {
   readonly name: string;
   readonly force?: boolean | undefined;
   readonly dropWatches?: boolean | undefined;
   readonly takeover?: boolean | undefined;
 }
+
+/**
+ * After the row closed: act on the PR plan and record one `pr-disposition` event per open PR. Nothing here fails the
+ * close; a failed bot close or desk post falls back to a desk item or a ⚠ note, so the PR is never dropped silently.
+ */
+const settlePrCloseout = (dir: string, rowName: string, plan: CloseoutPlan, cwd: string) => Effect.gen(function* () {
+  if (plan.kind === "none" || plan.kind === "refuse") return [] as string[];
+  if (plan.kind === "unavailable") return [plan.note];
+  const env = yield* MusterEnv;
+  const notes: string[] = [];
+  const events: { type: string; at: string; detail: string }[] = [];
+  for (const pull of plan.pulls) {
+    const failed = plan.close ? yield* closeSupersededPull(plan, pull, rowName, cwd) : null;
+    const outcome = plan.close ? (failed ? `close failed (${failed}); left open for the desk` : "closed by Muster, branch kept") : "left open";
+    const desk = plan.desk || failed !== null;
+    if (desk) {
+      const title = plan.disposition === "transferred-to-desk" && !failed
+        ? `PR #${pull.number} transferred to the desk from ${rowName}`
+        : `PR #${pull.number} from closed worker ${rowName} needs a disposition`;
+      const body = [`${pull.url} (${plan.branch}) is still open after agent_close ${rowName}.`, plan.note ? `Owner note: ${plan.note}` : "",
+        "Merge it, close it as superseded (branch kept), or record it as a retained design artifact."].filter(Boolean).join("\n");
+      const posted = yield* deskPost(dir, { kind: "decision", title, body, refs: [pull.url] }).pipe(
+        Effect.map(result => `desk ${result.record.id}`), Effect.catch(error => Effect.succeed(`⚠ desk post failed: ${error.message}`)));
+      notes.push(`PR #${pull.number} ${plan.disposition}: ${outcome}; ${posted}`);
+    } else {
+      notes.push(`PR #${pull.number} ${plan.disposition}: ${outcome}`);
+    }
+    events.push({ type: PR_DISPOSITION_EVENT, at: iso(env), detail: dispositionDetail(plan, pull, outcome) });
+  }
+  yield* mutate(dir, current => Effect.sync(() => {
+    const latest = current.agents.find(agent => agent.name === rowName);
+    return latest ? [withRow(current, { ...latest, events: [...(latest.events ?? []), ...events] }), undefined] as const : [current, undefined] as const;
+  })).pipe(Effect.catch(error => Effect.sync(() => { notes.push(`⚠ PR disposition not recorded on ${rowName}: ${error.message}`); })));
+  return notes;
+});
 
 /** `callTakeover` is false where the calling tool has no takeover flag (adopt): the refusal names the one that does. */
 const requireOwner = (row: AgentRow, sessionId: string, takeover: boolean | undefined, project: string, callTakeover = true) =>
@@ -5356,6 +5392,9 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
       const watches = yield* liveRowWatches(row);
       if (watches?.length) return yield* new InputError({ message: `agent_close refused: ${row.name} has ${watches.length} pi-until watch(es) armed: ${watches.join("; ")}. A watch dies with its pane. Let them finish, have the row cancel them, or close with dropWatches: true; nothing was closed` });
     }
+    const prPlan = yield* prCloseoutPlan(project, row, params);
+    if (prPlan.kind === "refuse") return yield* new InputError({ message: prPlan.message });
+    const prCwd = row.clone && existsSync(row.clone.source) ? row.clone.source : project.dir;
     const localWrap = row.machine === "local" ? yield* localWorkerWrap(row).pipe(Effect.orElseSucceed(() => [])) : [];
     if (row.state === "closed") {
       const scope = yield* stopWorkerScope(project, row, localWrap);
@@ -5370,7 +5409,8 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
       const failed = ingest.failedMachines.has(row.machine) ? [`machine ${row.machine} unreachable`] : ingest.notes.filter(note => note.includes(`ingest skipped for ${row.name}:`));
       if (failed.length) return yield* new InputError({ message: `agent_close refused: ${row.name}'s remote sidecars were not ingested (${failed.join("; ")}); nothing was closed. Fix the cause and close again` });
       const current = yield* load(dir);
-      return yield* remoteClose(dir, current, yield* findRow(current, params.name), params);
+      const result = yield* remoteClose(dir, current, yield* findRow(current, params.name), params);
+      return result.row.state === "closed" ? { ...result, notes: [...result.notes, ...yield* settlePrCloseout(dir, row.name, prPlan, prCwd)] } : result;
     }
     const notes: string[] = [];
     const sessionFile = row.sessionFile ?? findSessionFile(row.cwd, row.sessionId, env.home);
@@ -5425,6 +5465,7 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
     const retirement = yield* retireClone(dir, closed, params.force === true, params.takeover);
     notes.push(...retirement.notes);
     if (retirement.cloneError) notes.push(retirement.cloneError);
+    notes.push(...yield* settlePrCloseout(dir, row.name, prPlan, prCwd));
     const final = yield* load(dir);
     notes.push(yield* publishTokens(final));
     return { row: final.agents.find(agent => agent.name === row.name)!, restore, cloneError: retirement.cloneError, notes };

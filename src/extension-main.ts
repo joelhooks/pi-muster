@@ -46,6 +46,7 @@ import {
   projectUpdate,
   publishTokens,
 } from "./ops.ts";
+import { PR_DISPOSITIONS } from "./pr-disposition.ts";
 import { Herdr, Comms, MusterEnv, Proc, liveProc, createEmitPaneClose } from "./runtime.ts";
 import { registerDeskFeed } from "./desk-feed-ext.ts";
 import { ownerLine, ownerReceipt, ownerToolResult } from "./owner-view.ts";
@@ -749,6 +750,9 @@ export default function muster(host: ExtensionAPI) {
       force: Type.Optional(Type.Boolean({ description: "Preserve current HEAD in an immutable source-repo rescue ref before retiring; never discards non-harness dirt" })),
       dropWatches: Type.Optional(Type.Boolean({ description: "Close even though the live row has pi-until watches armed; they die with its pane" })),
       takeover: Type.Optional(Type.Boolean({ description: "Act on a row another owner session launched" })),
+      prDisposition: Type.Optional(StringEnum(PR_DISPOSITIONS, { description: "What happens to an open GitHub PR on the row's branch. Default open-needs-triage: the PR stays open and the desk gets an item. closed-superseded closes it as the ShitRat bot with a pointer comment and keeps the branch; it needs successorPr, or a head already landed. transferred-to-desk posts it to the desk; retained-design-artifact keeps it open on purpose. merged is refused while the PR is open" })),
+      successorPr: Type.Optional(Type.Integer({ minimum: 1, description: "The PR that replaces this row's open PR, for prDisposition closed-superseded; must exist and be open or merged" })),
+      prNote: Type.Optional(Type.String({ description: "One line kept on the row's disposition event and in the PR comment or desk item" })),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const { project, ...rest } = params;
