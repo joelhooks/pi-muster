@@ -9,7 +9,7 @@ import { MusterEnv, Proc } from "./runtime.ts";
 export const DESK_WAKE_INBOX = "/var/lib/rat-king-maintenance/requests";
 export const DESK_WAKE_STATUS = "/var/lib/rat-king-alarm-status/desk/desk-wake.json";
 /** The alarm's chain canary. A release clears its flag, so every register passes --canary (rats-nest, 2026-12-18). */
-export const deskWakeCanary = () => process.env.RATKING_DESK_WAKE_CANARY || "wake-canary/canary";
+export const deskWakeCanary = () => process.env.RATKING_DESK_WAKE_CANARY || "desk-wake-canary/canary";
 const PROBE_WAIT_MS = 180_000;
 const PROBE_EVERY_MS = 20_000;
 const RENEW_WITHIN_MS = 24 * 60 * 60_000;
