@@ -10,6 +10,11 @@ it("admits sleep only when the probe is ok, listed, readable and the chain works
   expect(probeRefusal({ ok: true })).toMatch(/listed=false/);
 });
 
+it("lets the canary sleep through a firing chain so the chain can be retried", () => {
+  expect(probeRefusal({ ok: true, listed: true, healthReadable: true, chainOk: false }, true)).toBeNull();
+  expect(probeRefusal({ ok: true, listed: true, healthReadable: false, chainOk: false }, true)).toBe("alarm wake not proven (healthReadable=false)");
+});
+
 it("reads the CLI's last JSON line and treats anything else as a failed call", () => {
   expect(parseDeskWake('noise\n{"ok":true,"listed":true}\n')).toEqual({ ok: true, listed: true });
   expect(parseDeskWake("")).toEqual({ ok: false, error: "desk-wake printed nothing" });
