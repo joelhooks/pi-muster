@@ -140,7 +140,10 @@ const CLOSE_READ_LINES = 40;
 const startPrompt = (row: AgentRow, prompt: string | undefined, dir: string, attempt: string) => Effect.gen(function* () {
   let text = workPrompt(row, prompt);
   if (!text) return { expected: undefined };
-  if (row.brief) {
+  // An explicit prompt stands alone when the row's brief was retired since launch (tailscale/desk, 2026-12-18).
+  const proc = yield* Proc;
+  const attach = !!row.brief && (prompt === undefined || (yield* proc.run("test", ["-f", row.brief], { cwd: row.cwd, timeoutMs: 10_000 })).code === 0);
+  if (row.brief && attach) {
     const contents = yield* must("node", ["-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1],'utf8'))", row.brief], { cwd: row.cwd, timeoutMs: 10_000 });
     if (prompt === undefined && !row.side) return { promptFile: row.brief, expected: `<file name="${row.brief}">\n${contents}\n</file>\n`, repairPrompt: `Read the complete work prompt at ${row.brief}. Do the work it describes.` };
     text = `${text}\n\n<file name="${row.brief}">\n${contents}\n</file>`;
@@ -4245,7 +4248,9 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
     if (params.clone && !(lane.repo ?? project.dir)) return yield* input("clone: true needs a lane repo or project dir");
     if (params.hydrate && !params.clone) return yield* input("hydrate: true needs clone: true");
     const brief = params.brief ?? existing?.brief ?? null;
-    if (brief && (machine === "local" || params.brief)) {
+    // A restore sends no brief unless one is named, so a stored brief retired since launch must not block it
+    // (tailscale/desk, 2026-12-18: its archived BRIEF.md refused the restore after its sleep wake failed).
+    if (brief && (params.brief || (machine === "local" && params.action !== "restore"))) {
       yield* requireAbsolute("brief", brief);
       yield* guardDurable(project, "brief", brief);
       yield* readableBrief(brief);
