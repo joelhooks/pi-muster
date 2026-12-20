@@ -248,8 +248,12 @@ function classify(delivery: CommsDelivery): Exclude<DeskMirrorReason, "not mirro
   if (/^NOT DELIVERED: Uncertain\b/u.test(detail) || detail === "interrupted") return "error";
   if (/UnknownName/u.test(detail)) return "unknown name";
   if (/pi-ratking not loaded/u.test(detail)) return "not loaded";
-  return "refused";
+  // Only a refusal that proves nothing left this process is unsent; an unrecognised failure may have been delivered.
+  if (DEFINITE_REFUSAL.test(detail)) return "refused";
+  return "error";
 }
+/** Rat King refusals made before any request left: not attempted, an invalid or unallowed record, a plaintext desk record, a retired name, a bridge that never took the request. */
+const DEFINITE_REFUSAL = /^NOT DELIVERED: (NotAttempted|InvalidRecord|DeskRecordNeedsEncrypt|Retired|TransportError: pi-ratking could not accept)\b|sender session missing|not an allowed record type/u;
 
 const mirrorSend = (comms: MirrorTransport, record: DeskRecordItem | DeskRecordAnswer, now: Date, timeoutMs: number): Effect.Effect<MirrorResult> =>
   Effect.suspend(() => (comms.sendRecord ?? RatkingMissing.sendRecord!)(DESK_INBOX_NAME, record, { encrypt: true })).pipe(
@@ -280,15 +284,31 @@ const saveAttempt = (path: string, change: (state: DeskMirrorState) => DeskMirro
 const readMirror = (path: string) => Effect.try(() => readDeskMirror(path)).pipe(Effect.orElseSucceed(() => undefined));
 /** sent and uncertain entries are never sent again from here; only an explicit sync that reconciles may. */
 const settled = (state: MirrorState | undefined): state is "sent" | "uncertain" => state === "sent" || state === "uncertain";
+/**
+ * Claim an entry before sending: one synchronous read-modify-write marks it uncertain, so an overlapping call
+ * sees it settled, and a failed save of the result leaves it uncertain instead of resendable.
+ * Returns the prior state, "unsaved" when the claim could not be written (then nothing is sent).
+ */
+const claimEntry = (path: string, prior: (state: DeskMirrorState) => MirrorState | undefined, mark: (state: DeskMirrorState) => DeskMirrorState) =>
+  Effect.try(() => {
+    let before: MirrorState | undefined;
+    updateDeskMirror(path, state => {
+      before = prior(state);
+      return settled(before) ? state : mark(state);
+    });
+    return before;
+  }).pipe(Effect.orElseSucceed(() => "unsaved" as const));
 
 /** Send one item record after its queue line exists. Never fails: returns a line, or null when sent. */
 export const sendDeskMirrorItem = (options: { comms: MirrorTransport; queuePath: string; record: DeskRecordItem; now: Date; timeoutMs?: number }) => Effect.gen(function* () {
   const { record } = options;
   const what = `${record.project}#${record.itemId}`;
   const path = deskMirrorPath(options.queuePath);
-  const mirror = yield* readMirror(path);
-  if (!mirror) return recordLine(what);
-  const previous = mirror.items[record.itemId]?.state;
+  const previous = yield* claimEntry(path, state => state.items[record.itemId]?.state, state => {
+    const entry = state.items[record.itemId];
+    return { ...state, items: { ...state.items, [record.itemId]: { state: "uncertain", record, attempts: [...(entry?.attempts ?? [])] } } };
+  });
+  if (previous === "unsaved") return recordLine(what);
   if (settled(previous)) return skipLine(what, previous);
   const result = yield* mirrorSend(options.comms, record, options.now, options.timeoutMs ?? DESK_MIRROR_TIMEOUT_MS);
   const saved = yield* saveAttempt(path, state => {
@@ -306,7 +326,11 @@ export const sendDeskMirrorAnswer = (options: { comms: MirrorTransport; project:
   const path = deskMirrorPath(options.queuePath);
   const mirror = yield* readMirror(path);
   if (!mirror) return recordLine(what);
-  const previous = mirror.answers[draft.itemId]?.state;
+  const previous = yield* claimEntry(path, state => state.answers[draft.itemId]?.state, state => {
+    const entry = state.answers[draft.itemId];
+    return { ...state, answers: { ...state.answers, [draft.itemId]: { state: "uncertain", draft, attempts: [...(entry?.attempts ?? [])] } } };
+  });
+  if (previous === "unsaved") return recordLine(what);
   if (settled(previous)) return skipLine(what, previous);
   const item = mirror.items[draft.itemId];
   const inReplyTo = item?.receipt?.id;

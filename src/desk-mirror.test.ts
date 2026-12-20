@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Effect } from "effect";
 import { describe, expect, it, vi } from "vitest";
 import { DESK_INBOX_NAME, DESK_MIRROR_TIMEOUT_MS, deskMirrorItem, deskMirrorPath, readDeskMirror, sendDeskMirrorAnswer, sendDeskMirrorItem, specificsHash } from "./desk-inbox.ts";
@@ -84,7 +84,9 @@ describe("desk_post mirrors to desk-inbox", () => {
 
   it.each([
     ["unknown name", () => ({ status: "failed" as const, detail: "UnknownName: desk-inbox" }), "unsent", "unknown name"],
-    ["refusal", () => ({ status: "failed" as const, detail: "record rejected" }), "unsent", "refused"],
+    ["refusal", () => ({ status: "failed" as const, detail: "NOT DELIVERED: NotAttempted: mailbox refused (ratking; no fallback)" }), "unsent", "refused"],
+    ["unrecognised failure", () => ({ status: "failed" as const, detail: "record rejected" }), "uncertain", "error"],
+    ["failure with no detail", () => ({ status: "failed" as const }), "uncertain", "error"],
     ["not allowlisted", () => ({ status: "failed" as const, detail: "NOT DELIVERED: InvalidRecord: sh.mschf.ratking.desk.item is not an allowed record type (ratking; no fallback)" }), "unsent", "refused"],
     ["bridge timeout", () => ({ status: "failed" as const, detail: "NOT DELIVERED: Timeout: no ratking/send:result in 30 s; is pi-ratking loaded? (no fallback)" }), "uncertain", "timeout"],
     ["rat king uncertain", () => ({ status: "failed" as const, detail: "NOT DELIVERED: Uncertain: mailbox did not confirm (ratking; no fallback)" }), "uncertain", "error"],
@@ -268,6 +270,41 @@ describe("mirror send edges", () => {
     expect(s.sendRecord).toHaveBeenCalledTimes(2);
   });
 
+  it("sends once when two calls overlap: the first claims the entry before its send settles", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const s = setup(() => Effect.promise(() => gate.then(() => ({ status: "delivered" as const, id: "3n4item" }))));
+    const first = s.item();
+    const second = await s.item();
+    expect(second).toBe("desk-inbox mirror skipped for probe#e1: already uncertain; reconcile before resending.");
+    release();
+    expect(await first).toBeNull();
+    expect(s.sendRecord).toHaveBeenCalledOnce();
+    expect(s.state().items.e1).toMatchObject({ state: "sent" });
+  });
+
+  it("leaves a send uncertain, never resendable, when saving its result fails", async () => {
+    const s = setup(() => Effect.sync(() => {
+      chmodSync(dirname(deskMirrorPath(s.path)), 0o500);
+      return { status: "delivered" as const, id: "3n4item" };
+    }));
+    try {
+      expect(await s.item()).toContain("desk-inbox");
+    } finally {
+      chmodSync(dirname(deskMirrorPath(s.path)), 0o700);
+    }
+    expect(s.state().items.e1).toMatchObject({ state: "uncertain" });
+    expect(await s.item()).toBe("desk-inbox mirror skipped for probe#e1: already uncertain; reconcile before resending.");
+    expect(s.sendRecord).toHaveBeenCalledOnce();
+  });
+
+  it("sends nothing when the claim itself cannot be saved", async () => {
+    const s = setup(() => Effect.succeed({ status: "delivered" as const, id: "3n4item" }));
+    mkdirSync(deskMirrorPath(s.path), { recursive: true });
+    expect(await s.item()).toContain("desk-inbox");
+    expect(s.sendRecord).not.toHaveBeenCalled();
+  });
+
   it("sends an answer once when called twice", async () => {
     const s = setup(() => Effect.succeed({ status: "delivered" as const, id: "3n4x" }));
     await s.item();
@@ -278,6 +315,14 @@ describe("mirror send edges", () => {
 });
 
 describe("asker lookup", () => {
+  it("keeps desk_post green and sends without an asker when the lookup throws", async () => {
+    const h = harness(); const dir = await project(h); const m = mirrorComms(undefined, () => { throw new Error("status bridge down"); });
+    const posted = await runWith(h, m.provide(deskPost(dir, { kind: "decision", title: "Ship?", refs: ["ratking:3n4ask"] })));
+    expect(readDesk(queuePath("probe", h.home)).map(entry => entry.id)).toEqual([posted.record.id]);
+    expect(m.sent).toHaveLength(1);
+    expect(m.sent[0]!.record).not.toHaveProperty("asker");
+  });
+
   it("does not ask Rat King for our name on a plain post", async () => {
     const h = harness(); const dir = await project(h); const m = mirrorComms();
     await runWith(h, m.provide(deskPost(dir, { kind: "decision", title: "Ship?", refs: ["https://example.invalid/pr/1"] })));

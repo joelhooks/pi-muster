@@ -6603,7 +6603,7 @@ export const deskPost = (dir: string, params: DeskPostInput) =>
     const mirrorNote = mirrorRecord ? yield* Effect.gen(function* () {
       // Look up our Rat King name only for an item that names an ask, and only after the queue write.
       const status = deskMirrorAskId(mirrorRecord.refs) && comms.status
-        ? yield* comms.status().pipe(Effect.timeoutOption(DESK_MIRROR_TIMEOUT_MS), Effect.map(found => found._tag === "Some" ? found.value : undefined), Effect.orElseSucceed(() => undefined))
+        ? yield* Effect.suspend(() => comms.status!()).pipe(Effect.timeoutOption(DESK_MIRROR_TIMEOUT_MS), Effect.map(found => found._tag === "Some" ? found.value : undefined), Effect.catchCause(() => Effect.succeed(undefined)))
         : undefined;
       const sendable = yield* Effect.try(() => withDeskAsker(mirrorRecord, status?.name)).pipe(Effect.orElseSucceed(() => mirrorRecord));
       return yield* sendDeskMirrorItem({ comms, queuePath: path, record: sendable, now: env.now() });
