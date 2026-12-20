@@ -238,11 +238,14 @@ interface MirrorResult {
 export const DESK_MIRROR_TIMEOUT_MS = 15_000;
 
 /** A fixed reason class only. Transport detail can quote the record, so it never reaches a line or the state file. */
-function classify(delivery: CommsDelivery): Exclude<DeskMirrorReason, "timeout" | "error" | "not mirrored" | "no receipt" | "invalid"> {
+function classify(delivery: CommsDelivery): Exclude<DeskMirrorReason, "not mirrored" | "no receipt" | "invalid"> {
   if (delivery.status === "delivered" || delivery.status === "acked") return typeof delivery.id === "string" && delivery.id.length > 0 ? "delivered" : "no message id";
   // accepted or queued: the mailbox may still deliver it, so it is no more certain than a missing id.
   if (delivery.status === "accepted" || delivery.status === "queued") return "no message id";
   const detail = delivery.detail ?? "";
+  // No result in time, or Rat King itself could not say: the record may have left, so it is uncertain, never resent blindly.
+  if (/^NOT DELIVERED: Timeout\b/u.test(detail)) return "timeout";
+  if (/^NOT DELIVERED: Uncertain\b/u.test(detail) || detail === "interrupted") return "error";
   if (/UnknownName/u.test(detail)) return "unknown name";
   if (/pi-ratking not loaded/u.test(detail)) return "not loaded";
   return "refused";
@@ -260,7 +263,7 @@ const mirrorSend = (comms: MirrorTransport, record: DeskRecordItem | DeskRecordA
       const attempt = { at, reason, ...(id !== undefined ? { id } : {}) };
       if (reason === "delivered") return { state: "sent", attempt, receipt: { status: "delivered", id: id!,
         ...(typeof delivery.seq === "number" && Number.isInteger(delivery.seq) && delivery.seq >= 1 ? { seq: delivery.seq } : {}) } };
-      return { state: reason === "no message id" ? "uncertain" : "unsent", attempt, receipt: undefined };
+      return { state: reason === "no message id" || reason === "timeout" || reason === "error" ? "uncertain" : "unsent", attempt, receipt: undefined };
     }),
     // A thrown send may or may not have left this process; nothing proves it did not arrive.
     Effect.catchCause(() => Effect.succeed<MirrorResult>({ state: "uncertain", attempt: { at: now.toISOString(), reason: "error" }, receipt: undefined })));

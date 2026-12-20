@@ -85,6 +85,10 @@ describe("desk_post mirrors to desk-inbox", () => {
   it.each([
     ["unknown name", () => ({ status: "failed" as const, detail: "UnknownName: desk-inbox" }), "unsent", "unknown name"],
     ["refusal", () => ({ status: "failed" as const, detail: "record rejected" }), "unsent", "refused"],
+    ["not allowlisted", () => ({ status: "failed" as const, detail: "NOT DELIVERED: InvalidRecord: sh.mschf.ratking.desk.item is not an allowed record type (ratking; no fallback)" }), "unsent", "refused"],
+    ["bridge timeout", () => ({ status: "failed" as const, detail: "NOT DELIVERED: Timeout: no ratking/send:result in 30 s; is pi-ratking loaded? (no fallback)" }), "uncertain", "timeout"],
+    ["rat king uncertain", () => ({ status: "failed" as const, detail: "NOT DELIVERED: Uncertain: mailbox did not confirm (ratking; no fallback)" }), "uncertain", "error"],
+    ["interrupted", () => ({ status: "failed" as const, detail: "interrupted" }), "uncertain", "error"],
     ["thrown send", () => { throw new Error("socket closed"); }, "uncertain", "error"],
     ["delivered without an id", () => ({ status: "delivered" as const }), "uncertain", "no message id"],
   ] as const)("keeps desk_post green on a %s, with one warning line and the attempt recorded", async (_label, reply, state, reason) => {
