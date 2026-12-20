@@ -241,7 +241,7 @@ export function registerSwitchboard(pi: ExtensionAPI, deps: SwitchboardDeps) {
     try {
       const result = await provide(ctx, deskAnswer({ project: item.project, id: item.id, answer: text, kind }));
       const nudged = result.nudged.length ? `; desk nudged (${result.nudged.join(", ")})` : "; no Muster desk to nudge, it reads the queue on its next turn";
-      ctx.ui.notify(`📞 answered ${itemRef(item)}${nudged}`, "info");
+      ctx.ui.notify(`📞 answered ${itemRef(item)}${nudged}${result.mirror ? `\n${result.mirror}` : ""}`, "info");
     } catch (error) {
       ctx.ui.notify(`📞 answer failed: ${error instanceof Error ? error.message : String(error)}`, "error");
     }
@@ -356,7 +356,7 @@ export function registerSwitchboard(pi: ExtensionAPI, deps: SwitchboardDeps) {
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const result = await deps.run(ctx, signal, deskAnswer(params), (value) =>
-        `Answered ${itemRef({ project: params.project, id: value.item.id })} (${value.remaining} left in ${params.project}). ${value.nudged.length ? `Nudged: ${value.nudged.join(", ")}` : "No Muster desk to nudge; the queue carries it."}`,
+        `Answered ${itemRef({ project: params.project, id: value.item.id })} (${value.remaining} left in ${params.project}). ${value.nudged.length ? `Nudged: ${value.nudged.join(", ")}` : "No Muster desk to nudge; the queue carries it."}${value.mirror ? `\n${value.mirror}` : ""}`,
       );
       if (active) void refresh();
       return result;

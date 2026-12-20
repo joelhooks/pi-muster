@@ -1156,6 +1156,21 @@ export const DeskInboxIdentities = Schema.Struct({ switchboard: DeskInboxDid, ph
 export type DeskInboxIdentities = typeof DeskInboxIdentities.Type;
 export const decodeDeskInboxIdentities = Schema.decodeUnknownSync(DeskInboxIdentities);
 export const decodeDeskPhoneCards = Schema.decodeUnknownSync(DeskReport.fields.items);
+const DeskDateTime = Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u), Schema.makeFilter(value => Number.isFinite(Date.parse(value)), { expected: "datetime" }));
+export const DeskUrgency = Schema.Literals(["now", "today", "later"]);
+export const DeskGuard = Schema.Struct({ class: Schema.Literals(["money", "signature", "outward"]), specifics: Schema.String });
+export const DeskAudience = Schema.Literals(["joel-only", "family-ok"]);
+export const DeskStakes = Schema.String.check(Schema.isPattern(/^[^\r\n]*$/u));
+export const DeskReversible = Schema.Struct({ value: Schema.Boolean, why: Schema.String });
+export const DeskAssumes = Schema.Array(Schema.String).check(Schema.isMaxLength(8));
+/** The decision-record fields desk_post passes through to the desk-inbox mirror. */
+export const DeskDecisionFields = Schema.Struct({
+  dueBy: Schema.optionalKey(DeskDateTime), urgency: Schema.optionalKey(DeskUrgency), guard: Schema.optionalKey(DeskGuard),
+  audience: Schema.optionalKey(DeskAudience), stakes: Schema.optionalKey(DeskStakes), reversible: Schema.optionalKey(DeskReversible),
+  assumes: Schema.optionalKey(DeskAssumes),
+});
+export type DeskDecisionFields = typeof DeskDecisionFields.Type;
+export const decodeDeskDecisionFields = Schema.decodeUnknownSync(DeskDecisionFields);
 export const DeskRecordItem = Schema.Struct({
   $type: Schema.Literal("sh.mschf.ratking.desk.item"), project: Schema.String, itemId: Schema.String,
   kind: Schema.Literals(["decision", "approval", "blocked", "done", "fyi"]), title: Schema.String,
@@ -1166,6 +1181,17 @@ export const DeskRecordItem = Schema.Struct({
   rows: Schema.optionalKey(Schema.Struct({ key: Schema.String, label: Schema.String,
     items: Schema.Array(Schema.Struct({ v: Schema.String, label: Schema.String, on: Schema.Boolean })),
   })), supersedes: Schema.optionalKey(Schema.String),
+  // Decision-record fields (rat-king lexicon desk.item). All optional; desk_phone items carry none.
+  asker: Schema.optionalKey(Schema.Struct({ name: Schema.String, messageId: Schema.String })),
+  dueBy: Schema.optionalKey(DeskDateTime),
+  urgency: Schema.optionalKey(DeskUrgency),
+  /** Absent means later. Muster only ever writes the Later option's key, never an action. */
+  default: Schema.optionalKey(Schema.Literal("later")),
+  guard: Schema.optionalKey(DeskGuard),
+  audience: Schema.optionalKey(DeskAudience),
+  stakes: Schema.optionalKey(DeskStakes),
+  reversible: Schema.optionalKey(DeskReversible),
+  assumes: Schema.optionalKey(DeskAssumes),
 });
 export type DeskRecordItem = typeof DeskRecordItem.Type;
 export const decodeDeskRecordItem = Schema.decodeUnknownSync(DeskRecordItem);
@@ -1193,7 +1219,10 @@ export const DeskRecordAnswer = Schema.Struct({
   $type: Schema.Literal("sh.mschf.ratking.desk.answer"), project: Schema.String, itemId: Schema.String,
   inReplyTo: Schema.String, values: Schema.Record(Schema.String, Schema.Unknown),
   rows: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)), note: Schema.optionalKey(Schema.String),
+  specificsHash: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u))),
+  text: Schema.optionalKey(Schema.String),
 });
+export type DeskRecordAnswer = typeof DeskRecordAnswer.Type;
 export const decodeDeskRecordAnswer = Schema.decodeUnknownSync(DeskRecordAnswer);
 export const DeskRecordUpdate = Schema.Struct({
   $type: Schema.Literal("sh.mschf.ratking.desk.update"), project: Schema.String, itemId: Schema.String,
@@ -1235,6 +1264,21 @@ export async function encodeDeskPhoneState(value: DeskPhoneState) {
   return Schema.encodeSync(schema)(decoded);
 }
 export type DeskPhoneState = Awaited<ReturnType<typeof decodeDeskPhoneState>>;
+/** One send of a desk record to desk-inbox: what came back, never retried by itself. */
+export const DeskMirrorAttempt = Schema.Struct({ at: Iso, status: Schema.String, detail: Schema.optionalKey(Schema.String), id: Schema.optionalKey(Schema.String) });
+const mirrorFacts = { state: Schema.Literals(["sent", "unsent"]), attempts: Schema.Array(DeskMirrorAttempt), receipt: Schema.optionalKey(DeskRecordReceipt) };
+/** An answer waits as a draft: its inReplyTo is the item's mirror receipt, which may not exist yet. */
+export const DeskAnswerDraft = Schema.Struct({ itemId: Schema.String, text: Schema.String, values: Schema.Record(Schema.String, Schema.String),
+  specificsHash: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u))) });
+export type DeskAnswerDraft = typeof DeskAnswerDraft.Type;
+/** The desk-inbox mirror beside one project's queue. Unsent entries wait for an explicit sync. */
+export const DeskMirrorState = Schema.Struct({
+  items: Schema.Record(Schema.String, Schema.Struct({ ...mirrorFacts, record: DeskRecordItem })),
+  answers: Schema.Record(Schema.String, Schema.Struct({ ...mirrorFacts, draft: DeskAnswerDraft })),
+});
+export type DeskMirrorState = typeof DeskMirrorState.Type;
+export const decodeDeskMirrorState = Schema.decodeUnknownSync(DeskMirrorState);
+export const encodeDeskMirrorState = Schema.encodeSync(DeskMirrorState);
 export type DeskPhoneEntry = DeskPhoneState["entries"][string];
 export const decodeAgentName = Schema.decodeUnknownSync(AgentName);
 export const decodeSlug = Schema.decodeUnknownSync(Slug);

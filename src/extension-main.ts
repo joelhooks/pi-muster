@@ -834,7 +834,7 @@ export default function muster(host: ExtensionAPI) {
     name: "desk_post",
     label: "Muster desk post",
     description:
-      "Leave one item for Joel in the project's desk queue (decision, approval, blocked, done, fyi). Nothing is pushed to the desk pane; the desk shows it on Joel's next turn. resolves closes an earlier open item. Recomputes the needs token.",
+      "Leave one item for Joel in the project's desk queue (decision, approval, blocked, done, fyi). Nothing is pushed to the desk pane; the desk shows it on Joel's next turn. resolves closes an earlier open item. Recomputes the needs token. Decision, approval and blocked items are also mirrored, encrypted, to the desk-inbox queue service with the optional decision fields below; a failed mirror never fails the post. Every choice gets a Later option, and Later is the only default.",
     parameters: Type.Object({
       project: ProjectParam,
       kind: StringEnum(["decision", "approval", "blocked", "done", "fyi"] as const),
@@ -842,9 +842,23 @@ export default function muster(host: ExtensionAPI) {
       body: Type.Optional(Type.String()),
       refs: Type.Optional(Type.Array(Type.String())),
       resolves: Type.Optional(Type.String({ description: "Id of an earlier item this one closes" })),
+      why: Type.Optional(Type.String({ description: "Mirror only: one line on why Joel must decide" })),
+      choices: Type.Optional(Type.Array(Type.Object({
+        key: Type.String(), label: Type.String(),
+        suggest: Type.String({ description: "Option v you recommend; a label only, never taken by default" }),
+        options: Type.Array(Type.Object({ v: Type.String(), label: Type.String(), then: Type.String({ description: "What happens if Joel picks it" }) }), { minItems: 1 }),
+      }), { description: "Mirror only: the axes Joel answers; Later is appended to each" })),
+      dueBy: Type.Optional(Type.String({ description: "Mirror only: ISO datetime the answer is needed by" })),
+      urgency: Type.Optional(StringEnum(["now", "today", "later"] as const)),
+      guard: Type.Optional(Type.Object({ class: StringEnum(["money", "signature", "outward"] as const),
+        specifics: Type.String({ description: "Shown verbatim before a short answer counts; for outward, the full message text with sign-off" }) })),
+      audience: Type.Optional(StringEnum(["joel-only", "family-ok"] as const, { description: "Absent means joel-only" })),
+      stakes: Type.Optional(Type.String({ description: "One line: the cost of getting it wrong" })),
+      reversible: Type.Optional(Type.Object({ value: Type.Boolean(), why: Type.String() })),
+      assumes: Type.Optional(Type.Array(Type.String(), { maxItems: 8 })),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const error = unreadable([params.title, params.body]);
+      const error = unreadable([params.title, params.body, params.why, params.stakes, params.guard?.specifics]);
       if (error) return error;
       const { project, ...rest } = params;
       return run(ctx, signal, deskPost(projectDir(ctx, project), rest), (result) =>

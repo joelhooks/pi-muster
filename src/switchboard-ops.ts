@@ -184,6 +184,10 @@ export interface DeskAnswerInput {
   readonly kind?: "done" | "fyi" | undefined;
   /** Written on the resolving line, as desk_post does (front-desk sec-027 pins a `ratking:<id>` go here). */
   readonly refs?: readonly string[] | undefined;
+  /** Axis key to option id, when the answer came from a view with ticks. Typed answers have none. */
+  readonly values?: Readonly<Record<string, string>> | undefined;
+  /** The guard specifics the answering view showed verbatim. Only then does the mirror carry specificsHash. */
+  readonly shownSpecifics?: string | undefined;
 }
 
 /**
@@ -204,6 +208,12 @@ export const deskAnswer = (params: DeskAnswerInput) =>
       catch: (error) => new InputError({ message: error instanceof Error ? error.message : String(error) }),
     });
     appendDesk(path, record);
+    const mirror = yield* Effect.gen(function* () {
+      const { sendDeskMirrorAnswer, specificsHash } = yield* Effect.promise(() => import("./desk-inbox.ts"));
+      const hash = params.shownSpecifics === undefined ? undefined : (() => { try { return specificsHash(params.shownSpecifics); } catch { return undefined; } })();
+      return yield* sendDeskMirrorAnswer({ comms: intercom, project: params.project, queuePath: path, now: env.now(),
+        draft: { itemId: item.id, text: params.answer.trim(), values: { ...params.values }, ...(hash !== undefined ? { specificsHash: hash } : {}) } });
+    }).pipe(Effect.catchCause(() => Effect.succeed("⚠ desk-inbox mirror not sent for the answer: mirror unavailable. The local queue holds it.")));
     yield* nudgeSwitchboards(params.project, record);
 
     const known = readRegistry(env.home).get(params.project);
@@ -219,5 +229,5 @@ export const deskAnswer = (params: DeskAnswerInput) =>
       const status = result.status === "delivered" && live && !live.includes(desk.sessionId) ? "queued, no live session" : result.status === "delivered" ? "sent" : result.status;
       nudged.push(`${desk.name} (${desk.sessionId}): ${status}`);
     }
-    return { record, item, remaining: open.length - 1, nudged };
+    return { record, item, remaining: open.length - 1, nudged, mirror };
   });

@@ -84,6 +84,9 @@ async function fixture() {
   return { h, dir, run, row, config, enable, current, state, drain, wake, mail, restartToSleep, deskWake, wakeProbe, healthCalls: () => healthCalls, setLease: (value: boolean | null) => { lease = value; } };
 }
 
+/** desk_post also mirrors decision items to desk-inbox; these cases count only the nudges. */
+const nudges = <A extends { to?: string }>(requests: readonly A[]) => requests.filter(request => request.to !== "desk-inbox");
+
 it("reports each independently blocking source of sleep evidence", () => {
   expect(sleepRefusals({ desk: true, open: true, idleMs: MIN_DESK_IDLE_MS, paneStatus: "working", packets: ["p1"], launches: ["l1"], watches: ["repeat-1", "herdr-2"] })).toEqual([
     "session journal has not been idle over 2 hours", "pane is working", "packet in flight: p1", "launch in flight: l1", "live watch: repeat-1", "live watch: herdr-2",
@@ -119,7 +122,7 @@ it("opts in by restart, publishes asleep after a drained exit, and sends one que
   expect((await f.current()).state).toBe("running");
   const ratking = fakeRatking(f.h.home, () => f.h.sessionId, []);
   const posted = await f.run(deskPost(f.dir, { kind: "decision", title: "Decide this" }).pipe(Effect.provideService(Comms, ratking.service)));
-  expect(ratking.requests).toEqual([expect.objectContaining({ to: "doze/primary", kind: "message", body: expect.stringContaining(posted.record.id) })]);
+  expect(nudges(ratking.requests)).toEqual([expect.objectContaining({ to: "doze/primary", kind: "message", body: expect.stringContaining(posted.record.id) })]);
   const status = await f.run(projectStatus(f.dir));
   expect(status.project.agents[0]?.state).toBe("asleep");
   expect(deadDesk(status.project, [])).toBe(false);
@@ -344,7 +347,7 @@ it.each([
   const posted = await f.run(deskPost(f.dir, { kind: "decision", title: "Still save this" }).pipe(Effect.provideService(Comms, ratking.service)));
   expect(posted.open).toBe(1);
   expect(posted.notes).toContain(`sleeping desk not nudged: primary: ${reason}; queue item is saved`);
-  expect(ratking.requests).toEqual([]);
+  expect(nudges(ratking.requests)).toEqual([]);
   const status = () => f.run(projectStatus(f.dir));
   expect((await status()).agents[0]).toMatchObject({ state: "asleep", action: `alarm: sleeping desk cannot be woken: ${reason}` });
   expect((await status()).agents[0]).toMatchObject({ state: "asleep", action: null });
@@ -402,7 +405,7 @@ it.each(["awake", "side desk only", "two main desks"])("does not nudge on a queu
   const ratking = fakeRatking(f.h.home, () => f.h.sessionId, []);
   const posted = await f.run(deskPost(f.dir, { kind: "decision", title: "Decide this" }).pipe(Effect.provideService(Comms, ratking.service)));
   expect(posted.open).toBe(1);
-  expect(ratking.requests).toEqual([]);
+  expect(nudges(ratking.requests)).toEqual([]);
 });
 
 it("keeps silence alarms and capture alarms on an awake sleep-mode desk", async () => {
