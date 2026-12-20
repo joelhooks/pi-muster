@@ -1,8 +1,13 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { Effect, Schema } from "effect";
-import { decodeDeskItem, decodeRatkingRecord, decodeDeskRecordItem, decodeDeskRecordAnswer, decodeDeskRecordUpdate, decodeDeskInboxIdentities, type DeskInboxIdentities, type DeskRecordItem, type DeskRecordUpdate } from "./domain.ts";
+import { decodeDeskItem, decodeRatkingRecord, decodeDeskRecordItem, decodeDeskRecordAnswer, decodeDeskRecordUpdate, decodeDeskInboxIdentities,
+  decodeDeskDecisionFields, decodeDeskMirrorState, encodeDeskMirrorState,
+  type DeskAnswerDraft, type DeskDecisionFields, type DeskInboxIdentities, type DeskItem, type DeskMirrorState, type DeskRecordAnswer, type DeskRecordItem, type DeskRecordUpdate } from "./domain.ts";
 import { RatkingMissing } from "./comms-ratking.ts";
-import type { CommsShape } from "./runtime.ts";
-import { FEEDBACK_SCHEMA, rulingText, rulings, type Feedback, type FeedbackValue, type ReportCard } from "./desk-report.ts";
+import type { CommsDelivery, CommsShape } from "./runtime.ts";
+import { FEEDBACK_SCHEMA, LATER, optionsOf, rulingText, rulings, type Feedback, type FeedbackValue, type ReportCard } from "./desk-report.ts";
 import type { DeskAnswerInput } from "./switchboard-ops.ts";
 
 export type { DeskInboxIdentities } from "./domain.ts";
@@ -141,3 +146,133 @@ export function deskInbox(options: { home: string; comms: DeskInboxTransport; id
     consumeAnswer: (input: Omit<Parameters<typeof consumeDeskAnswer>[0], "identities">) => consumeDeskAnswer({ ...input, identities }),
   };
 }
+
+// ---------- desk-inbox mirror (decision records, step 3) ----------
+// The local queue stays the source of truth until rats-nest's desk-inbox service ships. Every send
+// here fails open: a refusal becomes one warning line and an unsent entry an explicit sync can resend.
+
+/** The reserved Rat King name of rats-nest's desk queue service. */
+export const DESK_INBOX_NAME = "desk-inbox";
+const MIRRORED_KINDS: readonly DeskItem["kind"][] = ["decision", "approval", "blocked"];
+export const deskMirrored = (kind: DeskItem["kind"]) => MIRRORED_KINDS.includes(kind);
+
+export interface DeskPostChoice {
+  readonly key: string;
+  readonly label: string;
+  /** A label only: a view marks it, nothing ever takes it by default. */
+  readonly suggest: string;
+  readonly options: ReadonlyArray<{ readonly v: string; readonly label: string; readonly then: string }>;
+}
+export interface DeskMirrorInput {
+  readonly why?: string | undefined;
+  readonly choices?: readonly DeskPostChoice[] | undefined;
+  readonly fields?: DeskDecisionFields | undefined;
+}
+
+const ASK_REF = /^ratking:(\S+)$/u;
+
+/** Map one queue item onto a desk.item record. Later is appended to every choice and is the only default. */
+export function deskMirrorItem(options: { project: string; queueItem: DeskItem; askerName?: string | null | undefined; mirror: DeskMirrorInput }): DeskRecordItem {
+  const queue = decodeDeskItem(options.queueItem);
+  const fields = decodeDeskDecisionFields(options.mirror.fields ?? {});
+  const choices = (options.mirror.choices ?? []).map(choice => ({ key: choice.key, label: choice.label, suggest: choice.suggest,
+    options: optionsOf(choice).map(option => ({ id: option.v, label: option.label, outcome: option.then })) }));
+  const askId = (queue.refs ?? []).map(ref => ASK_REF.exec(ref)?.[1]).find(Boolean);
+  const record = decodeItem({
+    $type: "sh.mschf.ratking.desk.item", project: options.project, itemId: queue.id, kind: queue.kind,
+    title: queue.title, why: options.mirror.why?.trim() ?? "", body: queue.body ?? "", choices, refs: [...(queue.refs ?? [])], createdAt: queue.ts,
+    // The lexicon's asker names the Rat King ask an answer replies to; without that ask's id there is no asker.
+    ...(options.askerName && askId ? { asker: { name: options.askerName, messageId: askId } } : {}),
+    ...(choices.length ? { default: LATER } : {}),
+    ...fields,
+  });
+  validateAxes(record);
+  if (record.default !== undefined && !record.choices.every(choice => choice.options.some(option => option.id === record.default))) refuse("default must be the Later option");
+  return record;
+}
+
+/** Lowercase hex SHA-256 of NFC specifics, as rat-king's desk-guard computes it. Lone surrogates have no hash. */
+export function specificsHash(specifics: string): string {
+  if (/\p{Surrogate}/u.test(specifics)) return refuse("guard.specifics holds a lone UTF-16 surrogate; it has no hash");
+  return createHash("sha256").update(Buffer.from(specifics.normalize("NFC"), "utf8")).digest("hex");
+}
+
+export function deskMirrorAnswer(options: { project: string; draft: DeskAnswerDraft; inReplyTo: string }): DeskRecordAnswer {
+  const { draft } = options;
+  return decodeAnswer({ $type: "sh.mschf.ratking.desk.answer", project: options.project, itemId: draft.itemId, inReplyTo: options.inReplyTo,
+    values: { ...draft.values }, text: draft.text, ...(draft.specificsHash !== undefined ? { specificsHash: draft.specificsHash } : {}) });
+}
+
+export const deskMirrorPath = (queue: string) => `${queue.replace(/\.jsonl$/u, "")}.desk-inbox.json`;
+const emptyMirror = (): DeskMirrorState => ({ items: {}, answers: {} });
+export function readDeskMirror(path: string): DeskMirrorState {
+  if (!existsSync(path)) return emptyMirror();
+  return decodeDeskMirrorState(JSON.parse(readFileSync(path, "utf8")));
+}
+/** Read, change and replace in one synchronous step; the record holds plaintext desk text, so 0600. */
+function updateDeskMirror(path: string, change: (state: DeskMirrorState) => DeskMirrorState): void {
+  const next = encodeDeskMirrorState(change(readDeskMirror(path)));
+  mkdirSync(dirname(path), { recursive: true });
+  const temp = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(next)}\n`, { flag: "wx", mode: 0o600 });
+  renameSync(temp, path);
+}
+
+type MirrorTransport = Pick<CommsShape, "sendRecord">;
+interface MirrorResult {
+  readonly sent: boolean;
+  readonly attempt: DeskMirrorState["items"][string]["attempts"][number];
+  readonly receipt: { readonly status: "delivered"; readonly id: string; readonly seq?: number } | undefined;
+  readonly why: string;
+}
+const mirrorSend = (comms: MirrorTransport, record: DeskRecordItem | DeskRecordAnswer, now: Date): Effect.Effect<MirrorResult> =>
+  Effect.suspend(() => (comms.sendRecord ?? RatkingMissing.sendRecord!)(DESK_INBOX_NAME, record, { encrypt: true })).pipe(
+    Effect.catchCause(() => Effect.succeed<CommsDelivery>({ status: "failed", detail: "send threw" })),
+    Effect.map(delivery => {
+      const id = delivery.status === "delivered" && typeof delivery.id === "string" && delivery.id.length > 0 ? delivery.id : undefined;
+      return {
+        sent: id !== undefined,
+        attempt: { at: now.toISOString(), status: delivery.status, ...(delivery.detail ? { detail: delivery.detail } : {}), ...(delivery.id ? { id: delivery.id } : {}) },
+        receipt: id === undefined ? undefined : { status: "delivered" as const, id, ...(typeof delivery.seq === "number" && Number.isInteger(delivery.seq) && delivery.seq >= 1 ? { seq: delivery.seq } : {}) },
+        why: id !== undefined ? "" : delivery.status === "delivered" ? "delivered with no message id" : `${delivery.status}${delivery.detail ? `: ${delivery.detail}` : ""}`,
+      };
+    }));
+const unsentLine = (what: string, why: string) => `⚠ desk-inbox mirror not sent for ${what}: ${why}. The local queue holds it; an explicit sync can resend it.`;
+const recordLine = (what: string) => `⚠ desk-inbox mirror attempt for ${what} not recorded; the local queue holds it.`;
+const saveAttempt = (path: string, change: (state: DeskMirrorState) => DeskMirrorState) =>
+  Effect.try(() => updateDeskMirror(path, change)).pipe(Effect.as(true), Effect.orElseSucceed(() => false));
+
+/** Send one item record after its queue line exists. Never fails: returns a warning line or null. */
+export const sendDeskMirrorItem = (options: { comms: MirrorTransport; queuePath: string; record: DeskRecordItem; now: Date }) => Effect.gen(function* () {
+  const { record } = options;
+  const what = `${record.project}#${record.itemId}`;
+  const result = yield* mirrorSend(options.comms, record, options.now);
+  const saved = yield* saveAttempt(deskMirrorPath(options.queuePath), state => {
+    const previous = state.items[record.itemId];
+    return { ...state, items: { ...state.items, [record.itemId]: { state: result.sent ? "sent" : "unsent", record,
+      attempts: [...(previous?.attempts ?? []), result.attempt], ...(result.receipt ? { receipt: result.receipt } : {}) } } };
+  });
+  if (!result.sent) return unsentLine(what, result.why);
+  return saved ? null : recordLine(what);
+});
+
+/** Send one answer record after its resolving line exists. inReplyTo is the item's mirror receipt; with none, the draft waits. */
+export const sendDeskMirrorAnswer = (options: { comms: MirrorTransport; project: string; queuePath: string; draft: DeskAnswerDraft; now: Date }) => Effect.gen(function* () {
+  const { draft } = options;
+  const what = `the answer to ${options.project}#${draft.itemId}`;
+  const path = deskMirrorPath(options.queuePath);
+  const item = yield* Effect.try(() => readDeskMirror(path).items[draft.itemId]).pipe(Effect.orElseSucceed(() => undefined));
+  const inReplyTo = item?.receipt?.id;
+  const record = inReplyTo === undefined ? undefined
+    : yield* Effect.try(() => deskMirrorAnswer({ project: options.project, draft, inReplyTo })).pipe(Effect.orElseSucceed(() => undefined));
+  const skipped = !item ? "its item was never mirrored" : inReplyTo === undefined ? "its item has no desk-inbox receipt yet" : "the answer record is invalid";
+  const result: MirrorResult = record ? yield* mirrorSend(options.comms, record, options.now)
+    : { sent: false, receipt: undefined, attempt: { at: options.now.toISOString(), status: "skipped", detail: skipped }, why: skipped };
+  const saved = yield* saveAttempt(path, state => {
+    const previous = state.answers[draft.itemId];
+    return { ...state, answers: { ...state.answers, [draft.itemId]: { state: result.sent ? "sent" : "unsent", draft,
+      attempts: [...(previous?.attempts ?? []), result.attempt], ...(result.receipt ? { receipt: result.receipt } : {}) } } };
+  });
+  if (!result.sent) return unsentLine(what, result.why);
+  return saved ? null : recordLine(what);
+});

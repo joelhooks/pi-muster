@@ -33,6 +33,8 @@ import {
 } from "./argv.ts";
 import type { LaunchKind, ProfileInput } from "./argv.ts";
 import { appendDesk, deskRecord, queuePath, readDesk } from "./desk.ts";
+import { deskMirrored, deskMirrorItem, sendDeskMirrorItem, type DeskPostChoice } from "./desk-inbox.ts";
+import type { DeskDecisionFields } from "./domain.ts";
 import { AUTOLAND_CAP, autolandDue, autolandEligible, findLanding, landingEvidence } from "./autoland.ts";
 import type { LaunchJob, RetainedLaunchFile, AgentRow, CheckOutcome, DeskItem, DeskKind, Lane, LaunchProfile, Mode, Packet, PacketGate, PeonPacketSource, PeonExportReceipt, PaneBinding, Project, RestoreCommand, Role, Thinking } from "./domain.ts";
 import { decodeWatchdogProbes, decodeWatchdogTails, decodePacketCorrection, decodePacketReportText, decodePeonIntake, GateReceipt, Project as ProjectSchema, SessionId, CACHE_WARM_CADENCE_MINUTES, MAX_CADENCE_MINUTES, TERMINAL_PACKET_STATES, decodeAgentName, decodeDeployLevel, decodeDeployRule, DEPLOY_RULE_CAPS, decodePolicy, decodeSlug, effectivePolicy, isTempPath, mergePolicy, policyComms, silenceLimits, unknownCommsNote } from "./domain.ts";
@@ -6561,26 +6563,50 @@ export interface DeskPostInput {
   readonly refs?: readonly string[] | undefined;
   readonly resolves?: string | undefined;
   readonly from?: string | undefined;
+  /** Mirrored to desk-inbox only; the queue line keeps its dark-wizard shape. */
+  readonly why?: string | undefined;
+  readonly choices?: readonly DeskPostChoice[] | undefined;
+  readonly dueBy?: DeskDecisionFields["dueBy"];
+  readonly urgency?: DeskDecisionFields["urgency"];
+  readonly guard?: DeskDecisionFields["guard"];
+  readonly audience?: DeskDecisionFields["audience"];
+  readonly stakes?: DeskDecisionFields["stakes"];
+  readonly reversible?: DeskDecisionFields["reversible"];
+  readonly assumes?: DeskDecisionFields["assumes"];
 }
 
 export const deskPost = (dir: string, params: DeskPostInput) =>
   Effect.gen(function* () {
     const env = yield* MusterEnv;
+    const comms = yield* Comms;
     const project = yield* load(dir);
     const path = queuePath(project.slug, env.home);
+    const { why, choices, dueBy, urgency, guard, audience, stakes, reversible, assumes, ...post } = params;
     const record = yield* Effect.try({
-      try: () => deskRecord({ ...params, from: params.from ?? `🐑 ${project.slug} owner` }, env.createId().slice(0, 8), env.now()),
+      try: () => deskRecord({ ...post, from: post.from ?? `🐑 ${project.slug} owner` }, env.createId().slice(0, 8), env.now()),
       catch: (error) => input(String(error instanceof Error ? error.message : error)),
     });
     if (record.resolves && !readDesk(path).some((item) => item.id === record.resolves)) {
       return yield* input(`no desk item ${record.resolves} to resolve`);
     }
+    // Build the mirror record before the queue write, so bad decision fields refuse the post instead of skipping the mirror.
+    const mirrorRecord = deskMirrored(record.kind) ? yield* Effect.gen(function* () {
+      const status = comms.status ? yield* comms.status().pipe(Effect.orElseSucceed(() => undefined)) : undefined;
+      const fields = { ...(dueBy !== undefined ? { dueBy } : {}), ...(urgency !== undefined ? { urgency } : {}), ...(guard !== undefined ? { guard } : {}),
+        ...(audience !== undefined ? { audience } : {}), ...(stakes !== undefined ? { stakes } : {}), ...(reversible !== undefined ? { reversible } : {}),
+        ...(assumes !== undefined ? { assumes } : {}) };
+      return yield* Effect.try({
+        try: () => deskMirrorItem({ project: project.slug, queueItem: record, askerName: status?.name, mirror: { why, choices, fields } }),
+        catch: (error) => input(`desk item refused, nothing queued: invalid decision fields or choices: ${(error instanceof Error ? error.message : String(error)).slice(0, 400)}`),
+      });
+    }) : null;
     appendDesk(path, record);
+    const mirrorNote = mirrorRecord ? yield* sendDeskMirrorItem({ comms, queuePath: path, record: mirrorRecord, now: env.now() }) : null;
     const nudge = yield* nudgeSwitchboards(project.slug, record);
     const wakeNote = yield* nudgeSleepingDesk(project, record.id);
     const open = openDeskItems(readDesk(path));
     const tokens = yield* publishTokens(wakeNote ? yield* load(dir) : project);
-    return { record, open: open.length, path, notes: [tokens, ...nudge, ...(wakeNote ? [wakeNote] : [])] };
+    return { record, open: open.length, path, notes: [tokens, ...nudge, ...(wakeNote ? [wakeNote] : []), ...(mirrorNote ? [mirrorNote] : [])] };
   });
 
 const nudgeSleepingDesk = (project: Project, id: string) => Effect.gen(function* () {
