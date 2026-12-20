@@ -1265,8 +1265,12 @@ export async function encodeDeskPhoneState(value: DeskPhoneState) {
 }
 export type DeskPhoneState = Awaited<ReturnType<typeof decodeDeskPhoneState>>;
 /** One send of a desk record to desk-inbox: what came back, never retried by itself. */
-export const DeskMirrorAttempt = Schema.Struct({ at: Iso, status: Schema.String, detail: Schema.optionalKey(Schema.String), id: Schema.optionalKey(Schema.String) });
-const mirrorFacts = { state: Schema.Literals(["sent", "unsent"]), attempts: Schema.Array(DeskMirrorAttempt), receipt: Schema.optionalKey(DeskRecordReceipt) };
+/** reason is a fixed class, never transport detail: a refusal's text can quote the record. */
+export const DeskMirrorReason = Schema.Literals(["delivered", "unknown name", "refused", "timeout", "error", "not loaded", "no message id", "not mirrored", "no receipt", "invalid"]);
+export type DeskMirrorReason = typeof DeskMirrorReason.Type;
+export const DeskMirrorAttempt = Schema.Struct({ at: Iso, reason: DeskMirrorReason, id: Schema.optionalKey(Schema.String) });
+/** uncertain: the send may have arrived (timeout, or delivered with no id). Never resend it without reconciling. */
+const mirrorFacts = { state: Schema.Literals(["sent", "unsent", "uncertain"]), attempts: Schema.Array(DeskMirrorAttempt), receipt: Schema.optionalKey(DeskRecordReceipt) };
 /** An answer waits as a draft: its inReplyTo is the item's mirror receipt, which may not exist yet. */
 export const DeskAnswerDraft = Schema.Struct({ itemId: Schema.String, text: Schema.String, values: Schema.Record(Schema.String, Schema.String),
   specificsHash: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u))) });

@@ -33,7 +33,7 @@ import {
 } from "./argv.ts";
 import type { LaunchKind, ProfileInput } from "./argv.ts";
 import { appendDesk, deskRecord, queuePath, readDesk } from "./desk.ts";
-import { deskMirrored, deskMirrorItem, sendDeskMirrorItem, type DeskPostChoice } from "./desk-inbox.ts";
+import { DESK_MIRROR_TIMEOUT_MS, deskMirrorAskId, deskMirrored, deskMirrorItem, sendDeskMirrorItem, withDeskAsker, type DeskPostChoice } from "./desk-inbox.ts";
 import type { DeskDecisionFields } from "./domain.ts";
 import { AUTOLAND_CAP, autolandDue, autolandEligible, findLanding, landingEvidence } from "./autoland.ts";
 import type { LaunchJob, RetainedLaunchFile, AgentRow, CheckOutcome, DeskItem, DeskKind, Lane, LaunchProfile, Mode, Packet, PacketGate, PeonPacketSource, PeonExportReceipt, PaneBinding, Project, RestoreCommand, Role, Thinking } from "./domain.ts";
@@ -6591,17 +6591,23 @@ export const deskPost = (dir: string, params: DeskPostInput) =>
     }
     // Build the mirror record before the queue write, so bad decision fields refuse the post instead of skipping the mirror.
     const mirrorRecord = deskMirrored(record.kind) ? yield* Effect.gen(function* () {
-      const status = comms.status ? yield* comms.status().pipe(Effect.orElseSucceed(() => undefined)) : undefined;
       const fields = { ...(dueBy !== undefined ? { dueBy } : {}), ...(urgency !== undefined ? { urgency } : {}), ...(guard !== undefined ? { guard } : {}),
         ...(audience !== undefined ? { audience } : {}), ...(stakes !== undefined ? { stakes } : {}), ...(reversible !== undefined ? { reversible } : {}),
         ...(assumes !== undefined ? { assumes } : {}) };
       return yield* Effect.try({
-        try: () => deskMirrorItem({ project: project.slug, queueItem: record, askerName: status?.name, mirror: { why, choices, fields } }),
+        try: () => deskMirrorItem({ project: project.slug, queueItem: record, mirror: { why, choices, fields } }),
         catch: (error) => input(`desk item refused, nothing queued: invalid decision fields or choices: ${(error instanceof Error ? error.message : String(error)).slice(0, 400)}`),
       });
     }) : null;
     appendDesk(path, record);
-    const mirrorNote = mirrorRecord ? yield* sendDeskMirrorItem({ comms, queuePath: path, record: mirrorRecord, now: env.now() }) : null;
+    const mirrorNote = mirrorRecord ? yield* Effect.gen(function* () {
+      // Look up our Rat King name only for an item that names an ask, and only after the queue write.
+      const status = deskMirrorAskId(mirrorRecord.refs) && comms.status
+        ? yield* comms.status().pipe(Effect.timeoutOption(DESK_MIRROR_TIMEOUT_MS), Effect.map(found => found._tag === "Some" ? found.value : undefined), Effect.orElseSucceed(() => undefined))
+        : undefined;
+      const sendable = yield* Effect.try(() => withDeskAsker(mirrorRecord, status?.name)).pipe(Effect.orElseSucceed(() => mirrorRecord));
+      return yield* sendDeskMirrorItem({ comms, queuePath: path, record: sendable, now: env.now() });
+    }) : null;
     const nudge = yield* nudgeSwitchboards(project.slug, record);
     const wakeNote = yield* nudgeSleepingDesk(project, record.id);
     const open = openDeskItems(readDesk(path));

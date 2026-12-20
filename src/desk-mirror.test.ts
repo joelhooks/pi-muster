@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { describe, expect, it, vi } from "vitest";
-import { DESK_INBOX_NAME, deskMirrorItem, deskMirrorPath, readDeskMirror, specificsHash } from "./desk-inbox.ts";
+import { DESK_INBOX_NAME, DESK_MIRROR_TIMEOUT_MS, deskMirrorItem, deskMirrorPath, readDeskMirror, sendDeskMirrorAnswer, sendDeskMirrorItem, specificsHash } from "./desk-inbox.ts";
 import { queuePath, readDesk } from "./desk.ts";
 import { deskPost, projectOpen } from "./ops.ts";
 import { Comms, type CommsDelivery } from "./runtime.ts";
@@ -12,16 +12,16 @@ import { harness, makeRepo, runWith, failWith, type Harness } from "./test-suppo
 type Sent = { to: string; record: Record<string, unknown> & { $type: string }; options: { encrypt?: boolean } | undefined };
 
 /** A Comms whose record sends and status are ours; everything else is the harness's fake Rat King. */
-function mirrorComms(reply: (sent: Sent) => CommsDelivery = () => ({ status: "delivered", id: "3n4item", seq: 4 })) {
+function mirrorComms(reply: (sent: Sent) => CommsDelivery = () => ({ status: "delivered", id: "3n4item", seq: 4 }), onStatus: () => void = () => {}) {
   const sent: Sent[] = [];
   const sendRecord = vi.fn((to: string, record: { readonly $type: string }, options?: { readonly encrypt?: boolean }) =>
     Effect.sync(() => { const call = { to, record: record as Sent["record"], options }; sent.push(call); return reply(call); }));
-  const status = () => Effect.succeed({ requestId: "r", name: "probe/owner", did: "did:web:owner.example.invalid", reader: "live" as const });
+  const status = vi.fn(() => Effect.sync(() => { onStatus(); return { requestId: "r", name: "probe/owner", did: "did:web:owner.example.invalid", reader: "live" as const }; }));
   const provide = <A, E, R>(program: Effect.Effect<A, E, R>) => Effect.gen(function* () {
     const base = yield* Comms;
     return yield* program.pipe(Effect.provideService(Comms, { ...base, sendRecord, status }));
   });
-  return { sent, sendRecord, provide };
+  return { sent, sendRecord, status, provide };
 }
 
 async function project(h: Harness) {
@@ -62,7 +62,7 @@ describe("desk_post mirrors to desk-inbox", () => {
       reversible: { value: false, why: "Sent mail stays sent" }, assumes: ["List is clean"],
     });
     const path = deskMirrorPath(queuePath("probe", h.home));
-    expect(readDeskMirror(path).items[posted.record.id]).toMatchObject({ state: "sent", receipt: { status: "delivered", id: "3n4item", seq: 4 }, attempts: [{ status: "delivered", id: "3n4item" }] });
+    expect(readDeskMirror(path).items[posted.record.id]).toMatchObject({ state: "sent", receipt: { status: "delivered", id: "3n4item", seq: 4 }, attempts: [{ reason: "delivered", id: "3n4item" }] });
     expect(statSync(path).mode & 0o777).toBe(0o600);
   });
 
@@ -83,18 +83,21 @@ describe("desk_post mirrors to desk-inbox", () => {
   });
 
   it.each([
-    ["unknown name", () => ({ status: "failed" as const, detail: "UnknownName: desk-inbox" })],
-    ["thrown send", () => { throw new Error("socket closed"); }],
-    ["delivered without an id", () => ({ status: "delivered" as const })],
-  ])("keeps desk_post green on a %s, with one warning line and the attempt recorded", async (_label, reply) => {
+    ["unknown name", () => ({ status: "failed" as const, detail: "UnknownName: desk-inbox" }), "unsent", "unknown name"],
+    ["refusal", () => ({ status: "failed" as const, detail: "record rejected" }), "unsent", "refused"],
+    ["thrown send", () => { throw new Error("socket closed"); }, "uncertain", "error"],
+    ["delivered without an id", () => ({ status: "delivered" as const }), "uncertain", "no message id"],
+  ] as const)("keeps desk_post green on a %s, with one warning line and the attempt recorded", async (_label, reply, state, reason) => {
     const h = harness(); const dir = await project(h); const m = mirrorComms(reply);
     const posted = await runWith(h, m.provide(deskPost(dir, { kind: "decision", title: "Ship?" })));
     expect(readDesk(queuePath("probe", h.home)).map(item => item.id)).toEqual([posted.record.id]);
     const warnings = posted.notes.filter(note => note.includes("desk-inbox"));
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toMatch(/^⚠ desk-inbox mirror not sent for probe#\w+: .+\. The local queue holds it/);
+    expect(warnings[0]).toBe(state === "unsent"
+      ? `⚠ desk-inbox mirror not sent for probe#${posted.record.id} (${reason}). The local queue holds it; an explicit sync can resend it.`
+      : `⚠ desk-inbox mirror uncertain for probe#${posted.record.id} (${reason}): it may have been delivered; reconcile before resending. The local queue holds it.`);
     const entry = readDeskMirror(deskMirrorPath(queuePath("probe", h.home))).items[posted.record.id];
-    expect(entry).toMatchObject({ state: "unsent", record: { itemId: posted.record.id } });
+    expect(entry).toMatchObject({ state, attempts: [{ reason }], record: { itemId: posted.record.id } });
     expect(entry?.attempts).toHaveLength(1);
     expect(entry).not.toHaveProperty("receipt");
     // Resend is an explicit sync, never a retry inside desk_post.
@@ -108,7 +111,7 @@ describe("desk_post mirrors to desk-inbox", () => {
       const { sendRecord: _drop, ...rest } = base;
       return yield* deskPost(dir, { kind: "blocked", title: "Stuck" }).pipe(Effect.provideService(Comms, rest));
     }));
-    expect(posted.notes.some(note => note.startsWith("⚠ desk-inbox mirror not sent") && note.includes("pi-ratking not loaded"))).toBe(true);
+    expect(posted.notes).toContain(`⚠ desk-inbox mirror not sent for probe#${posted.record.id} (not loaded). The local queue holds it; an explicit sync can resend it.`);
   });
 
   it("refuses bad decision fields before anything is queued or sent", async () => {
@@ -178,16 +181,16 @@ describe("desk_answer mirrors to desk-inbox", () => {
     const m = mirrorComms(() => fail ? { status: "failed", detail: "UnknownName" } : { status: "delivered", id: "x" });
     const first = await runWith(h, m.provide(deskPost(dir, { kind: "decision", title: "One?" })));
     const unmirrored = await runWith(h, m.provide(deskAnswer({ project: "probe", id: first.record.id, answer: "yes" })));
-    expect(unmirrored.mirror).toMatch(/not sent for the answer to probe#\w+: its item has no desk-inbox receipt yet/);
+    expect(unmirrored.mirror).toMatch(/not sent for the answer to probe#\w+ \(no receipt\)/);
     expect(m.sendRecord).toHaveBeenCalledOnce();
     fail = false;
     const second = await runWith(h, m.provide(deskPost(dir, { kind: "decision", title: "Two?" })));
     fail = true;
     const failed = await runWith(h, m.provide(deskAnswer({ project: "probe", id: second.record.id, answer: "no" })));
-    expect(failed.mirror).toContain("failed: UnknownName");
+    expect(failed.mirror).toContain("(unknown name)");
     const state = readDeskMirror(deskMirrorPath(queuePath("probe", h.home)));
-    expect(state.answers[first.record.id]).toMatchObject({ state: "unsent", attempts: [{ status: "skipped" }], draft: { text: "yes" } });
-    expect(state.answers[second.record.id]).toMatchObject({ state: "unsent", attempts: [{ status: "failed" }] });
+    expect(state.answers[first.record.id]).toMatchObject({ state: "unsent", attempts: [{ reason: "no receipt" }], draft: { text: "yes" } });
+    expect(state.answers[second.record.id]).toMatchObject({ state: "unsent", attempts: [{ reason: "unknown name" }] });
     expect(readDesk(queuePath("probe", h.home)).filter(item => item.resolves)).toHaveLength(2);
   });
 
@@ -196,8 +199,94 @@ describe("desk_answer mirrors to desk-inbox", () => {
     mkdirSync(join(h.home, ".local", "state", "herdr-desk"), { recursive: true });
     writeFileSync(queuePath("probe", h.home), `${JSON.stringify({ id: "old1", ts: h.now.toISOString(), from: "desk", kind: "decision", title: "Old?" })}\n`);
     const answered = await runWith(h, m.provide(deskAnswer({ project: "probe", id: "old1", answer: "fine" })));
-    expect(answered.mirror).toContain("its item was never mirrored");
+    expect(answered.mirror).toContain("(not mirrored)");
     expect(m.sendRecord).not.toHaveBeenCalled();
     expect(JSON.parse(readFileSync(deskMirrorPath(queuePath("probe", h.home)), "utf8")).answers.old1.state).toBe("unsent");
+  });
+});
+
+describe("mirror send edges", () => {
+  const item = deskMirrorItem({ project: "probe", queueItem: { id: "e1", ts: "2026-12-19T20:00:00.000Z", from: "owner", kind: "decision", title: "Ship?" }, mirror: {} });
+  const draft = { itemId: "e1", text: "Hold", values: {} };
+  const now = new Date("2026-12-19T21:00:00.000Z");
+  const setup = (reply: () => Effect.Effect<CommsDelivery>) => {
+    const h = harness();
+    const sendRecord = vi.fn(reply);
+    const comms = { sendRecord };
+    const path = queuePath("probe", h.home);
+    return { h, sendRecord, path, comms, state: () => readDeskMirror(deskMirrorPath(path)),
+      item: (timeoutMs?: number) => Effect.runPromise(sendDeskMirrorItem({ comms, queuePath: path, record: item, now, ...(timeoutMs ? { timeoutMs } : {}) })),
+      answer: (timeoutMs?: number) => Effect.runPromise(sendDeskMirrorAnswer({ comms, project: "probe", queuePath: path, draft, now, ...(timeoutMs ? { timeoutMs } : {}) })) };
+  };
+
+  it("bounds a send that never settles: uncertain, recorded, and the command goes on", async () => {
+    expect(DESK_MIRROR_TIMEOUT_MS).toBe(15_000);
+    const s = setup(() => Effect.never);
+    expect(await s.item(20)).toBe("⚠ desk-inbox mirror uncertain for probe#e1 (timeout): it may have been delivered; reconcile before resending. The local queue holds it.");
+    expect(s.state().items.e1).toMatchObject({ state: "uncertain", attempts: [{ reason: "timeout" }] });
+  });
+
+  it("bounds the answer send too", async () => {
+    let first = true;
+    const s = setup(() => first ? (first = false, Effect.succeed({ status: "delivered" as const, id: "3n4item" })) : Effect.never);
+    expect(await s.item()).toBeNull();
+    expect(await s.answer(20)).toContain("mirror uncertain for the answer to probe#e1 (timeout)");
+    expect(s.state().answers.e1).toMatchObject({ state: "uncertain", attempts: [{ reason: "timeout" }] });
+  });
+
+  it("keeps transport detail out of the line and the state file", async () => {
+    const leak = "Joel's private title quoted back";
+    const s = setup(() => Effect.succeed({ status: "failed" as const, detail: `UnknownName: ${leak}` }));
+    const line = await s.item();
+    expect(line).toContain("(unknown name)");
+    expect(line).not.toContain(leak);
+    expect(readFileSync(deskMirrorPath(s.path), "utf8")).not.toContain(leak);
+  });
+
+  it.each([
+    ["sent", () => Effect.succeed({ status: "delivered" as const, id: "3n4item" })],
+    ["uncertain", () => Effect.succeed({ status: "delivered" as const })],
+  ] as const)("sends an item once when called twice (%s)", async (state, reply) => {
+    const s = setup(reply);
+    await s.item();
+    expect(await s.item()).toBe(`desk-inbox mirror skipped for probe#e1: already ${state}${state === "uncertain" ? "; reconcile before resending" : ""}.`);
+    expect(s.sendRecord).toHaveBeenCalledOnce();
+    expect(s.state().items.e1?.attempts).toHaveLength(1);
+  });
+
+  it("resends an unsent item only when asked again, never a sent or uncertain one", async () => {
+    let reply: CommsDelivery = { status: "failed", detail: "UnknownName" };
+    const s = setup(() => Effect.succeed(reply));
+    await s.item();
+    reply = { status: "delivered", id: "3n4item" };
+    expect(await s.item()).toBeNull();
+    expect(s.state().items.e1).toMatchObject({ state: "sent", attempts: [{ reason: "unknown name" }, { reason: "delivered" }] });
+    expect(s.sendRecord).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends an answer once when called twice", async () => {
+    const s = setup(() => Effect.succeed({ status: "delivered" as const, id: "3n4x" }));
+    await s.item();
+    expect(await s.answer()).toBeNull();
+    expect(await s.answer()).toBe("desk-inbox mirror skipped for the answer to probe#e1: already sent.");
+    expect(s.sendRecord).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("asker lookup", () => {
+  it("does not ask Rat King for our name on a plain post", async () => {
+    const h = harness(); const dir = await project(h); const m = mirrorComms();
+    await runWith(h, m.provide(deskPost(dir, { kind: "decision", title: "Ship?", refs: ["https://example.invalid/pr/1"] })));
+    expect(m.status).not.toHaveBeenCalled();
+    expect(m.sent[0]!.record).not.toHaveProperty("asker");
+  });
+
+  it("looks the name up only after the queue line is written when a ratking ref names the ask", async () => {
+    const h = harness(); const dir = await project(h);
+    const seen: number[] = [];
+    const m = mirrorComms(undefined, () => { seen.push(readDesk(queuePath("probe", h.home)).length); });
+    await runWith(h, m.provide(deskPost(dir, { kind: "decision", title: "Ship?", refs: ["ratking:3n4ask"] })));
+    expect(seen).toEqual([1]);
+    expect(m.sent[0]!.record).toMatchObject({ asker: { name: "probe/owner", messageId: "3n4ask" } });
   });
 });
