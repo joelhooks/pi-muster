@@ -23,6 +23,17 @@ const Choice = Schema.Struct({
   options: Schema.Array(Option),
 });
 
+/**
+ * Every choice can be deferred, and deferral is what the page pre-selects; the
+ * suggestion is only labelled. Joel, 2026-12-06: "every one of these options
+ * needs to have a deferral so i can defer it and not like pick a default that
+ * defaults to action."
+ */
+export const LATER = "later";
+const LATER_OPTION = { v: LATER, label: "Later", then: "Nothing happens now; the item stays open." };
+export const optionsOf = (choice: { readonly options: ReadonlyArray<typeof Option.Type> }): ReadonlyArray<typeof Option.Type> =>
+  choice.options.some((option) => option.v === LATER) ? choice.options : [...choice.options, LATER_OPTION];
+
 const Rows = Schema.Struct({
   key: Schema.String,
   label: Schema.String,
@@ -114,11 +125,12 @@ function renderCard(card: ReportCard, n: number, refsNote: string): string {
   }
   for (const choice of card.choices) {
     out.push(`<fieldset class="choice" data-key="${e(choice.key)}"><legend>${e(choice.label)}</legend>`);
-    for (const option of choice.options) {
+    for (const option of optionsOf(choice)) {
       const suggested = option.v === choice.suggest;
+      const preselected = option.v === LATER;
       const oid = e(`${id}-${choice.key}-${option.v}`);
       out.push(
-        `<label class="opt" for="${oid}"><input type="radio" id="${oid}" name="${e(`${id}-${choice.key}`)}" value="${e(option.v)}"${suggested ? " checked" : ""}> ` +
+        `<label class="opt" for="${oid}"><input type="radio" id="${oid}" name="${e(`${id}-${choice.key}`)}" value="${e(option.v)}"${preselected ? " checked" : ""}> ` +
           `<strong>${e(option.label)}</strong>${suggested ? " <em>(suggested)</em>" : ""} <span class="state"></span><br>` +
           `<small>then: ${e(option.then)}</small></label>`,
       );
@@ -209,7 +221,12 @@ export function rulings(report: DeskReport, feedback: Feedback): { rulings: Ruli
   const unanswered: ReportCard[] = [];
   for (const card of report.items) {
     const answer = deskIds(card).map((id) => feedback.items[id]).find(Boolean);
-    if (!answer) {
+    const deferred =
+      answer !== undefined &&
+      card.choices.length > 0 &&
+      !(typeof answer.t === "string" && answer.t.trim() !== "") &&
+      card.choices.every((choice) => answer[choice.key] === undefined || answer[choice.key] === LATER);
+    if (!answer || deferred) {
       unanswered.push(card);
       continue;
     }
@@ -220,7 +237,7 @@ export function rulings(report: DeskReport, feedback: Feedback): { rulings: Ruli
         lines.push(`${choice.label}: no pick`);
         continue;
       }
-      const option = choice.options.find((candidate) => candidate.v === value);
+      const option = optionsOf(choice).find((candidate) => candidate.v === value);
       lines.push(`${choice.label}: ${option ? option.label : value}${value === choice.suggest ? " (suggested)" : ""}`);
     }
     if (card.rows) {
@@ -339,7 +356,7 @@ button { font: inherit; }
   document.addEventListener('input', save);
   document.getElementById('show').onclick = function(){ var p = document.getElementById('payload'); p.hidden = !p.hidden; this.textContent = p.hidden ? 'show payload' : 'hide payload'; save(); if (!p.hidden) p.scrollIntoView({block:'center'}); };
   document.getElementById('reset').onclick = function(){
-    if (!confirm('Reset every tick and note back to the suggestions?')) return;
+    if (!confirm('Reset every tick back to Later and clear the notes?')) return;
     document.querySelectorAll('.item input').forEach(function(i){ i.checked = defaults[i.id]; });
     document.querySelectorAll('[data-note]').forEach(function(t){ t.value = ''; });
     save();

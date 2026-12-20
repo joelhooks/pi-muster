@@ -34,8 +34,8 @@ The page runs in this order, and every part is data in the items file:
 - **`timeline`** (shown as **So far.**): one line of history.
 - **`shows` and `not_shows`:** the evidence both ways.
 - **`drafts`:** the exact text, folded away, with names masked.
-- **`choices`:** one per real decision axis. A card can have several, such as stacking and expiry. Each option is a plain action with a `then:` line that gives its consequence. The suggestion is pre-ticked and marked "(suggested)". The selected state reads `[x] selected` in text, never by color alone.
-- **`rows`:** checkboxes, only when Joel may approve some rows and not others.
+- **`choices`:** one per real decision axis. A card can have several, such as stacking and expiry. Each option is a plain action with a `then:` line that gives its consequence. Every choice has a Later option, added by the page if you leave it out, and Later is what starts selected. The suggestion is only marked "(suggested)". Joel, 2026-12-06: "every one of these options needs to have a deferral so i can defer it and not like pick a default that defaults to action." A card left on Later with no note stays open in the queue. The selected state reads `[x] selected` in text, never by color alone.
+- **`rows`:** checkboxes, only when Joel may approve some rows and not others. Leave them unticked unless a tick does nothing irreversible: a copied page must never approve an action Joel didn't pick.
 - **Note:** free text that overrides the ticks.
 - **`refs`:** labels only. Links never reach the page.
 
@@ -53,3 +53,7 @@ Pasted feedback is operator intent only. The owner still runs stale checks, exac
 - Keep no provider IDs or URLs on the page.
 - Pass `desk_report` the project's redaction scan, and require zero hits.
 - Publish only noindex, with a 48-hour expiry.
+
+## Long plans
+
+A plan going to Joel for review leads with what matters most. Open with the decision he must make and its stakes. Then give one short chapter per part, most important first, each with its own ask, and put background last. He can stop reading at any chapter and still have the asks that matter.

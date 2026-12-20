@@ -128,7 +128,7 @@ function feedbackPage(html: string) {
 }
 
 describe("desk report page", () => {
-  it("renders every card in group order with the suggestion ticked and all text escaped", () => {
+  it("renders every card in group order with Later pre-selected, the suggestion only labelled, and all text escaped", () => {
     const html = renderReport(decoded, "/* css */");
     expect(html).not.toMatch(/%%[A-Z]+%%/);
     expect(html).toContain("<title>🐀 probe desk</title>");
@@ -137,7 +137,8 @@ describe("desk report page", () => {
     expect(html).toContain(`<p><strong>${reportIcon("doFirst")}Do first:</strong> 01, the pricing rule.</p>`);
     expect(html).toContain(`<h2 id="g-policy">${reportIcon("group")}Policy calls</h2>`);
     expect(html).toContain(`<em>${reportIcon("decision")}decision · p1 + p2 · 1d old</em>`);
-    expect(html).toContain('value="yes" checked> <strong>Stacks</strong> <em>(suggested)</em>');
+    expect(html).toContain('value="yes"> <strong>Stacks</strong> <em>(suggested)</em>');
+    expect(html).toContain('value="later" checked> <strong>Later</strong>');
     expect(html).toContain('value="no"> <strong>Better of the two</strong> <span class="state">');
     expect(html).toContain("<li>Two proposals still say &lt;90 days&gt;.</li>");
     expect(html).toContain("<blockquote><p>Hi [name],</p><p>Thanks &amp; sorry.</p></blockquote>");
@@ -181,12 +182,14 @@ describe("desk report page", () => {
     // against its rendered form controls; SVG never participates in the payload.
     const page = feedbackPage(renderReport(decoded, ""));
     await page.copy();
-    expect(page.copied()).toBe('{"schema":"muster-desk-feedback.v1","page":"probe-desk-2026-09-30-abc","items":{"p1":{"stack":"yes"},"o1":{"void":["a"]},"o2":{"post":"drop"}}}');
+    expect(page.copied()).toBe('{"schema":"muster-desk-feedback.v1","page":"probe-desk-2026-09-30-abc","items":{"p1":{"stack":"later"},"o1":{"void":["a"]},"o2":{"post":"later"}}}');
     expect(page.copyLabel()).toBe("copied ✓");
     page.resetCopyLabel();
     expect(page.copyLabel()).toBe("copy feedback");
-    page.input("p1-stack-yes").checked = false;
+    page.input("p1-stack-later").checked = false;
     page.input("p1-stack-no").checked = true;
+    page.input("o2-post-later").checked = false;
+    page.input("o2-post-drop").checked = true;
     page.input("o1-void-a").checked = false;
     page.input("o1-void-b").checked = true;
     page.note("p1-t").value = "  only for teams over 10  ";
@@ -198,6 +201,17 @@ describe("desk report page", () => {
     expect(redactionHits(renderReport(decoded, ""))).toEqual([]);
     const leaky = Effect.runSync(decodeReport({ ...report, intro: "See https://example.com/x or mail a@b.co" }));
     expect(redactionHits(renderReport(leaky, ""))).toEqual(["https://example.com/x", "a@b.co"]);
+  });
+
+  it("keeps a card left on Later open, and reads Later with a note as a ruling", () => {
+    const result = rulings(decoded, {
+      schema: FEEDBACK_SCHEMA,
+      page: report.slug,
+      items: { p1: { stack: "later" }, o2: { post: "later", t: "ask me after the launch" } },
+    });
+    expect(result.unanswered.map((card) => card.id)).toContain("p1");
+    expect(result.rulings.map((ruling) => ruling.ids[0])).toEqual(["o2"]);
+    expect(rulingText(result.rulings[0]!)).toContain("Later");
   });
 
   it("reads feedback back as rulings in words, note last, rows by label", () => {
