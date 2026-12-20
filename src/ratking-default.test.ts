@@ -308,12 +308,14 @@ describe("Switchboard nudge", { timeout: 30_000 }, () => {
     const post = (title: string) => Effect.runPromise(deskPost(dir, { kind: "decision", title }).pipe(Effect.provide(Layer.succeed(Comms)(comms)), Effect.provide(h.layer)));
     const unregister = registerSwitchboardSession(h.home, "switchboard-session");
     const skipped = await post("no name yet");
-    expect(fake.requests).toEqual([]);
+    // desk_post mirrors a decision to desk-inbox as well; count only the nudge.
+    const nudges = () => fake.requests.filter(request => request.to !== "desk-inbox");
+    expect(nudges()).toEqual([]);
     expect(skipped.notes.join("\n")).toContain("switchboard nudge skipped: no subscribed Switchboard recorded a Rat King name");
     unregister();
     registerSwitchboardSession(h.home, "switchboard-session", "ernestine");
     await post("named");
-    expect(fake.requests.map(request => request.to)).toEqual(["ernestine"]);
+    expect(nudges().map(request => request.to)).toEqual(["ernestine"]);
   });
 });
 
