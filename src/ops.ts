@@ -109,8 +109,9 @@ import { TOKEN_SOURCE, TOKEN_TTL_MS, awaitingProof, deriveTokens, lacksTurnEvide
 import { forkSessionAt } from "./session-tree.ts";
 import { traceProjectTasks, type TaskTrace } from "./task-status.ts";
 import type { LiveCounts } from "./tokens.ts";
-import type { DeployLevel } from "./domain.ts";
-import { PR_DISPOSITION_EVENT, closeSupersededPull, dispositionDetail, prCloseoutPlan, type CloseoutPlan, type PrCloseoutInput } from "./pr-disposition.ts";
+import type { DeployLevel, ScopeLease } from "./domain.ts";
+import { PR_DISPOSITION_EVENT, closeSupersededPull, dispositionDetail, githubRepo, prCloseoutPlan, type CloseoutPlan, type PrCloseoutInput } from "./pr-disposition.ts";
+import { acquireWorkScope, mirrorPrDisposition, releaseWorkScope, workHostConfig } from "./work-host.ts";
 
 const MAX_WORKERS_PER_TAB = 4;
 /**
@@ -4220,6 +4221,30 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
   const id = randomUUID();
   const log = join(env.home, ".local/state/muster/launches", `${id}.log`);
   const modelNotes: string[] = [];
+  let acquiredScopeLease: ScopeLease | undefined;
+  if (workHostConfig() !== null && params.action === "launch") {
+    const preProject = yield* load(dir).pipe(Effect.orElseSucceed(() => null));
+    const preLane = preProject && params.lane ? preProject.lanes.find(candidate => candidate.slug === params.lane) : null;
+    if (preProject && preLane && preLane.state === "open" && preLane.writeScope.length > 0) {
+      const repoDir = preLane.repo ?? preProject.dir;
+      const proc = yield* Proc;
+      const origin = yield* proc.run("git", ["remote", "get-url", "origin"], { cwd: repoDir, timeoutMs: 3_000 }).pipe(
+        Effect.orElseSucceed(() => ({ code: -1, stdout: "", stderr: "" })),
+      );
+      const scopeRepo = (origin.code === 0 ? githubRepo(origin.stdout) : null) ?? preProject.slug;
+      const branch = params.clone ? `worker/${params.name.replace(/_/g, "-")}` : (preLane.base ?? "main");
+      const leaseResult = yield* acquireWorkScope({
+        repo: scopeRepo,
+        branch,
+        claimId: `muster:${preProject.slug}:${params.name}:${id}`,
+        owner: `${preProject.slug}/${params.name}`,
+        paths: preLane.writeScope,
+      });
+      if (leaseResult.kind === "conflict") return yield* input(leaseResult.message);
+      if (leaseResult.kind === "acquired") acquiredScopeLease = leaseResult.lease;
+      if (leaseResult.kind === "unavailable") modelNotes.push(leaseResult.note);
+    }
+  }
   const reserved = yield* mutate(dir, project => Effect.gen(function* () {
     yield* guardSideDesk(project, env.sessionId, "agent_launch");
     if (params.at !== undefined && params.action !== "fork") return yield* input("at is only valid with action fork");
@@ -4290,14 +4315,17 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
       request: parent && !project.agents.includes(parent) && parent.sessionFile ? { ...params, from: parent.sessionFile } : params };
     // Switchboard, 2026-10-28: the reservation carried no ownerName, so a rowless owner's launch receipt had no name to mail.
     const reservedOwnerName = params.action === "restore" && existing ? (existing.ownerName ? { ownerName: existing.ownerName } : {}) : launchOwnerName(env.home, dir, env.sessionId, yield* liveSelfName);
-    const reserved: AgentRow = { ...(existing ? restoreSleepMode(existing) : {}), ...reservedOwnerName, machine, name: params.name, role, ...standing, side: side ? { parent: side.name } : null, lane: lane.slug,
+    const reserved: AgentRow = { ...(existing ? restoreSleepMode(existing) : {}), ...reservedOwnerName, ...(acquiredScopeLease ? { scopeLease: acquiredScopeLease } : {}), machine, name: params.name, role, ...standing, side: side ? { parent: side.name } : null, lane: lane.slug,
       cwd: machine === "local" ? cwd : mapPath(cwd, yield* machineConfig(machine)), clone: existing?.clone ?? null, profile: params.action === "restore" && existing ? existing.profile : profile, sessionId: launchJob.sessionId,
       sessionFile: existing?.sessionFile ?? null, parentSessionFile: parent?.sessionFile ?? null, pane: existing?.pane ?? null,
       owner: params.action === "restore" && existing ? existing.owner : env.sessionId, brief, state, delivery: "none",
       restarts: existing?.restarts ?? 0, restore: existing?.restore ?? null, createdAt: existing?.createdAt ?? iso(env), updatedAt: iso(env) };
     yield* writeLaunchJob(env.home, launchJob);
     return [withRow(project, reserved), reserved] as const;
-  })).pipe(Effect.mapError(error => new InputError({ message: error.message })));
+  })).pipe(
+    Effect.tapError(() => releaseWorkScope(acquiredScopeLease).pipe(Effect.asVoid)),
+    Effect.mapError(error => new InputError({ message: error.message })),
+  );
   // Admission is durable before spawning. Hold the lock until the pid is saved;
   // the child claims that same lock before it reads the reserved job.
   const row = yield* mutate(dir, project => Effect.gen(function* () {
@@ -4333,8 +4361,10 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
     const job = yield* readJob(env.home, id);
     if (job.outcome || latest.sessionId !== job.sessionId || latest.state !== "launching") return [project, null] as const;
     const state = yield* stepAgent(latest.name, latest.state, { type: "LAUNCH_FAILED" });
+    yield* releaseWorkScope(latest.scopeLease ?? acquiredScopeLease).pipe(Effect.asVoid);
     yield* writeLaunchJob(env.home, { ...job, state: yield* stepLaunchJob(id, job.state, { type: "FAIL" }), outcome: "blocked" });
-    return [withRow(project, { ...latest, state, events: [...(latest.events ?? []), { type: "LAUNCH_FAILED", at: iso(env), detail: error.message }], updatedAt: iso(env) }), null] as const;
+    const { scopeLease: _droppedLease, ...withoutLease } = latest;
+    return [withRow(project, { ...withoutLease, state, events: [...(latest.events ?? []), { type: "LAUNCH_FAILED", at: iso(env), detail: error.message }], updatedAt: iso(env) }), null] as const;
   }))), Effect.mapError(error => new InputError({ message: error.message })));
   return { row, job: yield* readJob(env.home, id), jobId: id, log, tab: (yield* load(dir)).lanes.find(lane => lane.slug === row.lane)?.tabId,
     argv: [] as string[], readiness: "not checked (background launch)", proof: null, sessionIdMatched: null,
@@ -4766,8 +4796,29 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       skillNotes.push(...resolved.notes);
       const now = iso(env);
       const liveOwner = yield* liveSelfName;
+      let fgScopeLease: ScopeLease | undefined = jobRow?.scopeLease;
+      if (!jobId && !fgScopeLease && workHostConfig() !== null && params.action === "launch" && lane.writeScope.length > 0) {
+        const repoDir = lane.repo ?? project.dir;
+        const proc = yield* Proc;
+        const origin = yield* proc.run("git", ["remote", "get-url", "origin"], { cwd: repoDir, timeoutMs: 3_000 }).pipe(
+          Effect.orElseSucceed(() => ({ code: -1, stdout: "", stderr: "" })),
+        );
+        const scopeRepo = (origin.code === 0 ? githubRepo(origin.stdout) : null) ?? project.slug;
+        const branch = clone?.branch ?? (params.clone ? `worker/${name.replace(/_/g, "-")}` : (lane.base ?? "main"));
+        const leaseResult = yield* acquireWorkScope({
+          repo: scopeRepo,
+          branch,
+          claimId: `muster:${project.slug}:${name}:${randomUUID()}`,
+          owner: `${project.slug}/${name}`,
+          paths: lane.writeScope,
+        });
+        if (leaseResult.kind === "conflict") return yield* input(leaseResult.message);
+        if (leaseResult.kind === "acquired") fgScopeLease = leaseResult.lease;
+        if (leaseResult.kind === "unavailable") skillNotes.push(leaseResult.note);
+      }
       row = {
         machine: "local",
+        ...(fgScopeLease ? { scopeLease: fgScopeLease } : {}),
         name,
         role,
         ...standing,
@@ -5022,6 +5073,8 @@ const settlePrCloseout = (dir: string, rowName: string, plan: CloseoutPlan, cwd:
       notes.push(`PR #${pull.number} ${plan.disposition}: ${outcome}`);
     }
     events.push({ type: PR_DISPOSITION_EVENT, at: iso(env), detail: dispositionDetail(plan, pull, outcome) });
+    const mirrorNote = yield* mirrorPrDisposition({ plan, pull, actor: rowName, deskName: `${plan.repo}/desk`, outcome });
+    if (mirrorNote) notes.push(mirrorNote);
   }
   yield* mutate(dir, current => Effect.sync(() => {
     const latest = current.agents.find(agent => agent.name === rowName);
@@ -5349,7 +5402,16 @@ export const agentClose = (dir: string, params: AgentCloseInput) => Effect.gen(f
     const nameNote = standingRole(result.row) ? keepStandingName(project, result.row) : yield* retireOrMark(dir, project, result.row);
     const released = row?.machine === "local" && row.sleep ? yield* deskWake("release", wakeName(project, row), row.cwd) : null;
     const releaseNote = released && !released.ok ? `⚠ desk wake release failed: ${released.error ?? "unknown"}; the alarm drops it at expiry` : null;
-    const notes = [uncertifiedClone(result.row), nameNote, yield* dropReaderHeartbeat(project, result.row), releaseNote].filter((note): note is string => !!note);
+    const scopeReleaseNote = result.row.scopeLease ? yield* releaseWorkScope(result.row.scopeLease) : null;
+    if (result.row.scopeLease) {
+      yield* mutate(dir, current => Effect.sync(() => {
+        const latest = current.agents.find(agent => agent.name === result.row.name);
+        if (!latest?.scopeLease) return [current, undefined] as const;
+        const { scopeLease: _cleared, ...rest } = latest;
+        return [withRow(current, rest), undefined] as const;
+      })).pipe(Effect.ignore);
+    }
+    const notes = [uncertifiedClone(result.row), nameNote, yield* dropReaderHeartbeat(project, result.row), releaseNote, scopeReleaseNote].filter((note): note is string => !!note);
     return notes.length ? { ...result, notes: [...result.notes, ...notes] } : result;
   })));
   return yield* row?.machine === "local" && row.sleep ? withMachineLaunchLock(restartLockName(project.slug, row.name), close) : close;

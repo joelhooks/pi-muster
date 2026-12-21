@@ -354,9 +354,19 @@ const RetainedLaunchFile = Schema.Struct({
 export type RetainedLaunchFile = typeof RetainedLaunchFile.Type;
 export const decodeRetainedLaunchFiles = Schema.decodeUnknownSync(Schema.Array(RetainedLaunchFile));
 
+export const ScopeLease = Schema.Struct({
+  repo: Schema.String,
+  claimId: Schema.String,
+  epoch: Schema.Number,
+  owner: Schema.String,
+  paths: Schema.Array(Schema.String),
+});
+export type ScopeLease = typeof ScopeLease.Type;
+
 export const AgentRow = Schema.Struct({
   machine: Schema.String.pipe(Schema.withDecodingDefaultKey(Effect.succeed("local"))),
   intercomAddress: Schema.optionalKey(Schema.String),
+  scopeLease: Schema.optionalKey(ScopeLease),
   events: Schema.optionalKey(Schema.Array(Schema.Struct({ type: Schema.String, at: Iso, detail: Schema.String }))),
   name: AgentName,
   role: Role,
