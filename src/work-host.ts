@@ -57,6 +57,13 @@ type RpcExitResult =
 
 const extractFailure = (cause: unknown): { tag: string; error: unknown } | null => {
   if (!cause || typeof cause !== "object") return null;
+  if (Array.isArray(cause)) {
+    for (const reason of cause) {
+      const found = extractFailure(reason);
+      if (found) return found;
+    }
+    return null;
+  }
   const record = cause as Record<string, unknown>;
   if (Array.isArray(record.reasons)) {
     for (const reason of record.reasons) {
