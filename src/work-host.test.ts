@@ -238,10 +238,20 @@ describe("work-host client", () => {
     }
   });
 
-  it("parses Defect RPC frames cleanly", () => {
+  it("parses Defect RPC frames and Effect 4 array causes cleanly", () => {
     const parsed = parseWorkRpcExit(`${JSON.stringify({ _tag: "Defect", defect: "boom" })}\n`);
     expect(parsed.ok).toBe(false);
     if (!parsed.ok) expect(parsed.tag).toBe("Defect");
+
+    const arrayCause = parseWorkRpcExit(
+      `${JSON.stringify({
+        _tag: "Exit",
+        requestId: "arr-1",
+        exit: { _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "ScopeConflict", holders: [] } }] },
+      })}\n`,
+    );
+    expect(arrayCause.ok).toBe(false);
+    if (!arrayCause.ok) expect(arrayCause.tag).toBe("ScopeConflict");
   });
 
   it("enforces ScopeLock on agentLaunchForeground, refuses ScopeConflict, and releases on agentClose", async () => {
