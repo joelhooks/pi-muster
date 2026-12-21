@@ -1129,13 +1129,19 @@ const remoteClose = (dir: string, project: Project, row: AgentRow, params: Agent
   return { row: (yield* load(dir)).agents.find(agent => agent.name === row.name)!, restore: closed.restore ?? { cwd: row.cwd, argv: [], env: {} }, cloneError: retirement.cloneError, notes: [...notes, ...retirement.notes, ...(retirement.cloneError ? [retirement.cloneError] : [])] };
 });
 
+/** A reported commit must exist in the reporting checkout; a bare rev-parse failure names neither the commit nor the way out (fleet #329). */
+const reportCommit = (cwd: string, commit: string) =>
+  git(cwd, "rev-parse", "--verify", `${commit}^{commit}`).pipe(
+    Effect.map(found => found.trim()),
+    Effect.catch(() => input(`packet_report could not find commit ${commit} in ${cwd}. Report from the checkout that holds it: commit the work in your own lane clone, or fetch it there first (git -C ${cwd} fetch <other checkout> ${commit}), then call packet_report again.`)));
+
 const remoteReport = (params: PacketReportInput) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const comms = yield* Comms;
   const row = yield* decodeJsonWith(decodeAgentRow, process.env.MUSTER_REMOTE_ROW ?? "null");
   if (row.machine !== process.env.MUSTER_MACHINE || row.name !== params.agent || row.cwd !== params.cwd) return yield* input("remote report identity differs from the launch row");
   const artifact = params.artifact ? yield* requireAbsolute("artifact", params.artifact) : null;
-  const id = params.commit ? (yield* git(params.cwd, "rev-parse", "--verify", `${params.commit}^{commit}`)).trim() : yield* decodeWith(() => sha256File(artifact!), null);
+  const id = params.commit ? yield* reportCommit(params.cwd, params.commit) : yield* decodeWith(() => sha256File(artifact!), null);
   const root = yield* decodeWith(() => join(sidecarRoots(params.cwd)[0]!, "packets", id), null);
   const report = join(root, "report.svx");
   const packet: Packet = { id, kind: params.commit ? "commit" : "artifact", artifact, lane: row.lane, agent: row.name, report, checks: [...params.checks], state: "reported", verification: null, landedAs: null, gate: null, supersedes: null, reportedAt: iso(env), updatedAt: iso(env) };
@@ -5558,7 +5564,7 @@ export const packetReport = (params: PacketReportInput) =>
     let id: string;
     let artifact: string | null = null;
     if (params.commit) {
-      id = (yield* git(params.cwd, "rev-parse", "--verify", `${params.commit}^{commit}`)).trim();
+      id = yield* reportCommit(params.cwd, params.commit);
     } else {
       artifact = yield* requireAbsolute("artifact", params.artifact as string);
       if (!existsSync(artifact)) return yield* input(`artifact ${artifact} does not exist`);
