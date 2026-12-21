@@ -606,7 +606,7 @@ describe("restart by fork", () => {
   it("switches the model and thinking at the fork when restart names them, and keeps them on the row", async () => {
     const s = await setup();
     const old = s.launch.row;
-    appendFileSync(old.sessionFile!, "\n" + JSON.stringify({ type: "model_change", provider: "claude-bridge", modelId: "claude-opus-5-5" }) + "\n");
+    appendFileSync(old.sessionFile!, "\n" + JSON.stringify({ type: "model_change", provider: "claude-bridge", modelId: "claude-opus-5-6" }) + "\n");
     const result = await s.run(agentLaunch(s.dir, { action: "restart", name: old.name, model: "openai-codex/gpt-6.1-sol", thinking: "medium" }));
     expect(result.argv).toContain("openai-codex/gpt-6.1-sol:medium");
     expect(result.row.profile).toMatchObject({ model: "openai-codex/gpt-6.1-sol", thinking: "medium" });
@@ -668,7 +668,7 @@ describe("restart by fork", () => {
     await expect(s.run(agentLaunch(s.dir, { action: "adopt", name: "desk", pane, session: "01a0fd6c-0000-7000-8000-000000000000", role: "desk", lane: old.lane, reason: "r" }))).rejects.toThrow("is not a Pi whose live session");
     expect((await s.run(load(s.dir))).agents).toEqual([]);
     const adopted = await s.run(agentLaunch(s.dir, { action: "adopt", name: "desk", pane, session: foreign, role: "desk", lane: old.lane, reason: "Switchboard: move it off GPT" }));
-    expect(adopted.row).toMatchObject({ name: "desk", role: "desk", state: "running", sessionId: foreign, sessionFile: file, owner: s.h.sessionId, profile: { model: "claude-bridge/claude-opus-5-5" } });
+    expect(adopted.row).toMatchObject({ name: "desk", role: "desk", state: "running", sessionId: foreign, sessionFile: file, owner: s.h.sessionId, profile: { model: "claude-bridge/claude-opus-5-6" } });
     expect(adopted.row.events?.[0]?.detail).toContain("Switchboard: move it off GPT");
     await expect(s.run(agentLaunch(s.dir, { action: "adopt", name: "desk2", pane, session: foreign, role: "desk", lane: old.lane, reason: "r" }))).rejects.toThrow("already row desk's");
     const result = await s.run(agentLaunch(s.dir, { action: "restart", name: "desk" }));

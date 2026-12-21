@@ -14,7 +14,7 @@ it("resolves roster aliases before selecting alternate settings and thinking suf
   } } });
   expect(roleDefaults(roster, { roles: { boss: { model: "sol" } } }, "boss")).toMatchObject({ model: "openai-codex/gpt-6.1-sol", thinking: "low", compactAt: 9000 });
   expect(roleDefaults(roster, undefined, "boss", "audit:high")).toMatchObject({ model: "openai-codex/gpt-6.1-sol", thinking: "high", compactAt: 9000 });
-  expect(resolveModel("opus:max")).toEqual({ model: "claude-bridge/claude-opus-5-5", thinking: "max" });
+  expect(resolveModel("opus:max")).toEqual({ model: "claude-bridge/claude-opus-5-6", thinking: "max" });
 });
 it("refuses a roster alias targeting sonnet", () => {
   const roster = decodeRoster({ version: 1, aliases: { sneaky: "claude-bridge/claude-sonnet-5" }, roles: {} });
@@ -25,8 +25,8 @@ it("refuses Fable by alias or roster alias, and keeps the built-in fable alias g
   const roster = decodeRoster({ version: 1, aliases: { fable: "claude-bridge/claude-fable-5-1", judge: "claude-bridge/claude-fable-5-1", fable52: "claude-bridge/claude-fable-5-2" }, roles: {} });
   for (const choice of ["fable", "judge", "fable52", "fable52:high", "claude-fable-5-2"]) expect(() => resolveModel(choice, roster, "front-desk")).toThrow(/Fable needs its full route: .* is refused\. .*Next: model: "claude-bridge\/claude-fable-5-2"/);
   expect(() => resolveModel("fable")).toThrow("Fable needs its full route");
-  expect(roleDefaults(undefined, undefined, "judge").model).toBe("claude-bridge/claude-opus-5-5");
-  expect(roleDefaults(undefined, undefined, "desk").model).toBe("claude-bridge/claude-opus-5-5");
+  expect(roleDefaults(undefined, undefined, "judge").model).toBe("claude-bridge/claude-opus-5-6");
+  expect(roleDefaults(undefined, undefined, "desk").model).toBe("claude-bridge/claude-opus-5-6");
 });
 it("accepts an exact Fable route named in a launch or role policy, with its thinking suffix", () => {
   expect(resolveModel("claude-bridge/claude-fable-5-2", undefined, "drovr", "desk")).toEqual({ model: "claude-bridge/claude-fable-5-2" });
@@ -34,9 +34,9 @@ it("accepts an exact Fable route named in a launch or role policy, with its thin
   expect(resolveModel("claude-bridge/claude-fable-5-2:medium", undefined, undefined, "worker")).toEqual({ model: "claude-bridge/claude-fable-5-2", thinking: "medium" });
 });
 it("never offers Fable as a substitute or fallback route", () => {
-  const runnable = ["claude-bridge/claude-fable-5-2", "claude-bridge/claude-opus-5-5"];
+  const runnable = ["claude-bridge/claude-fable-5-2", "claude-bridge/claude-opus-5-6"];
   expect(workingRoutes("claude-bridge/claude-fable-5-2", runnable)).toEqual([]);
-  expect(workingRoutes("claude-bridge/claude-opus-5-5", runnable)).toEqual(["claude-bridge/claude-opus-5-5"]);
+  expect(workingRoutes("claude-bridge/claude-opus-5-6", runnable)).toEqual(["claude-bridge/claude-opus-5-6"]);
 });
 it("scopes the Sonnet exception to front-desk and its exact route", () => {
   expect(resolveModel("claude-bridge/claude-sonnet-5-5:medium", undefined, "front-desk")).toEqual({ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" });
@@ -58,8 +58,8 @@ it("allows Sonnet 5.5 for the worker role on its exact route only, and only as a
   expect(roleDefaults(roster, undefined, "worker").model).toBe("openai-codex/gpt-6.1-sol");
 });
 it("suggests exact and prefix routes, preferring the Claude bridge and limiting to three", () => {
-  expect(workingRoutes("anthropic/claude-opus-5", ["other/claude-opus-5", "claude-bridge/claude-opus-5", "claude-bridge/claude-opus-5-5", "another/claude-opus-5", "other/unrelated"])).toEqual([
-    "claude-bridge/claude-opus-5", "claude-bridge/claude-opus-5-5", "another/claude-opus-5",
+  expect(workingRoutes("anthropic/claude-opus-5", ["other/claude-opus-5", "claude-bridge/claude-opus-5", "claude-bridge/claude-opus-5-6", "another/claude-opus-5", "other/unrelated"])).toEqual([
+    "claude-bridge/claude-opus-5", "claude-bridge/claude-opus-5-6", "another/claude-opus-5",
   ]);
 });
 it.each(["No API key found for anthropic.", "HTTP 401", "Unauthorized", "invalid api key", "authentication failed", "Model xyz not found", "Unknown model", "No models available"])("classifies Pi's Error: %s as a model error", (message) => {
@@ -73,7 +73,7 @@ it.each(["authentication middleware returns 401", "Unauthorized requests are rej
   expect(modelOutputIssue(line)).toBeNull();
 });
 it("ignores an old Pi error followed by newer normal output above the editor", () => {
-  expect(modelOutputIssue("Error: No API key found for anthropic.\n\nTests passed\n───────────────\n\n───────────────\n~/repo\n↑0 ↓0 claude-opus-5-5 • high")).toBeNull();
+  expect(modelOutputIssue("Error: No API key found for anthropic.\n\nTests passed\n───────────────\n\n───────────────\n~/repo\n↑0 ↓0 claude-opus-5-6 • high")).toBeNull();
 });
 it("ignores an old auth error when the newest Pi output is a rate-limit warning", () => {
   expect(modelOutputIssue("Error: No API key found for anthropic.\nError: rate limit exceeded")).toEqual({ severity: "warning", line: "Error: rate limit exceeded" });
@@ -82,7 +82,7 @@ it("ignores model error text typed into the editor and printed in the footer", (
   expect(modelOutputIssue("Healthy assistant output\n───────────────\nError: No API key found for anthropic.\n───────────────\nauthentication project\nError: Unknown model")).toBeNull();
 });
 it.each(["───────────────", "─── ↑ 2 more ───"])("retains the current Pi error above editor border %s", (top) => {
-  expect(modelOutputIssue(`Older output\n\u001b[31m Error: No API key found for anthropic.\u001b[0m\n\n${top}\n\n───────────────\n~/repo\n↑0 ↓0 claude-opus-5-5 • high`)).toEqual({ severity: "error", line: "Error: No API key found for anthropic." });
+  expect(modelOutputIssue(`Older output\n\u001b[31m Error: No API key found for anthropic.\u001b[0m\n\n${top}\n\n───────────────\n~/repo\n↑0 ↓0 claude-opus-5-6 • high`)).toEqual({ severity: "error", line: "Error: No API key found for anthropic." });
 });
 it("ignores clipped editor output when only its bottom border is visible", () => {
   expect(modelOutputIssue("Error: No API key found for anthropic.\n───────────────\n~/repo")).toBeNull();

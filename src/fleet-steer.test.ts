@@ -8,7 +8,7 @@ import { harness, makeRepo, runWith } from "./test-support.ts";
 import { agentLaunchForeground, laneOpen, projectOpen, projectUpdate } from "./ops.ts";
 
 const sol = "openai-codex/gpt-6.1-sol";
-const opus = "claude-bridge/claude-opus-5-5";
+const opus = "claude-bridge/claude-opus-5-6";
 const fresh = { at: "2026-09-29T05:00:00Z", validUntil: "2026-09-29T07:00:00Z", workerDefault: "opus" };
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 

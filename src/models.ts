@@ -5,7 +5,7 @@ import { InputError } from "./errors.ts";
 import { Proc } from "./runtime.ts";
 
 export const DEFAULT_ALIASES: Readonly<Record<string, string>> = {
-  opus: "claude-bridge/claude-opus-5-5",
+  opus: "claude-bridge/claude-opus-5-6",
   sol: "openai-codex/gpt-6.1-sol",
 };
 export const modelAliases = (roster?: Roster): Readonly<Record<string, string>> => ({ ...DEFAULT_ALIASES, ...roster?.aliases });
@@ -13,10 +13,12 @@ export const modelAliases = (roster?: Roster): Readonly<Record<string, string>> 
 /** Joel's named exceptions to a fleet-wide refusal: one project, one exact route, his words. */
 export const MODEL_EXCEPTIONS: ReadonlyArray<{ project: string; model: string; ruling: string; date: string }> = [
   { project: "front-desk", model: "claude-bridge/claude-sonnet-5-5", ruling: "front desk needs to be opus 5 5 and sonnet 5 5", date: "2026-10-04" },
+  { project: "front-desk", model: "claude-bridge/claude-sonnet-5-6", ruling: "fleet upgrade asap (5.5 to 5.6)", date: "2026-12-21" },
 ];
 /** Joel's exceptions for one role in any project: opt-in routes, never defaults. */
 export const ROLE_MODEL_EXCEPTIONS: ReadonlyArray<{ role: Role; model: string; ruling: string; date: string }> = [
   { role: "worker", model: "claude-bridge/claude-sonnet-5-5", ruling: "we can offer exploratry use of sonnet 55 for workers", date: "2026-10-05" },
+  { role: "worker", model: "claude-bridge/claude-sonnet-5-6", ruling: "fleet upgrade asap (5.5 to 5.6)", date: "2026-12-21" },
 ];
 const allowed = (model: string, project?: string, role?: Role) =>
   MODEL_EXCEPTIONS.some((e) => e.project === project && e.model === model) || ROLE_MODEL_EXCEPTIONS.some((e) => e.role === role && e.model === model);

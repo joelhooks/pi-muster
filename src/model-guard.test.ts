@@ -10,7 +10,7 @@ import { stepAgent } from "./machines.ts";
 import { failWith, harness, makeRepo, runWith } from "./test-support.ts";
 
 const table = `provider       model                     context  max-out  thinking  images
-claude-bridge  claude-opus-5-5           1M       128K     yes       yes
+claude-bridge  claude-opus-5-6           1M       128K     yes       yes
 claude-bridge  claude-fable-5-1          1M       128K     yes       yes
 claude-bridge  claude-sonnet-5-5         1M       128K     yes       yes
 openai-codex   gpt-6.1-sol               400K     128K     yes       yes
@@ -34,15 +34,15 @@ async function setup(slug = "probe") {
 it("refuses an unauthenticated route before pane or catalog allocation", async () => {
   const { h, dir, launch } = await setup();
   const panes = [...h.herdr.panes.keys()];
-  const error = await failWith(h, launch("anthropic/claude-opus-5-5"));
-  expect(error.message).toContain("use claude-bridge/claude-opus-5-5");
+  const error = await failWith(h, launch("anthropic/claude-opus-5-6"));
+  expect(error.message).toContain("use claude-bridge/claude-opus-5-6");
   expect([...h.herdr.panes.keys()]).toEqual(panes);
   expect((await runWith(h, load(dir))).agents).toEqual([]);
 });
-it.each([ ["opus", "claude-bridge/claude-opus-5-5"], ["sol", "openai-codex/gpt-6.1-sol"] ])("resolves %s in launch and policy", async (alias, model) => {
+it.each([ ["opus", "claude-bridge/claude-opus-5-6"], ["sol", "openai-codex/gpt-6.1-sol"] ])("resolves %s in launch and policy", async (alias, model) => {
   const { h, dir, launch } = await setup();
   const update = await runWith(h, projectUpdate(dir, { policy: { roles: { worker: { model: alias } } } }));
-  expect(update.policy).toHaveProperty("aliases.opus", "claude-bridge/claude-opus-5-5");
+  expect(update.policy).toHaveProperty("aliases.opus", "claude-bridge/claude-opus-5-6");
   const result = await runWith(h, launch());
   expect(result.row.profile.model).toBe(model);
   expect(result.proof?.state).toBe("proven");
@@ -105,8 +105,8 @@ it.each(["fork", "restore"] as const)("refuses an unauthenticated %s before crea
   if (action === "restore") await runWith(h, agentClose(dir, { name: "worker" }));
   const before = await runWith(h, load(dir));
   const panes = [...h.herdr.panes.keys()];
-  const error = await failWith(h, agentLaunch(dir, { action, name: action === "fork" ? "forked" : "worker", from: "worker", model: "anthropic/claude-opus-5-5", prompt: "start" }));
-  expect(error.message).toContain("use claude-bridge/claude-opus-5-5");
+  const error = await failWith(h, agentLaunch(dir, { action, name: action === "fork" ? "forked" : "worker", from: "worker", model: "anthropic/claude-opus-5-6", prompt: "start" }));
+  expect(error.message).toContain("use claude-bridge/claude-opus-5-6");
   expect([...h.herdr.panes.keys()]).toEqual(panes);
   expect(await runWith(h, load(dir))).toEqual(before);
 });

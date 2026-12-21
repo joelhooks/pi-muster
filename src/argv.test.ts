@@ -58,7 +58,7 @@ describe("buildArgv", () => {
   });
 
   it("keeps roles distinct: owners keep skills, workers trim the prefix", () => {
-    expect(profileFor("hawk", { label: "🦅 hawk" })).toMatchObject({ model: "claude-bridge/claude-opus-5-5", thinking: "high", noSkills: false, compactAt: 400000 });
+    expect(profileFor("hawk", { label: "🦅 hawk" })).toMatchObject({ model: "claude-bridge/claude-opus-5-6", thinking: "high", noSkills: false, compactAt: 400000 });
     expect(profileFor("worker", { label: "w" }).noSkills).toBe(true);
     expect(profileFor("judge", { label: "j", compactAt: null, thinking: null }).compactAt).toBeNull();
   });
@@ -114,13 +114,13 @@ describe("helpers", () => {
 // Rule hunt, 2026-10-17: the 400k Claude cap was a silent clamp. It is an alarm in the receipt now; the request stands.
 it("passes --compact-at as requested and names a Claude row above 400k as an alarm", () => {
   const at = (model: string, compactAt: number | null) => { const argv = buildArgv({ kind: "launch", sessionId: "s", sessionFile: null, parentSessionFile: null, musterExtension: "/muster", profile: { ...profileFor("desk", { label: "d" }), model, compactAt } }); return argv[argv.indexOf("--compact-at") + 1]; };
-  expect(at("claude-bridge/claude-opus-5-5", 450_000)).toBe("450000");
-  expect(compactAlarm("claude-bridge/claude-opus-5-5", 450_000)).toContain("⚠ compact-at 450000 is above 400000");
-  expect(compactAlarm("claude-bridge/claude-opus-5-5", 400_000)).toBeNull();
-  expect(compactAlarm("claude-bridge/claude-opus-5-5", null)).toBeNull();
+  expect(at("claude-bridge/claude-opus-5-6", 450_000)).toBe("450000");
+  expect(compactAlarm("claude-bridge/claude-opus-5-6", 450_000)).toContain("⚠ compact-at 450000 is above 400000");
+  expect(compactAlarm("claude-bridge/claude-opus-5-6", 400_000)).toBeNull();
+  expect(compactAlarm("claude-bridge/claude-opus-5-6", null)).toBeNull();
   expect(compactAlarm("openai-codex/gpt-6.1-sol", 450_000)).toBeNull();
-  expect(at("claude-bridge/claude-opus-5-5", 300_000)).toBe("300000");
-  expect(at("claude-bridge/claude-opus-5-5", null)).toBe("off");
+  expect(at("claude-bridge/claude-opus-5-6", 300_000)).toBe("300000");
+  expect(at("claude-bridge/claude-opus-5-6", null)).toBe("off");
   expect(at("openai-codex/gpt-6.1-sol", 450_000)).toBe("450000");
 });
 

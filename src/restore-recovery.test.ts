@@ -23,7 +23,7 @@ beforeEach(() => {
   vi.stubEnv("MUSTER_FLEET_COMPUTE", "off");
   const run = liveProc.run;
   vi.spyOn(liveProc, "run").mockImplementation((command, args, options) => command === "pi"
-    ? Effect.succeed({ code: 0, stdout: "provider model context max-out thinking images\nopenai-codex gpt-6.1-sol 272K 128K yes yes\nclaude-bridge claude-opus-5-5 1M 128K yes yes\n", stderr: "" })
+    ? Effect.succeed({ code: 0, stdout: "provider model context max-out thinking images\nopenai-codex gpt-6.1-sol 272K 128K yes yes\nclaude-bridge claude-opus-5-6 1M 128K yes yes\n", stderr: "" })
     : run(command, args, options));
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
