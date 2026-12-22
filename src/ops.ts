@@ -670,7 +670,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
       row = yield* patchRow(dir, name, row.state, [{ type: "STARTED" }], { sessionId: actual, sessionFile: wait.sessionFile, restore, ...(followsSession ? { owner: actual } : {}) });
       yield* paneRename(binding.paneId, label);
       const prompt = message.expected;
-      const proof = prompt ? yield* proveStartedPrompt(wait.sessionFile, prompt, inheritedEntries, "repairPrompt" in message ? message.repairPrompt : undefined) : null;
+      const proof = prompt ? yield* proveStartedPrompt(wait.sessionFile, prompt, inheritedEntries, "repairPrompt" in message ? message.repairPrompt : undefined, false, false, wake ? undefined : paneWorking(binding.paneId)) : null;
       if (proof) row = yield* patchRow(dir, name, row.state, [], { delivery: proof.state === "proven" ? "proven" : "unproven", ...(proof.state === "unproven" ? { events: [...(row.events ?? []), { type: "FIRST_TURN", at: iso(env), detail: proof.detail }] } : {}) });
       const clamp = proof ? yield* thinkingClamp(wait.sessionFile, launchProfile.thinking, true) : null;
       if (clamp) cloneNotes.push(`machine ${nameOfMachine}: ${clamp}`);
@@ -5007,7 +5007,8 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     const text = message.expected;
     let proof: Proof | null = null;
     if (text && !launched.pending) {
-      proof = yield* proveStartedPrompt(launched.sessionFile!, text, inheritedEntries, "repairPrompt" in message ? message.repairPrompt : undefined);
+      // #351: a long brief is still on its first reply at 90 s. A wake holds the wake lock, so it keeps the short limit.
+      proof = yield* proveStartedPrompt(launched.sessionFile!, text, inheritedEntries, "repairPrompt" in message ? message.repairPrompt : undefined, false, false, wake ? undefined : paneWorking(launched.binding.paneId));
       if (proof.state === "unproven") skillNotes.push(`delivery: unproven: ${proof.detail}. Read the pane before this single repair call; do not resend if already working: ${JSON.stringify({ tool: "herdr_agent", args: { action: "prompt", target: launched.binding.paneId, prompt: proof.repairPrompt ?? text } })}`);
       running = yield* patchRow(dir, row.name, "running", [], { delivery: proof.state === "proven" ? "proven" : "unproven", ...(proof.state === "unproven" ? { events: [...(running.events ?? []), { type: "FIRST_TURN", at: iso(env), detail: proof.detail }] } : {}) });
     }

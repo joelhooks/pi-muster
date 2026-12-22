@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { Effect } from "effect";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -25,6 +25,7 @@ describe("launch first-turn proof", () => {
   ] as const)("does not prove %s", async (mode, detail) => {
     const { h, launch } = await setup();
     h.herdr.firstTurn = mode;
+    h.herdr.promptWorking = false; // Herdr reports the pane idle, so 90 s is the limit.
     const result = await launch();
     expect(result.row.delivery).toBe("unproven");
     expect(result.proof).toMatchObject({ state: "unproven", detail: expect.stringContaining(detail) });
@@ -32,6 +33,28 @@ describe("launch first-turn proof", () => {
     expect("repair" in result && result.repair).toMatchObject({ tool: "herdr_agent", args: { action: "prompt" } });
     expect(h.herdr.typedPrompts).toHaveLength(0);
     expect(h.herdr.initialPrompts).toHaveLength(1);
+  });
+
+  // Fleet #351: a judge on a long brief was still on its first reply at 90 s, and the launch mail told its owner to repair it.
+  it("waits past 90 s for a first reply while the new pane is working", async () => {
+    const { h, launch } = await setup();
+    h.herdr.firstTurn = "missing";
+    h.herdr.promptWorking = true;
+    let prompted: number | null = null;
+    let replied = false;
+    h.sleep = ms => {
+      h.now = new Date(h.now.getTime() + Math.max(ms, 20_000));
+      if (!h.herdr.initialPrompts.length || replied) return;
+      prompted ??= h.now.getTime();
+      const file = [...h.herdr.panes.values()].map(pane => pane.agent_session?.value).find(value => value?.endsWith(".jsonl"));
+      if (!file || h.now.getTime() - prompted < 200_000) return;
+      replied = true;
+      appendFileSync(file, `${JSON.stringify({ type: "message", message: { role: "assistant", content: [], stopReason: "stop" } })}\n`);
+    };
+    const result = await launch();
+    expect(replied).toBe(true);
+    expect(result.row.delivery).toBe("proven");
+    expect(result.notes.join("\n")).not.toContain("delivery: unproven");
   });
 
   it("proves a clean first turn and includes the binary receipt", async () => {

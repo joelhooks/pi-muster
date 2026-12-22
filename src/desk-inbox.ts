@@ -275,6 +275,8 @@ const mirrorSend = (comms: MirrorTransport, record: DeskRecordItem | DeskRecordA
 function mirrorLine(what: string, result: Pick<MirrorResult, "state" | "attempt">): string | null {
   if (result.state === "sent") return null;
   if (result.state === "uncertain") return `⚠ desk-inbox mirror uncertain for ${what} (${result.attempt.reason}): it may have been delivered; reconcile before resending. The local queue holds it.`;
+  // #352: no such mailbox means the queue service isn't running, which the poster can't fix.
+  if (result.attempt.reason === "unknown name") return `desk-inbox mirror not sent for ${what} (unknown name): the desk-inbox service isn't up yet. The local queue holds it; nothing to do.`;
   return `⚠ desk-inbox mirror not sent for ${what} (${result.attempt.reason}). The local queue holds it; an explicit sync can resend it.`;
 }
 const recordLine = (what: string) => `⚠ desk-inbox mirror attempt for ${what} not recorded; the local queue holds it.`;

@@ -99,7 +99,9 @@ describe("desk_post mirrors to desk-inbox", () => {
     expect(readDesk(queuePath("probe", h.home)).map(item => item.id)).toEqual([posted.record.id]);
     const warnings = posted.notes.filter(note => note.includes("desk-inbox"));
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toBe(state === "unsent"
+    expect(warnings[0]).toBe(reason === "unknown name"
+      ? `desk-inbox mirror not sent for probe#${posted.record.id} (unknown name): the desk-inbox service isn't up yet. The local queue holds it; nothing to do.`
+      : state === "unsent"
       ? `⚠ desk-inbox mirror not sent for probe#${posted.record.id} (${reason}). The local queue holds it; an explicit sync can resend it.`
       : `⚠ desk-inbox mirror uncertain for probe#${posted.record.id} (${reason}): it may have been delivered; reconcile before resending. The local queue holds it.`);
     const entry = readDeskMirror(deskMirrorPath(queuePath("probe", h.home))).items[posted.record.id];
