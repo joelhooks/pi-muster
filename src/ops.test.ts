@@ -36,6 +36,7 @@ import { watchEntries } from "./desk-local.ts";
 import { ProcError } from "./errors.ts";
 import { parsePorcelainZ } from "./packet.ts";
 import { PI_PROCESS_SCRIPT } from "./pane-crash.ts";
+import { SCRATCH_NOTE_FILE } from "./scratch.ts";
 import { load, mutate, projectPath } from "./store.ts";
 import { failWith, forkHarness, harness, makeRepo, populateHarness, runWith, sh } from "./test-support.ts";
 import type { Harness } from "./test-support.ts";
@@ -2332,7 +2333,7 @@ describe("worker skill launch", () => {
       action: "launch", name: "w", role: "worker", lane: "probe", label: "worker", cwd: dir, skills: ["operator"],
     }));
     const real = realpathSync(skill);
-    expect(result.argv.filter((arg, index) => result.argv[index - 1] === "--append-system-prompt")).toEqual([real]);
+    expect(result.argv.filter((arg, index) => result.argv[index - 1] === "--append-system-prompt")).toEqual([real, SCRATCH_NOTE_FILE]);
     expect(result.argv.filter((arg, index) => result.argv[index - 1] === "--skill")).toContain(real);
     expect(result.row.profile.appendSystemPrompt).toEqual([real]);
   });

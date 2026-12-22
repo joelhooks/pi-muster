@@ -94,7 +94,7 @@ for (const remote of [false, true]) describe(remote ? "SSH preservation" : "loca
     const result = await f.close();
     expect(result.cloneError).toBeNull();
     expect(existsSync(f.row.cwd)).toBe(false);
-    const detail = result.row.events?.at(-1)?.detail ?? "";
+    const detail = result.row.events?.filter(event => event.type.startsWith("CLONE_")).at(-1)?.detail ?? "";
     const rescueDir = /transcripts rescued: ([^;]+);/.exec(detail)?.[1];
     expect(rescueDir).toBeTruthy();
     expect(rescueDir).toContain(join(f.h.home, ...(remote ? ["remote"] : []), ".local/state/transcript-rescue/preserve-worker-"));
@@ -112,7 +112,7 @@ for (const remote of [false, true]) describe(remote ? "SSH preservation" : "loca
     const result = await f.close(true);
     expect(result.cloneError).toContain(kind === "copy" ? "injected transcript copy failure" : kind === "changed" ? "transcripts changed during preservation" : "transcript rescue mismatch");
     expect(existsSync(join(f.row.cwd, path))).toBe(true);
-    expect(result.row.events?.at(-1)?.type).toBe("CLONE_KEPT");
+    expect(result.row.events?.filter(event => event.type.startsWith("CLONE_")).at(-1)?.type).toBe("CLONE_KEPT");
   });
 
   it("keeps a clone with a transcript symlink instead of trusting or following it", async () => {
@@ -173,7 +173,7 @@ for (const remote of [false, true]) describe(remote ? "SSH preservation" : "loca
     const result = await f.close(true);
     expect(result.cloneError).toContain(kind === "fetch" ? "injected rescue fetch failure" : kind === "readback" ? "rescue verification failed" : "clone changed during preservation");
     expect(existsSync(f.row.cwd)).toBe(true);
-    expect(result.row.events?.at(-1)?.type).toBe("CLONE_KEPT");
+    expect(result.row.events?.filter(event => event.type.startsWith("CLONE_")).at(-1)?.type).toBe("CLONE_KEPT");
   });
 
   it("refuses a conflicting immutable rescue ref without changing it", async () => {

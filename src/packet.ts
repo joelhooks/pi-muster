@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { Effect } from "effect";
 import { NAME_SHIM } from "./argv.ts";
+import { isTranscriptPath } from "./transcript-path.ts";
 
 import type { AgentRow, CheckOutcome, Lane, Packet, Project } from "./domain.ts";
 import { Proc, git, type ProcShape } from "./runtime.ts";
@@ -28,14 +29,7 @@ export function parsePorcelainZ(output: string): string[] {
 export const isGenerated = (path: string, generated: readonly string[]) =>
   generated.some((prefix) => (prefix.endsWith("/") ? path.startsWith(prefix) : path === prefix || path.startsWith(`${prefix}/`)));
 
-/** Shared by the owner and the filesystem scan executed on the clone's machine. */
-export function isTranscriptPath(path: string): boolean {
-  const normalized = path.replaceAll("\\", "/").replace(/^\.\//, "");
-  return /(?:^|\/)\.pi-subagents(?:\/|$)/.test(normalized) ||
-    /(?:^|\/)(?:\.pi\/agent\/sessions|\.claude\/projects|\.codex\/sessions)(?:\/|$)/.test(normalized) ||
-    /[^/]*transcript[^/]*\.jsonl$/i.test(normalized) ||
-    /(?:^|\/)sessions\/.*\.jsonl$/i.test(normalized);
-}
+export { isTranscriptPath };
 
 /** No transport assumptions: Proc runs this unchanged locally or through SSH.
  * Walk ignored and tracked files too. Never follow transcript symlinks or

@@ -1,0 +1,485 @@
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { decodeScratchVerdict } from "./domain.ts";
+import { removingPath } from "./scratch.ts";
+import { makeRepo, sh } from "./test-support.ts";
+
+const SCRIPT = fileURLToPath(new URL("./scratch-remove.ts", import.meta.url));
+
+function setup() {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "scratch-")));
+  const root = join(home, ".cache/muster-scratch");
+  const path = join(root, "proj", "worker-1a2b3c4d");
+  mkdirSync(path, { recursive: true });
+  const source = makeRepo(join(home, "source"));
+  const clone = (name = "repo", from = source) => {
+    sh(home, "clone", "-q", from, join(path, name));
+    return join(path, name);
+  };
+  const commit = (repo: string, file = "work.txt") => {
+    writeFileSync(join(repo, file), file);
+    sh(repo, "add", file);
+    sh(repo, "commit", "-q", "-m", file);
+    return sh(repo, "rev-parse", "HEAD").trim();
+  };
+  const request = { path, root, slug: "proj", name: "worker", source, temporary: [join(home, ".cache"), join(home, "tmp")] };
+  const ask = (action: "prove" | "remove", extra: Record<string, unknown> = {}, env: Record<string, string> = {}) => decodeScratchVerdict(execFileSync("node", [SCRIPT], {
+    cwd: "/", encoding: "utf8", input: JSON.stringify({ action, ...request, ...extra }), env: { ...process.env, ...env },
+  }));
+  /** What agent_close does with the two halves. */
+  const run = (extra?: Record<string, unknown>, env?: Record<string, string>) => {
+    const proof = ask("prove", extra, env);
+    if (proof.result !== "proved") return proof;
+    renameSync(path, removingPath(path));
+    return ask("remove", extra, env);
+  };
+  const kept = (why: RegExp, extra?: Record<string, unknown>, env?: Record<string, string>) => {
+    expect(run(extra, env)).toMatchObject({ result: "kept", why: expect.stringMatching(why) });
+    expect(existsSync(path)).toBe(true);
+  };
+  const removed = (extra?: Record<string, unknown>, env?: Record<string, string>) => {
+    const verdict = run(extra, env);
+    expect(verdict).toMatchObject({ result: "removed" });
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(removingPath(path))).toBe(false);
+    expect(existsSync(join(source, "README.md"))).toBe(true);
+    return verdict;
+  };
+  return { home, root, path, source, request, clone, commit, ask, run, kept, removed };
+}
+
+describe("a closed row's scratch folder", () => {
+  it("removes loose files and says how much it freed", () => {
+    const s = setup();
+    writeFileSync(join(s.path, "big.bin"), Buffer.alloc(3 * 1048576, 1));
+    mkdirSync(join(s.path, "readonly/inner"), { recursive: true });
+    writeFileSync(join(s.path, "readonly/inner/file"), "x");
+    chmodSync(join(s.path, "readonly/inner"), 0o500);
+    const verdict = s.removed();
+    expect(verdict).toMatchObject({ files: 2 });
+    expect(verdict.result === "removed" && verdict.bytes).toBeGreaterThanOrEqual(3 * 1048576);
+  });
+
+  it("reports a folder that is already gone", () => {
+    const s = setup();
+    rmSync(s.path, { recursive: true });
+    expect(s.run()).toEqual({ result: "absent" });
+  });
+
+  it("removes a clean clone whose commits are in the source repo, ignored files included", () => {
+    const s = setup();
+    const repo = s.clone();
+    writeFileSync(join(repo, ".git/info/exclude"), "node_modules/\n");
+    mkdirSync(join(repo, "node_modules"));
+    writeFileSync(join(repo, "node_modules/x"), "x");
+    s.removed();
+  });
+
+  it("removes an empty git init and a detached HEAD the source repo holds", () => {
+    const s = setup();
+    sh(s.clone(), "checkout", "-q", "--detach");
+    mkdirSync(join(s.path, "empty"));
+    sh(join(s.path, "empty"), "init", "-q");
+    s.removed();
+  });
+
+  it("keeps a dirty clone", () => {
+    const s = setup();
+    appendFileSync(join(s.clone(), "README.md"), "edit");
+    s.kept(/repo: uncommitted.*README\.md/);
+  });
+
+  it("keeps staged work", () => {
+    const s = setup();
+    const repo = s.clone();
+    writeFileSync(join(repo, "new"), "x");
+    sh(repo, "add", "new");
+    s.kept(/uncommitted.*new/);
+  });
+
+  it("keeps an untracked file, even when the repo config hides it", () => {
+    const s = setup();
+    const repo = s.clone();
+    sh(repo, "config", "status.showUntrackedFiles", "no");
+    writeFileSync(join(repo, "probe.test.ts"), "x");
+    s.kept(/untracked.*probe\.test\.ts/);
+  });
+
+  it.each(["--assume-unchanged", "--skip-worktree"])("keeps an edit hidden with %s", (flag) => {
+    const s = setup();
+    const repo = s.clone();
+    sh(repo, "update-index", flag, "README.md");
+    appendFileSync(join(repo, "README.md"), "edit");
+    s.kept(/hides changes.*README\.md/);
+  });
+
+  it("keeps a stash", () => {
+    const s = setup();
+    const repo = s.clone();
+    appendFileSync(join(repo, "README.md"), "edit");
+    sh(repo, "stash", "-q");
+    s.kept(/stash/);
+  });
+
+  it("keeps an unpushed commit", () => {
+    const s = setup();
+    s.commit(s.clone());
+    s.kept(/refs\/heads\/main.*not in the source repo/);
+  });
+
+  it("keeps an unpushed commit on a branch that is not checked out", () => {
+    const s = setup();
+    const repo = s.clone();
+    sh(repo, "checkout", "-q", "-b", "side");
+    s.commit(repo);
+    sh(repo, "checkout", "-q", "main");
+    s.kept(/refs\/heads\/side/);
+  });
+
+  it("keeps a detached HEAD that exists only there", () => {
+    const s = setup();
+    const repo = s.clone();
+    sh(repo, "checkout", "-q", "--detach");
+    s.commit(repo);
+    s.kept(/HEAD.*not in the source repo/);
+  });
+
+  it("keeps an unfinished merge", () => {
+    const s = setup();
+    const repo = s.clone();
+    writeFileSync(join(repo, ".git/MERGE_HEAD"), sh(repo, "rev-parse", "HEAD"));
+    s.kept(/unfinished/);
+  });
+
+  it("does not accept the clone's own remote-tracking ref as proof", () => {
+    const s = setup();
+    const repo = s.clone();
+    sh(repo, "update-ref", "refs/remotes/origin/main", s.commit(repo));
+    s.kept(/not in the source repo/);
+  });
+
+  it("does not accept another repo in the same scratch as a remote", () => {
+    const s = setup();
+    const first = s.clone("first");
+    s.commit(first);
+    s.clone("second", first);
+    s.kept(/second: refs\/heads\/main.*not in the source repo/);
+  });
+
+  it("does not accept a detached HEAD in one of the source repo's other worktrees", () => {
+    const s = setup();
+    const other = join(s.home, "other");
+    sh(s.source, "worktree", "add", "-q", "--detach", other);
+    s.commit(other);
+    const repo = join(s.path, "repo");
+    sh(s.home, "clone", "-q", other, repo);
+    sh(repo, "remote", "remove", "origin");
+    s.kept(/HEAD.*not in the source repo/);
+  });
+
+  const upstreamEnv = (upstream: string, url: string) => ({ GIT_CONFIG_COUNT: "4", GIT_CONFIG_KEY_3: `url.file://${upstream}.insteadOf`, GIT_CONFIG_VALUE_3: url });
+
+  it("accepts a commit a live remote holds, also from a shallow clone behind that remote", () => {
+    const s = setup();
+    const upstream = makeRepo(join(s.home, "upstream"));
+    s.commit(upstream, "one");
+    const url = "https://git.example.test/up.git";
+    const env = upstreamEnv(upstream, url);
+    execFileSync("git", ["clone", "-q", "--depth", "1", url, join(s.path, "up")], { env: { ...process.env, ...env }, stdio: "pipe" });
+    s.commit(upstream, "two");
+    s.removed(undefined, env);
+  });
+
+  it("keeps the folder when the remote cannot be read, without printing its address", () => {
+    const s = setup();
+    const upstream = makeRepo(join(s.home, "upstream"));
+    s.commit(upstream, "one");
+    s.clone("up", upstream);
+    renameSync(upstream, `${upstream}-gone`);
+    s.kept(/remote origin could not be read/);
+    expect(JSON.stringify(s.run())).not.toContain(upstream);
+  });
+
+  it("removes a clean nested checkout, and keeps a dirty one", () => {
+    const s = setup();
+    const outer = s.clone();
+    const inner = join(outer, "vendor/inner");
+    sh(s.home, "clone", "-q", s.source, inner);
+    writeFileSync(join(inner, "probe"), "x");
+    s.kept(/repo\/vendor\/inner: untracked/);
+    rmSync(join(inner, "probe"));
+    s.removed();
+  });
+
+  it("keeps a bare repo with its own commits", () => {
+    const s = setup();
+    const repo = join(s.home, "elsewhere");
+    sh(s.home, "clone", "-q", s.source, repo);
+    s.commit(repo);
+    sh(s.home, "clone", "-q", "--bare", repo, join(s.path, "bare.git"));
+    rmSync(repo, { recursive: true });
+    s.kept(/bare\.git: refs\/heads\/main/);
+  });
+
+  describe("worktrees with a .git file", () => {
+    const worktree = () => {
+      const s = setup();
+      return { ...s, tree: join(s.path, "tree") };
+    };
+
+    it("removes a clean one and leaves its branch in the source repo", () => {
+      const s = worktree();
+      sh(s.source, "worktree", "add", "-q", "-b", "side", s.tree);
+      const sha = s.commit(s.tree);
+      s.removed();
+      expect(sh(s.source, "rev-parse", "side").trim()).toBe(sha);
+    });
+
+    it("keeps a detached commit only that worktree's HEAD holds", () => {
+      const s = worktree();
+      sh(s.source, "worktree", "add", "-q", "--detach", s.tree);
+      s.commit(s.tree);
+      s.kept(/tree: HEAD/);
+    });
+
+    it("keeps a dirty one", () => {
+      const s = worktree();
+      sh(s.source, "worktree", "add", "-q", s.tree);
+      writeFileSync(join(s.tree, "x"), "x");
+      s.kept(/tree: untracked/);
+    });
+
+    it("keeps one whose .git file points nowhere", () => {
+      const s = worktree();
+      mkdirSync(s.tree);
+      writeFileSync(join(s.tree, ".git"), "gitdir: /nonexistent/x\n");
+      s.kept(/tree: git could not read/);
+    });
+
+    it("keeps a repo that an outside worktree still uses", () => {
+      const s = worktree();
+      sh(s.clone(), "worktree", "add", "-q", join(s.home, "outside"));
+      s.kept(/repo: outside worktree .* still uses it/);
+    });
+  });
+
+  it("keeps broken git metadata instead of asking an outer repo", () => {
+    const s = setup();
+    mkdirSync(join(s.clone(), "sub/.git"), { recursive: true });
+    s.kept(/repo\/sub: git could not read/);
+  });
+
+  it("keeps another version control system's metadata", () => {
+    const s = setup();
+    mkdirSync(join(s.path, "j/.jj"), { recursive: true });
+    s.kept(/\.jj/);
+  });
+
+  it.each([
+    [".pi/agent/sessions/--x--/a.jsonl", "{}"],
+    [".codex/sessions/2026/rollout", "{}"],
+    ["logs/my-transcript.jsonl", "{}"],
+    ["run/pi.jsonl", `{"type":"session","version":3,"id":"x"}\n`],
+    ["run/claude.jsonl", `{"parentUuid":null,"sessionId":"x"}\n`],
+    [".local/share/opencode/opencode.db", "x"],
+    [".cursor/chats/a/b/store.db", "x"],
+    [".cursor/projects/p/agent-transcripts/a/a.txt", "x"],
+    [".gemini/antigravity-cli/conversations/a.pb", "x"],
+    ["run/old.jsonl.zst", "x"],
+    ["run/pi.jsonl.before-restart", `{"type":"session","version":3,"id":"x"}\n`],
+    ["run/codex.jsonl", `{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{}}\n`],
+  ])("keeps a transcript at %s", (file, text) => {
+    const s = setup();
+    mkdirSync(dirname(join(s.path, file)), { recursive: true });
+    writeFileSync(join(s.path, file), text);
+    s.kept(/agent transcript/);
+  });
+
+  it("keeps a transcript that an ignore rule hides inside a clean clone", () => {
+    const s = setup();
+    const repo = s.clone();
+    writeFileSync(join(repo, ".git/info/exclude"), "out/\n");
+    mkdirSync(join(repo, "out"));
+    writeFileSync(join(repo, "out/run.jsonl"), `{"type":"session","version":3,"id":"x"}\n`);
+    s.kept(/agent transcript/);
+  });
+
+  it("removes a clean clone that tracks files named like transcripts, and keeps an untracked one beside them", () => {
+    const s = setup();
+    mkdirSync(join(s.source, "test/sessions"), { recursive: true });
+    s.commit(s.source, "test/sessions/a.jsonl");
+    const repo = s.clone();
+    writeFileSync(join(repo, "test/sessions/b.jsonl"), "{}");
+    s.kept(/agent transcript at repo\/test\/sessions\/b\.jsonl$/);
+    rmSync(join(repo, "test/sessions/b.jsonl"));
+    s.removed();
+  });
+
+  it("keeps an ignored record under .brain, but not other ignored files", () => {
+    const s = setup();
+    const repo = s.clone();
+    mkdirSync(join(repo, "out"));
+    writeFileSync(join(repo, "out/x"), "x");
+    mkdirSync(join(repo, "sub/.brain/data"), { recursive: true });
+    writeFileSync(join(repo, "sub/.brain/data/retro.md"), "x");
+    writeFileSync(join(repo, ".git/info/exclude"), "out/\ndata/\n");
+    s.kept(/repo: ignored records in \.brain: sub\/\.brain\/data\/retro\.md/);
+    rmSync(join(repo, "sub"), { recursive: true });
+    s.removed();
+  });
+
+  it.each(["objects", "objects and refs"])("proves a checkout whose %s are links", (which) => {
+    const s = setup();
+    const repo = s.clone();
+    s.commit(repo);
+    for (const name of which.split(" and ")) {
+      renameSync(join(repo, ".git", name), join(s.home, name));
+      symlinkSync(join(s.home, name), join(repo, ".git", name));
+    }
+    s.kept(/repo: refs\/heads\/main.*not in the source repo/);
+    sh(repo, "reset", "-q", "--hard", "HEAD~1");
+    s.removed();
+  });
+
+  describe("a local repo as the remote", () => {
+    const peer = (at: string) => {
+      const s = setup();
+      const dir = join(s.home, at);
+      mkdirSync(dirname(dir), { recursive: true });
+      sh(s.home, "clone", "-q", s.source, dir);
+      const repo = s.clone("repo", dir);
+      sh(repo, "checkout", "-q", "-b", "judge");
+      s.commit(repo);
+      return { ...s, dir, repo };
+    };
+
+    it("counts once the commit is on a branch there", () => {
+      const s = peer("peer");
+      sh(s.repo, "push", "-q", "origin", "judge");
+      s.removed();
+    });
+
+    it("does not count when that repo only remembers the commit", () => {
+      const s = peer("peer");
+      sh(s.dir, "fetch", "-q", s.repo, "judge:refs/remotes/judge/judge");
+      s.kept(/refs\/heads\/judge.*not in the source repo/);
+    });
+
+    it.each(["tmp/peer", ".cache/peer"])("does not count at %s, which gets cleaned out", (at) => {
+      const s = peer(at);
+      sh(s.repo, "push", "-q", "origin", "judge");
+      s.kept(/refs\/heads\/judge.*remote origin is in a temporary folder/);
+    });
+  });
+
+  const canMount = spawnSync("unshare", ["-rm", "true"]).status === 0;
+  it.skipIf(!canMount)("keeps a folder with a bind mount from the same filesystem inside, and leaves the mounted files", () => {
+    const s = setup();
+    const outside = join(s.home, "precious folder");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "keep"), "x");
+    mkdirSync(join(s.path, "m n"));
+    const inNamespace = (action: string, at: string) => decodeScratchVerdict(execFileSync("unshare", ["-rm", "sh", "-c", 'mount --bind "$1" "$2" && exec node "$3"', "sh", outside, join(at, "m n"), SCRIPT],
+      { cwd: "/", encoding: "utf8", input: JSON.stringify({ action, ...s.request }) }));
+    expect(inNamespace("prove", s.path)).toEqual({ result: "kept", why: "m n is a mount" });
+    renameSync(s.path, removingPath(s.path));
+    expect(inNamespace("remove", removingPath(s.path))).toEqual({ result: "kept", why: "m n is a mount" });
+    expect(existsSync(join(outside, "keep"))).toBe(true);
+  });
+
+  it("finishes a removal that died inside .git, without a new proof", () => {
+    const s = setup();
+    const repo = s.clone();
+    rmSync(join(repo, ".git/HEAD"));
+    renameSync(s.path, removingPath(s.path));
+    expect(s.ask("remove")).toMatchObject({ result: "removed" });
+    expect(existsSync(removingPath(s.path))).toBe(false);
+    expect(s.ask("remove")).toEqual({ result: "absent" });
+  });
+
+  it("never removes a folder that was not renamed first, or a link in its place", () => {
+    const s = setup();
+    expect(s.ask("remove")).toEqual({ result: "absent" });
+    expect(existsSync(s.path)).toBe(true);
+    symlinkSync(s.source, removingPath(s.path));
+    expect(s.ask("remove")).toMatchObject({ result: "kept", why: expect.stringMatching(/not a plain directory/) });
+    expect(existsSync(join(s.source, "README.md"))).toBe(true);
+  });
+
+  it("clears proof folders a killed run left, and leaves a running one's alone", () => {
+    const s = setup();
+    for (const name of [".proof-old", ".proof-new"]) mkdirSync(join(s.root, name, "r-1"), { recursive: true });
+    utimesSync(join(s.root, ".proof-old"), 1, 1);
+    s.removed();
+    expect(existsSync(join(s.root, ".proof-old"))).toBe(false);
+    expect(existsSync(join(s.root, ".proof-new"))).toBe(true);
+  });
+
+  it("removes a link without touching what it points at", () => {
+    const s = setup();
+    const other = join(s.home, "other");
+    mkdirSync(other);
+    writeFileSync(join(other, "keep"), "x");
+    symlinkSync(other, join(s.path, "link"));
+    s.removed();
+    expect(existsSync(join(other, "keep"))).toBe(true);
+  });
+
+  it.each(["folder", "project", "root"])("refuses a %s that is a link", (which) => {
+    const s = setup();
+    const at = which === "folder" ? s.path : which === "project" ? join(s.root, "proj") : s.root;
+    const real = join(s.home, "elsewhere");
+    renameSync(at, real);
+    symlinkSync(real, at);
+    s.kept(/not a plain directory/);
+  });
+
+  it("refuses any path that is not this row's own folder", () => {
+    const s = setup();
+    for (const extra of [{ path: s.source }, { path: s.root }, { path: join(s.root, "proj") }, { path: `${s.root}/proj/../proj/worker-1a2b3c4d` },
+      { path: join(s.path, "deeper") }, { name: "other" }, { slug: "other" }, { name: "work" }, { path: join(s.root, "proj/worker-two-1a2b3c4d") }, { path: `${s.path}.removing` }]) s.kept(/not this row's scratch path/, extra);
+    expect(existsSync(s.source)).toBe(true);
+  });
+
+  it("keeps the folder while a process still runs inside", async () => {
+    const s = setup();
+    const child = spawn("sleep", ["60"], { cwd: s.path });
+    try {
+      await new Promise((resolve) => child.once("spawn", resolve));
+      s.kept(/^process \d+ still uses it/);
+    } finally {
+      child.kill();
+    }
+  });
+
+  it.each([
+    ["has a file open", (file: string) => ["tail", ["-f", file]] as const],
+    ["names it on its command line", (file: string) => ["sh", ["-c", "read -r x", "sh", file]] as const],
+  ])("keeps the folder while a process elsewhere %s", async (_, command) => {
+    const s = setup();
+    const file = join(s.path, "log");
+    writeFileSync(file, "x");
+    const child = spawn(...(command(file) as unknown as [string, string[]]), { cwd: "/", stdio: ["pipe", "ignore", "ignore"] });
+    try {
+      await new Promise((resolve) => child.once("spawn", resolve));
+      s.kept(/^process \d+ still uses it/);
+    } finally {
+      child.kill();
+    }
+  });
+
+  it("ignores a process that names a longer path", async () => {
+    const s = setup();
+    const child = spawn("sh", ["-c", "read -r x", "sh", `${s.path}-other/log`], { cwd: "/", stdio: ["pipe", "ignore", "ignore"] });
+    try {
+      await new Promise((resolve) => child.once("spawn", resolve));
+      s.removed();
+    } finally {
+      child.kill();
+    }
+  });
+});

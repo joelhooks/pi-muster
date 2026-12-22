@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import type { AgentRow, LaunchProfile, Project, Role, RoleDefaults } from "./domain.ts";
 import { CLAUDE_COMPACT_AT_MAX, ROLE_DEFAULTS, policyComms } from "./domain.ts";
+import { SCRATCH_NOTE_FILE, ownedScratch } from "./scratch.ts";
 
 /** Loaders that keep function names (tsx, esbuild keepNames) wrap a serialized function's inner
  * functions in `__name(...)`. A bare remote `node -e` has no such helper, so every script that
@@ -136,6 +137,7 @@ export function profileFor(role: Role, input: ProfileInput, d: RoleDefaults = RO
 /** Environment a launched agent receives. Muster's worker tools read these; nothing else does. */
 export function agentEnv(project: Project, row: AgentRow): Record<string, string> {
   const self = `${project.slug}/${row.name}`;
+  const scratch = ownedScratch(row);
   return {
     ...row.profile.policy?.env,
     ...row.profile.env,
@@ -148,6 +150,7 @@ export function agentEnv(project: Project, row: AgentRow): Record<string, string
     ...(row.ownerName && row.ownerName !== self ? { MUSTER_OWNER_NAME: row.ownerName } : {}),
     MUSTER_LANE: row.lane,
     MUSTER_ROLE: row.role,
+    ...(scratch ? { MUSTER_SCRATCH: scratch } : {}),
     // Unset policy is ratking, so rows ride pi-ratking by default.
     ...(policyComms(project.policy) === "ratking" ? { MUSTER_COMMS: "ratking" } : {}),
     // pi-ratking claims this name; Muster mints nothing.
@@ -167,10 +170,11 @@ export function displayedRestoreArgv(machine: string, argv: readonly string[]): 
   return machine === "local" && (argv.length === 0 || argv[0] === "--session" || argv[0] === "--session-id") ? ["pi", ...argv] : argv;
 }
 
+/** What Pi loads: the row's profile plus what Muster adds at each launch. Never stored on the row, so a fork cannot inherit it. */
 export function extensionsFor(project: Project, row: AgentRow): LaunchProfile {
-  if (row.role !== "desk" || !project.deskExtension) return row.profile;
-  if (row.profile.extensions.includes(project.deskExtension)) return row.profile;
-  return { ...row.profile, extensions: [...row.profile.extensions, project.deskExtension] };
+  const profile = ownedScratch(row) ? { ...row.profile, appendSystemPrompt: [...row.profile.appendSystemPrompt, SCRATCH_NOTE_FILE] } : row.profile;
+  if (row.role !== "desk" || !project.deskExtension || profile.extensions.includes(project.deskExtension)) return profile;
+  return { ...profile, extensions: [...profile.extensions, project.deskExtension] };
 }
 
 export const shellQuote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
