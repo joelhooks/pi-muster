@@ -7,7 +7,7 @@ import { WAKE_MODEL_ERROR } from "../bin/muster-restore-args.mjs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, chmodSync, fsyncSync, closeSync, openSync, readSync, fstatSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { availableParallelism, homedir, loadavg } from "node:os";
+import { availableParallelism, homedir, loadavg, tmpdir } from "node:os";
 import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath } from "node:url";
 
@@ -110,6 +110,8 @@ import { forkSessionAt } from "./session-tree.ts";
 import { traceProjectTasks, type TaskTrace } from "./task-status.ts";
 import type { LiveCounts } from "./tokens.ts";
 import type { DeployLevel, ScopeLease } from "./domain.ts";
+import { TEMP_ROOTS, decodeScratchVerdict } from "./domain.ts";
+import { SCRATCH_OWNED, SCRATCH_REMOVE_FILE, SCRATCH_ROW_CHANGED, newScratchPath, ownedScratch, recordedScratch, removingPath, scratchLaunchNote, scratchOutcome, scratchRoot } from "./scratch.ts";
 import { PR_DISPOSITION_EVENT, closeSupersededPull, dispositionDetail, githubRepo, prCloseoutPlan, type CloseoutPlan, type PrCloseoutInput } from "./pr-disposition.ts";
 import { acquireWorkScope, mirrorPrDisposition, releaseWorkScope, workHostConfig } from "./work-host.ts";
 
@@ -1050,6 +1052,94 @@ const retireClone = (dir: string, row: AgentRow, force: boolean, takeover = fals
     return [withRow(current, { ...latest, events: [...(latest.events ?? []), { type, detail: result.detail, at: iso(env) }] }), undefined] as const;
   }));
   return { cloneError: result.removed ? null : result.detail, notes: [...notes, ...(result.removed ? [result.detail] : [])] };
+});
+
+/** What a packet names inside a scratch folder. Links are followed: evidence outside that leads in would dangle too. */
+const packetFilesIn = (project: Project, scratch: string) => {
+  const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
+  const within = (file: string) => [[resolve(file), scratch], [real(file), real(scratch)]].some(([at, dir]) => at!.startsWith(`${dir}/`));
+  return project.packets.flatMap(packet => (["artifact", "report", "review"] as const).flatMap(field => {
+    const file = packet[field];
+    return file && within(file) ? [{ packet, field, file }] : [];
+  }));
+};
+const unfinishedIn = (project: Project, scratch: string) => {
+  const open = packetFilesIn(project, scratch).find(({ packet }) => !TERMINAL_PACKET_STATES.includes(packet.state));
+  return open ? `packet ${open.packet.id.slice(0, 12)} is still ${open.packet.state} and names ${open.file}` : null;
+};
+
+const SCRATCH_REMOVE_TIMEOUT_MS = 600_000;
+/** Removes a closed local row's scratch, or records why it stays. Judges left 159 GB of checkouts in ~/.cache/tmp because
+ * no row owned them (2026-12). The row keeps a kept folder's path, so the janitor and a second close can find it. */
+const retireScratch = (dir: string, name: string, takeover = false) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const proc = yield* Proc;
+  const project = yield* load(dir);
+  const row = yield* findRow(project, name);
+  const path = recordedScratch(row);
+  if (!path || row.machine !== "local" || row.state !== "closed" || (!ownedScratch(row) && !existsSync(path) && !existsSync(removingPath(path)))) return [] as string[];
+  const copied: string[] = [];
+  const kept = (why: string) => ({ result: "kept" as const, why });
+  const request = { path, root: scratchRoot(env.home), slug: project.slug, name: row.name, source: sourceOf(project, project.lanes.find(lane => lane.slug === row.lane), row),
+    temporary: [...TEMP_ROOTS, "/var/tmp", "/dev/shm", tmpdir(), join(env.home, ".cache")] };
+  const script = (action: "prove" | "remove") => Effect.gen(function* () {
+    const run = yield* proc.run(process.execPath, ["--import", import.meta.resolve("tsx"), SCRATCH_REMOVE_FILE], { cwd: "/", timeoutMs: SCRATCH_REMOVE_TIMEOUT_MS, input: JSON.stringify({ action, ...request }) });
+    return yield* decodeWith(() => decodeScratchVerdict(run.stdout), null);
+  });
+  const remove = script("remove").pipe(Effect.map(verdict => verdict.result === "proved" ? kept("the removal answered with a proof") : verdict));
+  /** The proof can run for minutes, so each step that acts rechecks the row under the lock. A closed row with the same path
+   * is not enough: a restore and a second close in between leave exactly that, with new work in the folder. */
+  const whileUnchanged = <A>(act: (current: Project) => readonly [Project, A]) => mutate(dir, current => Effect.gen(function* () {
+    const latest = yield* findRow(current, name);
+    if (latest.state !== "closed" || latest.updatedAt !== row.updatedAt || recordedScratch(latest) !== path) return [current, null] as const;
+    yield* requireOwner(latest, env.sessionId, takeover, project.slug);
+    return yield* Effect.try({ try: () => act(current), catch: error => input(error instanceof Error ? error.message : String(error)) });
+  }));
+  const verdict = yield* Effect.gen(function* () {
+    // Close leaves a Pi running in a pane Muster did not open; it may still use the folder.
+    const holder = restoreSessionHolder(row, yield* paneList());
+    if (holder) return kept(`its Pi still runs in pane ${holder.pane_id}`);
+    // A removal that died halfway comes first: its rename target must be free, and it was already proved.
+    const leftover = existsSync(removingPath(path)) ? yield* remove : { result: "absent" as const };
+    if (leftover.result === "kept" || !existsSync(path)) return leftover;
+    const open = unfinishedIn(project, path);
+    if (open) return kept(open);
+    const proof = yield* script("prove");
+    if (proof.result !== "proved") return proof;
+    // Finished packets keep their evidence: copy it out and point the packet at the copy.
+    const saved = yield* whileUnchanged(current => {
+      const files = packetFilesIn(current, path).filter(({ packet, file }) => TERMINAL_PACKET_STATES.includes(packet.state) && existsSync(file));
+      if (files.length === 0) return [current, true] as const;
+      let packets = current.packets;
+      for (const { packet, field, file } of files) {
+        const to = join(closedDir(dir), `${name}-${packet.id.slice(0, 12)}-${field}-${basename(file)}`.replace(/[^\w.-]/g, "_"));
+        mkdirSync(dirname(to), { recursive: true });
+        copyFileSync(file, to);
+        if (sha256File(to) !== sha256File(file)) throw new Error(`copy of ${file} does not match`);
+        packets = packets.map(other => other.id === packet.id ? { ...other, [field]: to } : other);
+        copied.push(`packet ${packet.id.slice(0, 12)} ${field} copied out of scratch: ${to}`);
+      }
+      return [{ ...current, packets }, true] as const;
+    });
+    if (!saved) return kept(SCRATCH_ROW_CHANGED);
+    const moved = yield* whileUnchanged(current => {
+      const late = unfinishedIn(current, path) ?? packetFilesIn(current, path).filter(({ file }) => existsSync(file)).map(({ packet, file }) => `packet ${packet.id.slice(0, 12)} now names ${file}`)[0];
+      if (late) return [current, late] as const;
+      renameSync(path, removingPath(path));
+      return [current, "moved" as const] as const;
+    });
+    if (moved !== "moved") return kept(moved ?? SCRATCH_ROW_CHANGED);
+    return yield* remove;
+  }).pipe(Effect.catch(error => Effect.succeed(kept(`the check failed: ${error.message.slice(-200)}`))));
+  const { type, note } = scratchOutcome(path, verdict);
+  // A row restored since then has its own folder at this path; what happened to the old one is not its story.
+  yield* whileUnchanged(current => {
+    const latest = current.agents.find(agent => agent.name === name)!;
+    const prior = latest.events?.filter(event => event.type.startsWith("SCRATCH_")).at(-1);
+    if (prior?.type === type && prior.detail === note) return [current, true] as const;
+    return [withRow(current, { ...latest, events: [...(latest.events ?? []), { type, at: iso(env), detail: note }] }), true] as const;
+  });
+  return [note, ...copied];
 });
 
 /** Run on the pane's host (the restart caller already supplies that host's Proc). */
@@ -4860,6 +4950,14 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     const modelNote = yield* checkRunnableModel(row.profile.model, row.cwd, params.action === "restore"
       ? { tokens: restoreTokens } : undefined, { ...row.profile.policy?.env, ...row.profile.env });
     if (modelNote) skillNotes.push(modelNote);
+    // A wake adds nothing: its rollback proves the row by its last event.
+    if (!wake && !ownedScratch(row)) {
+      // Relaunch and restore keep the folder this row already had.
+      const path = (existing && recordedScratch(existing)) ?? newScratchPath(env.home, project.slug, row.name);
+      row = { ...row, events: [...(row.events ?? []), { type: SCRATCH_OWNED, at: iso(env), detail: path }] };
+    }
+    const scratch = ownedScratch(row);
+    if (scratch) skillNotes.push(scratchLaunchNote(scratch));
     const launchProfile = extensionsFor(project, row);
     const piReceiptId = randomUUID();
     const message = wake ? { prompt: WAKE_PROMPT, expected: undefined } : kind === "restore" && params.prompt === undefined && params.brief === undefined ? { expected: undefined } : yield* startPrompt(row, params.prompt, join(env.home, ".pi/agent"), piReceiptId);
@@ -4911,6 +5009,9 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     })).pipe(Effect.catch(() => Effect.void)) : Effect.void;
     const failLaunch = () => wake ? rollbackWake() : patchRow(dir, row.name, row.state, [{ type: "LAUNCH_FAILED" }]).pipe(Effect.catch(() => Effect.void));
     const launchLocal = Effect.gen(function* () {
+    // The row already records the path, so a folder made here always has an owner.
+    if (scratch) yield* Effect.try({ try: () => { mkdirSync(scratch, { recursive: true, mode: 0o700 }); }, catch: String }).pipe(
+      Effect.catch(error => Effect.sync(() => { skillNotes.push(`scratch folder not created: ${error}; the agent can create it`); })));
     let lane = yield* findLane(project, row.lane);
     // Closing the agent that held an open lane's root pane closes that pane; launch and restore reopen it.
     if ((params.action === "restore" || params.action === "launch") && !params.pane && !(row.pane && (yield* locatePane(row.pane))) && lane.state === "open" && (!lane.root || !(yield* locatePane(lane.root)))) {
@@ -5471,8 +5572,9 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
       const scope = yield* stopWorkerScope(project, row, localWrap);
       if (row.machine === "local") yield* settlePriorLaunchFiles(dir, row);
       const retirement = yield* retireClone(dir, row, params.force === true, params.takeover);
+      const scratch = yield* retireScratch(dir, row.name, params.takeover);
       const latest = (yield* load(dir)).agents.find(agent => agent.name === row.name)!;
-      return { row: latest, restore: latest.restore ?? { cwd: row.cwd, argv: [], env: {} }, cloneError: retirement.cloneError, notes: [...scope, ...retirement.notes, ...(retirement.cloneError ? [retirement.cloneError] : [])] };
+      return { row: latest, restore: latest.restore ?? { cwd: row.cwd, argv: [], env: {} }, cloneError: retirement.cloneError, notes: [...scope, ...retirement.notes, ...(retirement.cloneError ? [retirement.cloneError] : []), ...scratch] };
     }
     if (row.machine !== "local") {
       // Packet and note sidecars live in the clone's git dir, which a harvested clone's removal deletes: ingest first.
@@ -5536,6 +5638,7 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
     const retirement = yield* retireClone(dir, closed, params.force === true, params.takeover);
     notes.push(...retirement.notes);
     if (retirement.cloneError) notes.push(retirement.cloneError);
+    notes.push(...yield* retireScratch(dir, row.name, params.takeover));
     notes.push(...yield* settlePrCloseout(dir, row.name, prPlan, prCwd));
     const final = yield* load(dir);
     notes.push(yield* publishTokens(final));

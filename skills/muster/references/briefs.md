@@ -10,7 +10,7 @@ Most lane rework traces back to the brief, not the worker. These eighteen patter
 - **Done is a ledger.** Acceptance is a finite list the worker can complete and count (call sites, cases, named suites with what they must run), not an adjective like "broad" or "relevant".
 - **Fenced write scope.** Narrow shared files to symbols, and name each sibling lane and what it owns. Bring into scope what the change must break: existing assertions on changed strings, callers of a changed entry point, manifests for new dependencies, registered schemas for new tool inputs. Do the search yourself and name the hits.
 - **Deploy level line.** State the level, its source, the rollback, and for ship-and-watch, the watch.
-- **Scratch on real disk, removed at done.** Name one per-run scratch dir on real disk, under the clone or `$HOME`, named for the row, and remove it at done. `/tmp` holds no more than a few files: no clones, no installs (on 2026-11-21 hand-made clones and installs there used up Sloat's tmpfs inodes). A mutation-style judge works in one tree, or in reflink copies, not one full tree per mutant.
+- **Scratch on real disk, removed at done.** Every row owns a scratch folder that `agent_close` removes; a local row finds its path in `$MUSTER_SCRATCH`. Point the brief there, and never invent another folder: nothing cleans that one up. Ask for test files to be cleared out of its checkouts before the report, because one untracked file keeps the whole folder. `/tmp` holds no more than a few files: no clones, no installs (on 2026-11-21 hand-made clones and installs there used up Sloat's tmpfs inodes). A mutation-style judge works in one tree, or in reflink copies, not one full tree per mutant.
 
 ## The checks the worker runs
 

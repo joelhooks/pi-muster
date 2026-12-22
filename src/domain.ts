@@ -1299,7 +1299,17 @@ export const decodeSlug = Schema.decodeUnknownSync(Slug);
 /** The remote tool-loadout reader's output (tool-loadout.ts). */
 export const decodeToolLoadout = Schema.decodeUnknownSync(Schema.Struct({ declared: Schema.Boolean, tools: Schema.Array(Schema.String) }));
 
-const TEMP_ROOTS = ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/Volumes/gate-tmp/"];
+/** One verdict from scratch-remove.ts. */
+const ScratchVerdict = Schema.Union([
+  Schema.Struct({ result: Schema.Literal("absent") }),
+  Schema.Struct({ result: Schema.Literal("kept"), why: Schema.String }),
+  Schema.Struct({ result: Schema.Literal("proved") }),
+  Schema.Struct({ result: Schema.Literal("removed"), files: Schema.Number, bytes: Schema.Number }),
+]);
+export type ScratchVerdict = typeof ScratchVerdict.Type;
+export const decodeScratchVerdict = (text: string): ScratchVerdict => Schema.decodeUnknownSync(ScratchVerdict)(JSON.parse(text));
+
+export const TEMP_ROOTS = ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/Volumes/gate-tmp/"];
 
 /** `/tmp` dies on reboot; a pilot project lost every handoff and runner there. */
 export function isTempPath(path: string): boolean {

@@ -1,0 +1,430 @@
+// Runs in its own process: `node scratch-remove.ts`, one JSON request on stdin, one JSON verdict on stdout.
+// `prove` checks that nothing in one closed row's scratch folder would be lost; anything it cannot prove keeps the whole
+// folder. The caller then renames a proven folder to `<path>.removing`, and `remove` deletes only that. So a removal that
+// died halfway is finished later without a proof its leftovers could never pass. Keep this free of Effect and Pi imports
+// so it starts fast.
+import { spawnSync } from "node:child_process";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, rmSync, type Stats } from "node:fs";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { removingPath } from "./scratch.ts";
+import { isScratchTranscript } from "./transcript-path.ts";
+
+interface Request {
+  readonly action: "prove" | "remove";
+  readonly path: string; readonly root: string; readonly slug: string; readonly name: string; readonly source: string;
+  /** Folders that get cleaned out. A local repo in one of them is no safe second home. */
+  readonly temporary: readonly string[];
+}
+type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result: "proved" } | { result: "removed"; files: number; bytes: number };
+
+/** A reason to keep the folder. Messages reach a receipt, so they carry paths and ref names, never remote addresses. */
+class Keep extends Error {}
+
+const PROOF_MS = 120_000;
+const HOLDER_TRIES = 10;
+const HOLDER_WAIT_MS = 300;
+const REASONS_SHOWN = 3;
+const HEADER_BYTES = 65_536;
+/** Far longer than the caller lets this script run, so an older proof folder belongs to a killed one. */
+const STALE_PROOF_MS = 3_600_000;
+const deadline = Date.now() + PROOF_MS;
+
+const request = JSON.parse(readFileSync(0, "utf8")) as Request;
+const inside = (path: string, dir: string) => path === dir || path.startsWith(dir + sep);
+const lstat = (path: string): Stats | undefined => lstatSync(path, { throwIfNoEntry: false });
+const real = (path: string) => { try { return realpathSync(path); } catch { return undefined; } };
+const short = (paths: readonly string[]) => paths.slice(0, REASONS_SHOWN).join(", ") + (paths.length > REASONS_SHOWN ? ` and ${paths.length - REASONS_SHOWN} more` : "");
+
+// ---- git ----
+
+// An inherited GIT_DIR or index would answer for a different repo. GIT_CONFIG_* stays: credentials and URL rewrites live there.
+const gitEnv: NodeJS.ProcessEnv = { ...process.env };
+for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NAMESPACE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE", "GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS"]) delete gitEnv[key];
+Object.assign(gitEnv, {
+  LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_OPTIONAL_LOCKS: "0", GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh",
+  // Never ask a person: this may run under a live terminal.
+  GIT_TERMINAL_PROMPT: "0", SSH_ASKPASS: "false", SSH_ASKPASS_REQUIRE: "force",
+});
+const QUIET = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false"];
+
+/** Null on any failure, including a timeout. Callers decide what a failure means; none may read it as proof. */
+function git(args: readonly string[], input = ""): string | null {
+  const left = deadline - Date.now();
+  if (left <= 0) throw new Keep("the proof ran out of time");
+  const run = spawnSync("git", [...QUIET, ...args], { cwd: "/", env: gitEnv, encoding: "utf8", input, timeout: left, maxBuffer: 128 * 1048576 });
+  return run.status === 0 && !run.error ? run.stdout : null;
+}
+const must = (args: readonly string[]): string => {
+  const out = git(args);
+  if (out === null) throw new Keep("git could not read it");
+  return out;
+};
+/** `objects`, `refs` or HEAD may be links (git-new-workdir). Such a repo still needs its own proof. */
+const looksLikeGitDir = (dir: string) => ["HEAD", "objects", "refs"].every((name) => lstat(join(dir, name)));
+
+/** The row's own source repo and a fresh fetch from a remote: everything they reference counts. */
+const ANY_REF = ["--glob=refs/*"];
+/** Any other local repo: its refs/remotes are only its memory of someone else, and clone cleanup does not protect them. */
+const OWN_REFS = ["--branches", "--tags"];
+
+/** The commit at HEAD, or null when the branch has no commit yet. */
+function headOf(gitDir: string): string | null {
+  const sha = git([`--git-dir=${gitDir}`, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  if (sha !== null) return sha.trim();
+  const branch = git([`--git-dir=${gitDir}`, "symbolic-ref", "--quiet", "HEAD"])?.trim();
+  if (!branch || git([`--git-dir=${gitDir}`, "show-ref", "--verify", "--quiet", branch]) !== null) throw new Keep("git could not read HEAD");
+  return null;
+}
+
+/** Which commits a repo's own refs reach. `--all` would add other worktrees' detached HEADs, which vanish with them. */
+function reachable(gitDir: string, shas: readonly string[], refs: readonly string[]): Set<string> {
+  if (shas.length === 0) return new Set();
+  const types = git([`--git-dir=${gitDir}`, "cat-file", "--batch-check=%(objectname) %(objecttype)"], `${shas.join("\n")}\n`);
+  if (types === null) return new Set();
+  const present = types.split("\n").filter((line) => line.endsWith(" commit")).map((line) => line.slice(0, line.indexOf(" ")));
+  if (present.length === 0) return new Set();
+  const lost = git([`--git-dir=${gitDir}`, "rev-list", "--stdin", "--not", ...refs], `${present.join("\n")}\n`);
+  if (lost === null) return new Set();
+  const missing = new Set(lost.split("\n"));
+  return new Set(present.filter((sha) => !missing.has(sha)));
+}
+
+// ---- the folder ----
+
+interface Found {
+  readonly gitDirs: string[];
+  readonly checkouts: string[];
+  readonly sessions: string[];
+  readonly lockedDirs: string[];
+  readonly mounted: string[];
+  readonly reasons: string[];
+  files: number;
+  bytes: number;
+}
+
+/** Pi, Codex and Claude sessions, whatever they were renamed to. */
+function hasSessionHeader(path: string): boolean {
+  if (!basename(path).includes(".jsonl")) return false;
+  const buffer = Buffer.alloc(HEADER_BYTES);
+  const fd = openSync(path, "r");
+  try {
+    const head = buffer.subarray(0, readSync(fd, buffer, 0, HEADER_BYTES, 0)).toString("utf8");
+    return /"type"\s*:\s*"session(?:_meta)?"/.test(head) || /"sessionId"\s*:\s*"/.test(head);
+  } finally { closeSync(fd); }
+}
+
+function walk(top: string): Found {
+  const found: Found = { gitDirs: [], checkouts: [], sessions: [], lockedDirs: [], mounted: [], reasons: [], files: 0, bytes: 0 };
+  const { dev, uid } = lstatSync(top);
+  const links = new Map<number, number>();
+  const stack = [top];
+  for (let dir = stack.pop(); dir !== undefined; dir = stack.pop()) {
+    if (Date.now() > deadline) throw new Keep("the proof ran out of time");
+    if (looksLikeGitDir(dir)) found.gitDirs.push(dir);
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      const label = relative(top, path);
+      const stat = lstatSync(path);
+      if (stat.uid !== uid) found.reasons.push(`${label} belongs to another user`);
+      if (stat.isSymbolicLink()) {
+        // Removing a link never touches its target, but a linked .git hides a repo this walk will not visit.
+        if (name === ".git") found.reasons.push(`${label} is a link`);
+        found.files++;
+        continue;
+      }
+      if (name === ".jj" || name === ".hg" || name === ".svn") found.reasons.push(`${label} is version control metadata this check cannot read`);
+      if (name === ".git") found.checkouts.push(dir);
+      if (stat.isDirectory()) {
+        if (stat.dev !== dev) { found.mounted.push(`${label} is another filesystem`); continue; }
+        if ((stat.mode & 0o700) !== 0o700) found.lockedDirs.push(path);
+        stack.push(path);
+        continue;
+      }
+      if (isScratchTranscript(label) || (stat.isFile() && hasSessionHeader(path))) found.sessions.push(path);
+      found.files++;
+      // A hard link frees its bytes only when the last name goes.
+      const seen = (links.get(stat.ino) ?? 0) + 1;
+      if (stat.nlink > 1) links.set(stat.ino, seen);
+      if (stat.nlink === 1 || seen === stat.nlink) found.bytes += stat.size;
+    }
+  }
+  return found;
+}
+
+const remotes = new Map<string, { advertised: Set<string>; history: () => string | null } | null>();
+let proofDir: string | undefined;
+/** A killed proof never reaches its own cleanup. */
+function clearStaleProofs(root: string) {
+  for (const name of readdirSync(root).filter((entry) => entry.startsWith(".proof-"))) {
+    const stat = lstat(join(root, name));
+    // Leftover space is no reason to stop this row's proof.
+    if (stat?.isDirectory() && Date.now() - stat.mtimeMs > STALE_PROOF_MS) try { rmSync(join(root, name), { recursive: true, force: true }); } catch { /* next time */ }
+  }
+}
+const proofPath = () => mkdtempSync(join(proofDir ??= mkdtempSync(join(request.root, ".proof-")), "r-"));
+
+/** What a remote holds now. The clone's own refs/remotes are only its memory of it, so they never count. */
+function askRemote(url: string) {
+  const known = remotes.get(url);
+  if (known !== undefined) return known;
+  const listed = git(["ls-remote", "--quiet", "--end-of-options", url]);
+  const lines = listed?.split("\n").map((line) => line.split("\t")).filter(([, ref]) => ref?.startsWith("refs/"));
+  let history: string | null | undefined;
+  const remote = lines ? {
+    advertised: new Set(lines.map(([sha]) => sha as string)),
+    history: () => {
+      if (history !== undefined) return history;
+      const repo = proofPath();
+      // Commits only: older history proves an ancestor, and file contents prove nothing more.
+      return history = git(["init", "--quiet", "--bare", repo]) !== null &&
+        git([`--git-dir=${repo}`, "fetch", "--quiet", "--no-tags", "--filter=tree:0", "--end-of-options", url, "+refs/*:refs/r/*"]) !== null ? repo : null;
+    },
+  } : null;
+  remotes.set(url, remote);
+  return remote;
+}
+
+/** Every commit named here must be in the source repo or on a remote. */
+function requireElsewhere(gitDir: string, tips: ReadonlyMap<string, string>, root: string) {
+  const left = new Map(tips);
+  const prove = (held: { has(sha: string): boolean }) => { for (const [name, sha] of left) if (held.has(sha)) left.delete(name); };
+  const localRepo = (path: string) => {
+    const common = git([`-C`, path, "rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim();
+    return common ? real(common) : undefined;
+  };
+  const shas = () => [...new Set(left.values())];
+  let source: string | undefined;
+  if (left.size > 0) {
+    source = localRepo(request.source);
+    // Another scratch folder can be removed next, so nothing under the root is a safe second home.
+    if (source && !inside(source, root)) prove(reachable(source, shas(), ANY_REF));
+  }
+  const temporary = [root, ...request.temporary.flatMap((dir) => [resolve(dir), real(dir) ?? dir])];
+  const unread: string[] = [];
+  if (left.size > 0) {
+    const config = git([`--git-dir=${gitDir}`, "config", "-z", "--get-regexp", "^remote\\..*\\.url$"]) ?? "";
+    for (const entry of config.split("\0").filter(Boolean)) {
+      if (left.size === 0) break;
+      const cut = entry.indexOf("\n");
+      const name = entry.slice("remote.".length, cut - ".url".length);
+      const url = entry.slice(cut + 1);
+      const path = url.startsWith("file://") ? fileURLToPath(url) : isAbsolute(url) ? url : undefined;
+      if (path !== undefined) {
+        const repo = localRepo(path);
+        if (repo !== undefined && repo === source) continue;
+        const at = repo ?? real(path) ?? normalize(path);
+        if (temporary.some((dir) => inside(at, dir))) unread.push(`${name} is in a temporary folder`);
+        else if (repo) prove(reachable(repo, shas(), OWN_REFS));
+        else unread.push(`${name} could not be read`);
+        continue;
+      }
+      // A relative path depends on where git ran; it is not worth guessing.
+      const remote = /^[a-z+]+:\/\/|^[^/]+:/i.test(url) ? askRemote(url) : null;
+      if (!remote) { unread.push(`${name} could not be read`); continue; }
+      prove(remote.advertised);
+      if (left.size === 0) break;
+      const history = remote.history();
+      if (history) prove(reachable(history, shas(), ANY_REF));
+      else unread.push(`${name} could not be read`);
+    }
+  }
+  if (left.size === 0) return;
+  const missing = [...left].map(([name, sha]) => `${name} (${sha.slice(0, 9)})`);
+  throw new Keep(`${short(missing)} ${missing.length === 1 ? "is" : "are"} not in the source repo or on a remote${unread.map((problem) => `; remote ${problem}`).join("")}`);
+}
+
+const UNFINISHED = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"];
+
+/** Work that exists only in the files or the index of one checkout. Returns the repo its commits live in. */
+function requireCleanCheckout(dir: string, found: Found): string {
+  // An explicit git dir: with a broken .git, discovery would walk up and answer for an outer repo.
+  const at = [`--git-dir=${join(dir, ".git")}`, `--work-tree=${dir}`];
+  const [gitDir, common] = must([...at, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).split("\n") as [string, string];
+  const unfinished = UNFINISHED.find((name) => existsSync(join(gitDir, name)));
+  if (unfinished) throw new Keep(`an unfinished merge, rebase, cherry-pick or revert (${unfinished})`);
+  const hidden = must([...at, "ls-files", "-v", "-z"]).split("\0").filter((entry) => /^[a-z] /.test(entry) || (entry.startsWith("S ") && lstat(join(dir, entry.slice(2)))))
+    .map((entry) => entry.slice(2));
+  if (hidden.length > 0) throw new Keep(`the index hides changes to ${short(hidden)}`);
+  const entries = must([...at, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none"]).split("\0").filter(Boolean);
+  const changed = entries.filter((entry) => !entry.startsWith("??")).map((entry) => entry.slice(3));
+  if (changed.length > 0) throw new Keep(`uncommitted changes to ${short(changed)}`);
+  // Git names a nested checkout as one directory. It gets its own proof.
+  const notNested = (path: string) => !(path.endsWith("/") && found.checkouts.includes(join(dir, path.slice(0, -1))));
+  const untracked = entries.map((entry) => entry.slice(3)).filter(notNested);
+  if (untracked.length > 0) throw new Keep(`untracked ${short(untracked)}`);
+  // Ignored files are normally rebuildable. A .brain is not: aihero-support ignores real records there.
+  const records = must([...at, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ":(top,glob)**/.brain/**"]).split("\0").filter(Boolean).filter(notNested);
+  if (records.length > 0) throw new Keep(`ignored records in .brain: ${short(records)}`);
+  return real(common) ?? common;
+}
+
+function requireRepoElsewhere(gitDir: string, hasCheckout: boolean, top: string, root: string) {
+  const at = `--git-dir=${gitDir}`;
+  const tips = new Map<string, string>();
+  const cleanIndex = (dir: string) => {
+    if (existsSync(join(dir, "index")) && git([`--git-dir=${dir}`, "diff-index", "--cached", "--quiet", "HEAD"]) === null) throw new Keep("an index with no checkout holds staged work, or git could not read it");
+  };
+  if (!hasCheckout) cleanIndex(gitDir);
+  for (const line of must([at, "for-each-ref", "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)"]).split("\n").filter(Boolean)) {
+    const [ref, type, sha, peeledType, peeled] = line.split("\t") as [string, string, string, string, string];
+    if (ref === "refs/stash") throw new Keep("a stash");
+    if (ref.startsWith("refs/remotes/")) continue;
+    const commit = type === "commit" ? sha : peeledType === "commit" ? peeled : undefined;
+    if (!commit) throw new Keep(`${ref} is not a commit`);
+    tips.set(ref, commit);
+  }
+  const head = headOf(gitDir);
+  if (head && ![...tips.values()].includes(head)) tips.set("HEAD", head);
+  const worktrees = join(gitDir, "worktrees");
+  for (const name of existsSync(worktrees) ? readdirSync(worktrees) : []) {
+    const admin = join(worktrees, name);
+    const pointer = join(admin, "gitdir");
+    if (!existsSync(pointer)) throw new Keep(`worktree record ${name} is not readable`);
+    const checkout = dirname(readFileSync(pointer, "utf8").trim());
+    const checkoutAt = real(checkout);
+    if (checkoutAt && !inside(checkoutAt, top)) throw new Keep(`outside worktree ${checkout} still uses it`);
+    if (!checkoutAt) cleanIndex(admin);
+    const sha = headOf(admin);
+    if (sha) tips.set(`HEAD of worktree ${name}`, sha);
+  }
+  requireElsewhere(gitDir, tips, root);
+}
+
+function prove(top: string, root: string) {
+  const found = walk(top);
+  const reasons = [...found.mounted, ...found.reasons];
+  const attempt = <A>(dir: string, check: () => A): A | undefined => {
+    try { return check(); } catch (error) {
+      if (!(error instanceof Keep)) throw error;
+      reasons.push(`${relative(top, dir) || "."}: ${error.message}`);
+      return undefined;
+    }
+  };
+  // A tracked fixture that looks like a transcript is git's business; a copied-in session file is not.
+  const tracked = new Map<string, Set<string>>();
+  const trackedIn = (owner: string) => {
+    const known = tracked.get(owner) ?? new Set((git([`--git-dir=${join(owner, ".git")}`, `--work-tree=${owner}`, "ls-files", "-z"]) ?? "").split("\0"));
+    tracked.set(owner, known);
+    return known;
+  };
+  for (const path of found.sessions) {
+    const owner = found.checkouts.filter((dir) => inside(path, dir)).sort((a, b) => b.length - a.length)[0];
+    if (!owner || !trackedIn(owner).has(relative(owner, path))) reasons.push(`agent transcript at ${relative(top, path)}`);
+  }
+  if (reasons.length === 0) {
+    const used = new Set<string>();
+    for (const dir of found.checkouts) attempt(dir, () => {
+      const common = requireCleanCheckout(dir, found);
+      used.add(common);
+      if (inside(common, top)) {
+        // Its commits are proved below. A repo the walk did not recognise would slip through unproved.
+        if (!found.gitDirs.includes(common)) throw new Keep(`the repo it uses, ${relative(top, common)}, was not checked`);
+        return;
+      }
+      // The repo outlives this folder; only this worktree's own HEAD does not.
+      const head = headOf(join(dir, ".git"));
+      if (head && !reachable(common, [head], OWN_REFS).has(head)) requireElsewhere(common, new Map([["HEAD", head]]), root);
+    });
+    for (const gitDir of found.gitDirs) {
+      const label = basename(gitDir) === ".git" ? dirname(gitDir) : gitDir;
+      attempt(label, () => requireRepoElsewhere(gitDir, used.has(gitDir), top, root));
+    }
+  }
+  if (reasons.length > 0) throw new Keep(reasons.slice(0, REASONS_SHOWN).join("; ") + (reasons.length > REASONS_SHOWN ? `; and ${reasons.length - REASONS_SHOWN} more` : ""));
+}
+
+// ---- the row's processes ----
+
+/** Any process with its working folder, an open file, its program or an argument inside `top`. */
+function holder(top: string, names: readonly string[]): string | undefined {
+  // A longer name that only starts with this path is another folder.
+  const mentions = names.map((name) => new RegExp(`${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-]|\\.removing)`));
+  const mentioned = (command: string) => mentions.some((pattern) => pattern.test(command));
+  const self = String(process.pid);
+  if (process.platform === "linux") {
+    // Another user's process, or one that just exited, cannot be read.
+    const read = <A>(look: () => A): A | undefined => { try { return look(); } catch { return undefined; } };
+    return readdirSync("/proc").filter((name) => /^\d+$/.test(name) && name !== self).find((pid) => {
+      const at = `/proc/${pid}`;
+      if (mentioned(read(() => readFileSync(`${at}/cmdline`, "utf8")) ?? "")) return true;
+      const links = [`${at}/cwd`, `${at}/exe`, ...(read(() => readdirSync(`${at}/fd`)) ?? []).map((fd) => `${at}/fd/${fd}`)];
+      return links.some((link) => inside(read(() => readlinkSync(link)) ?? "", top));
+    });
+  }
+  const ask = (command: string, args: readonly string[]) => {
+    const out = spawnSync(command, args, { encoding: "utf8", timeout: 60_000, maxBuffer: 256 * 1048576 }).stdout;
+    if (!out) throw new Keep("could not check whether a process still uses it");
+    return out;
+  };
+  const running = ask("ps", ["-axww", "-o", "pid=,command="]).split("\n").map((line) => /^\s*(\d+)\s(.*)$/.exec(line)).find((line) => line && line[1] !== self && mentioned(line[2]!));
+  if (running) return running[1];
+  let pid = "";
+  for (const line of ask("lsof", ["-w", "-n", "-P", "-F", "pn"]).split("\n")) {
+    if (line.startsWith("p")) pid = line.slice(1);
+    else if (line.startsWith("n") && pid !== self && inside(line.slice(1), top)) return pid;
+  }
+  return undefined;
+}
+
+function requireUnused(top: string, names: readonly string[]) {
+  for (let attempt = 1; ; attempt++) {
+    const pid = holder(top, names);
+    if (pid === undefined) return;
+    if (attempt === HOLDER_TRIES) throw new Keep(`process ${pid} still uses it`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, HOLDER_WAIT_MS);
+  }
+}
+
+/** A bind mount from the same filesystem has the same device number, and deleting through it empties someone else's folder. */
+function requireNoMount(top: string) {
+  if (process.platform !== "linux") return;
+  const points = readFileSync("/proc/self/mountinfo", "utf8").split("\n").map((line) => (line.split(" ")[4] ?? "").replace(/\\([0-7]{3})/g, (_, code: string) => String.fromCharCode(parseInt(code, 8))));
+  const mounted = points.find((point) => inside(point, top));
+  if (mounted !== undefined) throw new Keep(`${relative(top, mounted) || "it"} is a mount`);
+}
+
+// ---- verdict ----
+
+function decide(): Verdict {
+  const { action, path, root, slug, name } = request;
+  const project = join(root, slug);
+  const leaf = basename(path);
+  if (normalize(path) !== path || dirname(path) !== project || dirname(project) !== root || !leaf.startsWith(`${name}-`) || !/^[0-9a-f]{8}$/.test(leaf.slice(name.length + 1))) throw new Keep("not this row's scratch path");
+  const target = action === "remove" ? removingPath(path) : path;
+  for (const dir of [root, project, target]) {
+    const stat = lstat(dir);
+    if (!stat) return { result: "absent" };
+    if (!stat.isDirectory()) throw new Keep(`${dir === target ? "it" : dir} is not a plain directory`);
+  }
+  // Only the parents of the root may be links; git and /proc report where they lead.
+  const realRoot = realpathSync(root);
+  const top = join(realRoot, slug, basename(target));
+  requireNoMount(top);
+  if (action === "prove") {
+    clearStaleProofs(realRoot);
+    requireUnused(top, [top, path]);
+    prove(top, realRoot);
+    requireUnused(top, [top, path]);
+    return { result: "proved" };
+  }
+  // Command lines still say the old name, which a restored row may be using again.
+  requireUnused(top, []);
+  const found = walk(top);
+  if (found.mounted.length > 0) throw new Keep(short(found.mounted));
+  try {
+    // A read-only directory would stop the removal halfway.
+    for (const dir of found.lockedDirs) chmodSync(dir, 0o700);
+    // Forced: another close may be finishing the same leftovers.
+    rmSync(top, { recursive: true, force: true });
+  } catch (error) { throw new Keep(`removal stopped partway, the rest is in ${target}: ${error instanceof Error ? error.message : String(error)}`); }
+  return { result: "removed", files: found.files, bytes: found.bytes };
+}
+
+let verdict: Verdict;
+try { verdict = decide(); }
+catch (error) { verdict = { result: "kept", why: error instanceof Error ? error.message : String(error) }; }
+finally { if (proofDir) rmSync(proofDir, { recursive: true, force: true }); }
+console.log(JSON.stringify(verdict));
