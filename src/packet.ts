@@ -42,9 +42,15 @@ const isTranscriptPath=${isTranscriptPath.toString()};
 const [mode,root,home,slug,row,stamp]=process.argv.slice(1);
 const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const files=[];
+// Git repacks in the background and drops its own folders mid-walk. Anything else that vanishes may be a transcript.
+const orGone=(path,read)=>{try{return read()}catch(error){
+  if(error.code==='ENOENT'&&/(?:^|[/])[.]git[/]/.test(path)&&!isTranscriptPath(path))return null;
+  throw error;
+}};
 function walk(dir,relative='') {
-  for(const name of fs.readdirSync(dir).sort()) {
-    const path=relative?relative+'/'+name:name, full=p.join(root,path), stat=fs.lstatSync(full);
+  for(const name of (orGone(relative,()=>fs.readdirSync(dir))??[]).sort()) {
+    const path=relative?relative+'/'+name:name, full=p.join(root,path), stat=orGone(path,()=>fs.lstatSync(full));
+    if(!stat)continue;
     if(stat.isSymbolicLink()) {
       if(isTranscriptPath(path))throw new Error('transcript symlink refuses retirement: '+path);
       // A symlink is not part of the clone's owned directory tree.
