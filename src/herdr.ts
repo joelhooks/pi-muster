@@ -285,10 +285,11 @@ export const writeLaunchFile = (dir: string, script: string, suffix: "launch.sh"
   const id = yield* Effect.try({ try: () => decodeLaunchJobId(attempt), catch: refusal });
   const path = join(dir, `m-${id}.${suffix}`);
   const proc = yield* Proc;
-  const saved = yield* proc.run("node", ["-e", `const fs=require('node:fs');fs.mkdirSync(process.argv[1],{recursive:true});const p=process.argv[2];const fd=fs.openSync(p,'wx+',0o600);
-try { fs.writeFileSync(fd,process.argv[3]); const s=fs.fstatSync(fd,{bigint:true});
-if(fs.readFileSync(p,'utf8')!==process.argv[3]||(s.mode&0o777n)!==0o600n)process.exitCode=1;
-else process.stdout.write(JSON.stringify({path:p,dev:String(s.dev),ino:String(s.ino)})); } finally { fs.closeSync(fd); }`, dir, path, script], { cwd: "/", timeoutMs: 10_000 });
+  // The text goes on stdin: one argv string over 128 KiB is E2BIG, and a review brief sent with a prompt is bigger (fleet #431).
+  const saved = yield* proc.run("node", ["-e", `const fs=require('node:fs');const text=fs.readFileSync(0,'utf8');fs.mkdirSync(process.argv[1],{recursive:true});const p=process.argv[2];const fd=fs.openSync(p,'wx+',0o600);
+try { fs.writeFileSync(fd,text); const s=fs.fstatSync(fd,{bigint:true});
+if(fs.readFileSync(p,'utf8')!==text||(s.mode&0o777n)!==0o600n)process.exitCode=1;
+else process.stdout.write(JSON.stringify({path:p,dev:String(s.dev),ino:String(s.ino)})); } finally { fs.closeSync(fd); }`, dir, path], { cwd: "/", timeoutMs: 10_000, input: script });
   if (saved.code !== 0) return yield* refusal();
   return yield* Effect.try({ try: () => {
     const file = decodeLaunchFile(JSON.parse(saved.stdout));

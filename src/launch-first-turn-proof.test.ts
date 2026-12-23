@@ -101,6 +101,13 @@ describe("first-turn journal boundary", () => {
     } finally { writeFileSync(release, ""); }
     await vi.waitFor(() => expect(readdirSync(dir).filter(file => file.startsWith("m-"))).toEqual([]));
   });
+  // rubicon-fitness, fleet #431: a 395 KB review brief sent with a prompt was one argv string, and Linux caps those at 128 KiB.
+  it("writes a launch file far bigger than one argv string allows", async () => {
+    const h = harness();
+    const text = "a line of the diff ✓\n".repeat(20_000);
+    const file = await runWith(h, writeLaunchFile(join(h.root, "large"), text, "prompt.txt"));
+    expect(readFileSync(file.path, "utf8")).toBe(text);
+  });
   it("reads the remote session and writes a verified private remote prompt through SSH", async () => {
     const { h, pane } = setup();
     const calls: string[] = [];
