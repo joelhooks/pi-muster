@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, rename
 import type { Dirent } from "node:fs";
 import { HerdrApiError } from "@joelhooks/pi-bellwether/herdr-client";
 import { sessionDirFor, shellQuote } from "./argv.ts";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1463,6 +1463,17 @@ describe("remote owner operations", () => {
     await expect(s.launch()).rejects.toThrow("machine remote: missing prerequisites");
     expect(s.remote.calls).toHaveLength(0);
   });
+  it("records a remote row's move to another session found in its pane", async () => {
+    const { s, launched } = await launchedFork();
+    const other = "01a0ff19-c75d-74c5-85d6-c269a2c1e18e";
+    const file = join(dirname(launched.row.sessionFile!), `2026-12-23T00-00-00-000Z_${other}.jsonl`);
+    writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: other, timestamp: "2026-12-23T00:00:00.000Z", cwd: launched.row.cwd }) + "\n");
+    s.remote.panes.get(launched.row.pane!.paneId)!.agent_session!.value = file;
+    const row = (await s.run(projectStatus(s.dir))).project.agents.find(agent => agent.name === launched.row.name)!;
+    expect(row).toMatchObject({ sessionId: other, sessionFile: file });
+    expect(row.events?.filter(event => event.type === "SESSION_REBOUND").map(event => event.detail)).toEqual([
+      `${launched.row.sessionId} -> ${other}: a status pass found this session in the row's pane ${launched.row.pane!.paneId} on remote`]);
+  });
   it("rebinds moved remote sessions before the next pass can nudge", async () => {
     const { s, launched } = await launchedFork();
     const pane = s.remote.panes.get(launched.row.pane!.paneId)!;
@@ -2111,11 +2122,12 @@ describe("remote owner operations", () => {
   });
 });
 
-it("lists a row's sessions newest first from its restart and foreign-adopt events", () => {
-  expect(sessionChain({ sessionId: "c", events: [
+it("lists a row's sessions newest first from its restart, foreign-adopt and rebind events", () => {
+  expect(sessionChain({ sessionId: "d", events: [
     { type: "RESTARTED", at: "1", detail: "a -> b onto 123" }, { type: "LAUNCHED", at: "2", detail: "x -> y" },
     { type: "ADOPT_FOREIGN", at: "3", detail: "b -> c: Joel: desk now" },
-  ] })).toEqual(["c", "b", "a"]);
+    { type: "SESSION_REBOUND", at: "4", detail: "c -> d: a status pass found this session in the row's pane w1:p1" },
+  ] })).toEqual(["d", "c", "b", "a"]);
   expect(sessionChain({ sessionId: "only" })).toEqual(["only"]);
 });
 

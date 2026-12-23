@@ -226,6 +226,8 @@ describe("restart source proof", () => {
     const result = await s.run(agentLaunch(s.dir, { ...opts, session: live.sessionId }));
     expect(result.row.state).toBe("running");
     expect(result.row.parentSessionFile).toBe(live.sessionFile);
+    expect(result.row.events?.filter(event => event.type !== "SCRATCH_OWNED").map(event => [event.type, event.detail.split(/:? (?:restart|onto) /)[0]])).toEqual([
+      ["SESSION_REBOUND", `old-session -> ${live.sessionId}`], ["RESTARTED", `${live.sessionId} -> ${result.row.sessionId}`]]);
     expect(s.host.panes.get(live.pane!.paneId)?.terminal_id).toBe(live.pane!.terminalId);
   });
 });

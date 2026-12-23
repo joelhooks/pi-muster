@@ -1353,16 +1353,22 @@ export const ingestRemotePackets = (dir: string, owner?: string, timeoutMs = 30_
   return { notes, failedMachines };
 });
 
-/** Every session a row has run as, current first: restarts and foreign adopts record `<old> -> <new>` on the row. */
+/** Every session a row has run as, current first: restarts, foreign adopts and rebinds record `<old> -> <new>` on the row. */
 export function sessionChain(row: Pick<AgentRow, "sessionId" | "events">): string[] {
   const ids = [row.sessionId];
   for (const event of [...(row.events ?? [])].reverse()) {
-    if (event.type !== "RESTARTED" && event.type !== "ADOPT_FOREIGN") continue;
+    if (!["RESTARTED", "ADOPT_FOREIGN", SESSION_REBOUND].includes(event.type)) continue;
     const match = /^(\S+) -> (\S+?):?(?:\s|$)/.exec(event.detail ?? "");
     for (const id of match ? [match[2]!, match[1]!] : []) if (!ids.includes(id)) ids.push(id);
   }
   return ids;
 }
+
+/** MacLeod, 2026-12-23: a status pass moved a row to another Pi session with no record, and Dream reads this history to
+ * decide which sessions hold Joel's words. Its own type, never RESTARTED: nothing here proves the new session continues the old. */
+const SESSION_REBOUND = "SESSION_REBOUND";
+const reboundEvents = (from: string, to: string, at: string, why: string) =>
+  from === to ? [] : [{ type: SESSION_REBOUND, at, detail: `${from} -> ${to}: ${why}` }];
 
 const watchdogProbeRows = (project: Project, rows: readonly AgentRow[], sessionId: string) => rows.map(row => {
   const packets = project.packets.filter(packet => !packet.peon && packet.agent === row.name);
@@ -1463,8 +1469,11 @@ const readoptRow = (dir: string, row: AgentRow, pane: PaneInfo, session: { sessi
       return yield* input("adopt refused: previous session is still bound to another row; resolve the duplicate before retrying");
     }
     const withAdoptedRow = (next: AgentRow) => movePeonOwners(withRow(project, next), latest.sessionId, next.sessionId, next.updatedAt);
+    const events = [...(latest.events ?? []), ...(audit
+      ? [{ type: "ADOPT_FOREIGN", at: iso(env), detail: `${latest.sessionId} -> ${session.sessionId}: ${audit}` }]
+      : reboundEvents(latest.sessionId, session.sessionId, iso(env), `adopted a fork of the row's own session in pane ${pane.pane_id}`))];
     if (preserveState) {
-      const next: AgentRow = { ...latest, ...session, pane: adoptionBinding(latest, pane), updatedAt: iso(env) };
+      const next: AgentRow = { ...latest, ...session, pane: adoptionBinding(latest, pane), ...(events.length ? { events } : {}), updatedAt: iso(env) };
       return [withAdoptedRow(next), next] as const;
     }
     const event: AgentEvent[] = latest.state === "running" ? [] : latest.state === "closed" ? [{ type: "REBIND" }] : [{ type: READOPT_STATES.includes(latest.state) && latest.state !== "interrupted" ? "ACTIVE" : "ADOPT" }];
@@ -1472,8 +1481,7 @@ const readoptRow = (dir: string, row: AgentRow, pane: PaneInfo, session: { sessi
     const selected = yield* sessionRestore(latest.profile, session.sessionFile, project, latest.role, (yield* loadRoster).roster, {}, latest.machine !== "local");
     const restore = latest.restore ? { ...latest.restore, argv: latest.restore.argv.map((arg, index, argv) =>
       argv[index - 1] === "--session" ? session.sessionFile : argv[index - 1] === "--session-id" ? session.sessionId : argv[index - 1] === "--model" ? `${selected.profile.model}:${selected.profile.thinking}` : arg) } : null;
-    const events = audit ? [...(latest.events ?? []), { type: "ADOPT_FOREIGN", at: iso(env), detail: `${latest.sessionId} -> ${session.sessionId}: ${audit}` }] : latest.events;
-    const next: AgentRow = { ...latest, ...session, pane: adoptionBinding(latest, pane), state, restore, ...(events ? { events } : {}), updatedAt: iso(env) };
+    const next: AgentRow = { ...latest, ...session, pane: adoptionBinding(latest, pane), state, restore, ...(events.length ? { events } : {}), updatedAt: iso(env) };
     return [withAdoptedRow(next), next] as const;
   }));
   if (row.sessionId !== adopted.sessionId) {
@@ -1806,7 +1814,8 @@ const remoteStatusRow = (dir: string, project: Project, row: AgentRow, act: bool
       const adopt = !failedModel && matches && ["launching", "failed"].includes(row.state);
       if (adopt && act && mine) current = yield* patchRow(dir, row.name, row.state, [{ type: "ADOPT" }], { sessionFile: file });
       if (act && mine && (pane.pane_id !== row.pane.paneId || (file && file !== current.sessionFile && !["launching", "failed"].includes(current.state)))) {
-        current = yield* patchRow(dir, row.name, current.state, [], { pane: { ...row.pane, paneId: pane.pane_id, tabId: pane.tab_id }, ...(file ? { sessionFile: file, sessionId: sessionIdFromFile(file) ?? row.sessionId } : {}) });
+        current = yield* patchRow(dir, row.name, current.state, [], { pane: { ...row.pane, paneId: pane.pane_id, tabId: pane.tab_id }, ...(file ? { sessionFile: file, sessionId: sessionIdFromFile(file) ?? row.sessionId } : {}) },
+          `a status pass found this session in the row's pane ${pane.pane_id} on ${row.machine}`);
       }
     }
     const mtime = current.sessionFile ? mtimes.get(`${row.machine}:${current.sessionFile}`) ?? null : null;
@@ -2070,7 +2079,7 @@ const restoreSleepMode = (row: AgentRow, wake?: WakeLaunch): AgentRow => {
   const { wakeBlock: _block, journalReadFailures: _failures, ...sleep } = row.sleep;
   return { ...row, sleep };
 };
-const patchRow = (dir: string, name: string, expected: AgentRow["state"] | null, events: readonly AgentEvent[], patch: Partial<AgentRow> = {}) =>
+const patchRow = (dir: string, name: string, expected: AgentRow["state"] | null, events: readonly AgentEvent[], patch: Partial<AgentRow> = {}, rebound?: string) =>
   Effect.gen(function* () {
     const env = yield* MusterEnv;
     return yield* mutate(dir, (project) =>
@@ -2086,7 +2095,9 @@ const patchRow = (dir: string, name: string, expected: AgentRow["state"] | null,
           });
         }
         const state = yield* advance(row, events);
-        const next: AgentRow = { ...(state === "interrupted" || state === "closed" ? withoutSleep(row) : row), ...patch, state, updatedAt: iso(env) };
+        const moved = rebound ? reboundEvents(row.sessionId, patch.sessionId ?? row.sessionId, iso(env), rebound) : [];
+        const next: AgentRow = { ...(state === "interrupted" || state === "closed" ? withoutSleep(row) : row), ...patch, state, updatedAt: iso(env),
+          ...(moved.length ? { events: [...(patch.events ?? row.events ?? []), ...moved] } : {}) };
         return [withRow(project, next), next] as const;
       }),
     );
@@ -4001,7 +4012,8 @@ try {
       if (loadout.note) notes.push(loadout.note);
       if (loadout.failure) return yield* input(`restart failed before rebind: ${loadout.failure}; old agent untouched. Fix ${toolListSource(project, old)}, then restart again`);
       row = { ...row, state, sessionId: id, sessionFile: wait.sessionFile, pane: binding, restarts: old.restarts + 1, delivery: "proven", updatedAt: iso(env),
-        events: [...(row.events ?? []), { type: "RESTARTED", at: iso(env), detail: `${old.sessionId} -> ${id} onto ${sha}${distilled.detail ? `; ${distilled.detail}` : ""}` },
+        events: [...(row.events ?? []), ...reboundEvents(recorded.sessionId, old.sessionId, iso(env), `restart of a closed row was given this session in pane ${oldPane.paneId}`),
+          { type: "RESTARTED", at: iso(env), detail: `${old.sessionId} -> ${id} onto ${sha}${distilled.detail ? `; ${distilled.detail}` : ""}` },
           ...(sleeping ? [{ type: "SLEEP", at: iso(env), detail: `drain window ${row.sleep?.minutes} min; opted in by ${env.sessionId}` }] : [])],
         restore: { cwd: old.cwd, argv: [...(!machine && wrap.length ? [...wrap, "pi"] : []), ...buildArgv({ kind: "restore", sessionId: id, sessionFile: wait.sessionFile, parentSessionFile: null, profile, musterExtension: launchProject.musterExtension })], env: withoutSuccession({ ...environment, ...(!machine && wrap.length ? localScopeEnv(project, { ...row, sessionId: id, pane: binding }) : {}) }) } };
       const stillOld = yield* locatePane(oldPane);
@@ -7541,7 +7553,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         current = yield* patchRow(dir, row.name, current.state, [], {
           sessionFile: herdrFile,
           sessionId: sessionIdFromFile(herdrFile) ?? current.sessionId,
-        }).pipe(Effect.catch(() => Effect.succeed(current)));
+        }, `a status pass found this session in the row's pane ${pane.pane_id}`).pipe(Effect.catch(() => Effect.succeed(current)));
       }
       const file = current.sessionFile;
       const mtime = file ? sessionMtimeMs(file) : null;

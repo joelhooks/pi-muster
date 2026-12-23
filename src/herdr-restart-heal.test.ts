@@ -510,3 +510,49 @@ describe("agent_close and armed pi-until watches", () => {
     expect((await runWith(s.h, agentClose(s.dir, { name: "worker" }))).row.state).toBe("closed");
   });
 });
+
+// MacLeod, 2026-12-23: Dream reads a row's history to decide which sessions hold Joel's words, and these moves left no trace.
+describe("a row that changes session without a restart records it", () => {
+  const OTHER = "01a0ff19-c75d-74c5-85d6-c269a2c1e18e";
+  const journal = (s: Awaited<ReturnType<typeof setup>>, extra: object = {}) => {
+    const file = join(s.h.root, `2026-12-23T00-00-00-000Z_${OTHER}.jsonl`);
+    writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: OTHER, timestamp: "2026-12-23T00:00:00.000Z", cwd: s.dir, ...extra }) + "\n");
+    s.pane.agent_session = { source: "pi", agent: "pi", kind: "path", value: file };
+    return file;
+  };
+  const moves = (row: AgentRow) => (row.events ?? []).filter(event => event.type === "SESSION_REBOUND");
+
+  it("when a status pass finds another session in the row's own pane", async () => {
+    const s = await setup("running");
+    await runWith(s.h, projectStatus(s.dir, { act: true }));
+    expect(moves(await s.saved())).toEqual([]);
+    await s.patch({ events: [{ type: "RESTARTED", at: "2026-12-22T00:00:00.000Z", detail: `older -> ${s.row.sessionId} onto abc` }] });
+    const file = journal(s);
+    await runWith(s.h, projectStatus(s.dir, { act: false }));
+    expect((await s.saved()).sessionId).toBe(s.row.sessionId);
+    await runWith(s.h, projectStatus(s.dir, { act: true }));
+    await runWith(s.h, projectStatus(s.dir, { act: true }));
+    const saved = await s.saved();
+    expect(saved).toMatchObject({ sessionId: OTHER, sessionFile: file });
+    expect(saved.events?.map(event => event.type)).toEqual(["RESTARTED", "SESSION_REBOUND"]);
+    expect(moves(saved)[0]!.detail).toBe(`${s.row.sessionId} -> ${OTHER}: a status pass found this session in the row's pane ${s.pane.pane_id}`);
+    s.untouched();
+  });
+
+  it("when a pass re-adopts a fork of the row's own session", async () => {
+    const s = await setup("interrupted");
+    journal(s, { parentSession: s.row.sessionFile });
+    await runWith(s.h, projectStatus(s.dir, { act: true }));
+    const saved = await s.saved();
+    expect(saved.sessionId).toBe(OTHER);
+    expect(moves(saved).map(event => event.detail)).toEqual([`${s.row.sessionId} -> ${OTHER}: adopted a fork of the row's own session in pane ${s.pane.pane_id}`]);
+  });
+
+  it("but not when the pane moves and the session stays", async () => {
+    const s = await setup("interrupted");
+    await runWith(s.h, projectStatus(s.dir, { act: true }));
+    const saved = await s.saved();
+    expect(saved).toMatchObject({ state: "running", sessionId: s.row.sessionId });
+    expect(moves(saved)).toEqual([]);
+  });
+});
