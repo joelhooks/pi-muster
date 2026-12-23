@@ -1084,7 +1084,8 @@ const settleScratch = (dir: string, name: string, { takeover = false, dryRun = f
   const copied: string[] = [];
   const kept = (why: string) => ({ result: "kept" as const, why });
   const request = { path, root: scratchRoot(env.home), slug: project.slug, name: row.name, source: sourceOf(project, project.lanes.find(lane => lane.slug === row.lane), row),
-    temporary: [...TEMP_ROOTS, "/var/tmp", "/dev/shm", tmpdir(), join(env.home, ".cache")] };
+    temporary: [...TEMP_ROOTS, "/var/tmp", "/dev/shm", tmpdir(), join(env.home, ".cache"), ...(row.clone ? [row.cwd] : [])],
+    clones: project.agents.filter(other => other.name !== name && other.machine === "local" && other.clone).map(other => other.cwd) };
   const script = (action: "prove" | "remove") => Effect.gen(function* () {
     const run = yield* proc.run(process.execPath, ["--import", import.meta.resolve("tsx"), SCRATCH_REMOVE_FILE], { cwd: "/", timeoutMs: SCRATCH_REMOVE_TIMEOUT_MS, input: JSON.stringify({ action, ...request }) });
     return yield* decodeWith(() => decodeScratchVerdict(run.stdout), null);

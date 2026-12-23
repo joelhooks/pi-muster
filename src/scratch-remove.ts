@@ -14,8 +14,11 @@ import { isScratchTranscript } from "./transcript-path.ts";
 interface Request {
   readonly action: "prove" | "remove";
   readonly path: string; readonly root: string; readonly slug: string; readonly name: string; readonly source: string;
-  /** Folders that get cleaned out. A local repo in one of them is no safe second home. */
+  /** Folders that get cleaned out, the row's own clone included: its close removes that next. A local repo in one of them
+   * is no safe second home. */
   readonly temporary: readonly string[];
+  /** Other rows' clones, which may borrow git objects from a checkout in here. */
+  readonly clones: readonly string[];
 }
 type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result: "proved"; files: number; bytes: number } | { result: "removed"; files: number; bytes: number };
 
@@ -23,6 +26,8 @@ type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result
 class Keep extends Error {}
 
 const PROOF_MS = 120_000;
+/** Checkouts sit near the top of a scratch folder; looking deeper would mean walking every install. */
+const BORROWER_DEPTH = 3;
 const HOLDER_TRIES = 10;
 const HOLDER_WAIT_MS = 300;
 const REASONS_SHOWN = 3;
@@ -201,6 +206,9 @@ function askRemote(url: string) {
   return remote;
 }
 
+/** A repo here can be deleted next, so nothing it holds is safe yet. */
+const cleanedOut = (at: string, root: string) => [root, ...request.temporary.flatMap((dir) => [resolve(dir), real(dir) ?? dir])].some((dir) => inside(at, dir));
+
 /** Every commit named here must be in the source repo or on a remote. */
 function requireElsewhere(gitDir: string, tips: ReadonlyMap<string, string>, root: string) {
   const left = new Map(tips);
@@ -216,7 +224,6 @@ function requireElsewhere(gitDir: string, tips: ReadonlyMap<string, string>, roo
     // Another scratch folder can be removed next, so nothing under the root is a safe second home.
     if (source && !inside(source, root)) prove(reachable(source, shas(), ANY_REF));
   }
-  const temporary = [root, ...request.temporary.flatMap((dir) => [resolve(dir), real(dir) ?? dir])];
   const unread: string[] = [];
   if (left.size > 0) {
     const config = git([`--git-dir=${gitDir}`, "config", "-z", "--get-regexp", "^remote\\..*\\.url$"]) ?? "";
@@ -230,7 +237,7 @@ function requireElsewhere(gitDir: string, tips: ReadonlyMap<string, string>, roo
         const repo = localRepo(path);
         if (repo !== undefined && repo === source) continue;
         const at = repo ?? real(path) ?? normalize(path);
-        if (temporary.some((dir) => inside(at, dir))) unread.push(`${name} is in a temporary folder`);
+        if (cleanedOut(at, root)) unread.push(`${name} is in a temporary folder`);
         else if (repo) prove(reachable(repo, shas(), OWN_REFS));
         else unread.push(`${name} could not be read`);
         continue;
@@ -338,9 +345,9 @@ function prove(top: string, root: string): Found {
         if (!found.gitDirs.includes(common)) throw new Keep(`the repo it uses, ${relative(top, common)}, was not checked`);
         return;
       }
-      // The repo outlives this folder; only this worktree's own HEAD does not.
+      // The repo usually outlives this folder; only this worktree's own HEAD does not.
       const head = headOf(join(dir, ".git"));
-      if (head && !reachable(common, [head], OWN_REFS).has(head)) requireElsewhere(common, new Map([["HEAD", head]]), root);
+      if (head && (cleanedOut(common, root) || !reachable(common, [head], OWN_REFS).has(head))) requireElsewhere(common, new Map([["HEAD", head]]), root);
     });
     for (const gitDir of found.gitDirs) {
       const label = basename(gitDir) === ".git" ? dirname(gitDir) : gitDir;
@@ -393,6 +400,30 @@ function requireUnused(top: string, names: readonly string[]) {
   }
 }
 
+/** Another checkout that reads git objects out of `top` breaks when it goes, and no process or dirty file shows that
+ * (front-desk, 2026-12-23: an open judge's seven copies borrowed from a closed row's folder). */
+function requireNotLent(top: string, root: string) {
+  const borrows = (gitDir: string) => {
+    const objects = join(gitDir, "objects");
+    let lines: string[];
+    try { lines = readFileSync(join(objects, "info/alternates"), "utf8").split("\n"); } catch { return false; }
+    return lines.some((line) => { const at = resolve(objects, line); return line !== "" && inside(real(at) ?? at, top); });
+  };
+  const check = (dir: string) => {
+    if (borrows(join(dir, ".git")) || borrows(dir)) throw new Keep(`${dir} borrows git objects from it`);
+  };
+  for (const clone of request.clones) check(clone);
+  const subfolders = (dir: string) => {
+    try { return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name !== "node_modules").map((entry) => join(dir, entry.name)); }
+    catch { return []; }
+  };
+  let level = subfolders(root).filter((dir) => !basename(dir).startsWith(".")).flatMap(subfolders).filter((dir) => dir !== top);
+  for (let depth = 0; depth <= BORROWER_DEPTH; depth++) {
+    for (const dir of level) check(dir);
+    level = depth === BORROWER_DEPTH ? [] : level.filter((dir) => !existsSync(join(dir, ".git")) && !looksLikeGitDir(dir)).flatMap(subfolders);
+  }
+}
+
 /** A bind mount from the same filesystem has the same device number, and deleting through it empties someone else's folder. */
 function requireNoMount(top: string) {
   if (process.platform !== "linux") return;
@@ -421,6 +452,7 @@ function decide(): Verdict {
   if (action === "prove") {
     clearStaleProofs(realRoot);
     requireUnused(top, [top, path]);
+    requireNotLent(top, realRoot);
     const { files, bytes } = prove(top, realRoot);
     requireUnused(top, [top, path]);
     return { result: "proved", files, bytes };

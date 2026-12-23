@@ -59,7 +59,11 @@ it("checks scratch before it removes the clone that scratch borrows from", async
   const order: string[] = [];
   const run = f.h.proc.run;
   Object.assign(f.h.proc, { run: ((command, args, options) => {
-    if (options?.input?.includes('"action":"prove"')) order.push("scratch");
+    if (options?.input?.includes('"action":"prove"')) {
+      order.push("scratch");
+      // The clone goes next, so a commit only it holds must not count as saved.
+      expect(JSON.parse(options.input).temporary).toContain(f.row.cwd);
+    }
     if (args[0] === "remove") order.push("clone");
     return run(command, args, options);
   }) as typeof run });

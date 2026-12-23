@@ -26,7 +26,7 @@ function setup() {
     sh(repo, "commit", "-q", "-m", file);
     return sh(repo, "rev-parse", "HEAD").trim();
   };
-  const request = { path, root, slug: "proj", name: "worker", source, temporary: [join(home, ".cache"), join(home, "tmp")] };
+  const request = { path, root, slug: "proj", name: "worker", source, temporary: [join(home, ".cache"), join(home, "tmp")], clones: [join(home, "other-clone")] };
   const ask = (action: "prove" | "remove", extra: Record<string, unknown> = {}, env: Record<string, string> = {}) => decodeScratchVerdict(execFileSync("node", [SCRIPT], {
     cwd: "/", encoding: "utf8", input: JSON.stringify({ action, ...request, ...extra }), env: { ...process.env, ...env },
   }));
@@ -342,6 +342,35 @@ describe("a closed row's scratch folder", () => {
     }
     s.kept(/repo: refs\/heads\/main.*not in the source repo/);
     sh(repo, "reset", "-q", "--hard", "HEAD~1");
+    s.removed();
+  });
+
+  it.each([["another row's scratch", ".cache/muster-scratch/proj/judge-00000000/copies/review"], ["another project's scratch", ".cache/muster-scratch/other/judge-00000000/review"], ["another row's clone", "other-clone"]])(
+    "is kept while %s borrows its git objects", (_, at) => {
+      const s = setup();
+      const lender = s.clone();
+      const borrower = join(s.home, at);
+      mkdirSync(dirname(borrower), { recursive: true });
+      sh(s.home, "clone", "-q", "--shared", lender, borrower);
+      s.kept(/borrows git objects from it/);
+      rmSync(borrower, { recursive: true });
+      s.removed();
+    });
+
+  it("is removed when its own checkouts borrow from each other", () => {
+    const s = setup();
+    sh(s.home, "clone", "-q", "--shared", s.clone("one"), join(s.path, "two"));
+    s.removed();
+  });
+
+  it("does not count a worktree's commit as safe in the row's own clone, which goes next", () => {
+    const s = setup();
+    const clone = join(s.home, "worker-clone");
+    sh(s.home, "clone", "-q", s.source, clone);
+    const tree = join(s.path, "tree");
+    sh(clone, "worktree", "add", "-q", "--detach", tree);
+    sh(clone, "tag", "judge", s.commit(tree));
+    s.kept(/HEAD.*not in the source repo or on a remote/, { temporary: [...s.request.temporary, clone] });
     s.removed();
   });
 
