@@ -160,6 +160,7 @@ export const makeLiveProc = (spawnFile: typeof execFile = execFile): ProcShape =
       // invalid argument value); a throw inside this Effect.sync would escape as a Defect.
       let child: ChildProcess;
       let stdinFailure: Error | undefined;
+      let undelivered = Boolean(options.input);
       const env = { ...process.env, ...options.env };
       try { child = spawnFile(
         command,
@@ -186,8 +187,8 @@ export const makeLiveProc = (spawnFile: typeof execFile = execFile): ProcShape =
             return;
           }
           // A child that exits 0 without reading all its input did not do the work it was given.
-          if (!err && stdinFailure) {
-            complete(Effect.fail(new ProcError({ command: [command, ...args].join(" ").slice(0, 300), code: null, stderr: String(stderr ?? ""), message: `${command} exited before reading its stdin: ${stdinFailure.message}` })));
+          if (!err && (stdinFailure || undelivered)) {
+            complete(Effect.fail(new ProcError({ command: [command, ...args].join(" ").slice(0, 300), code: null, stderr: String(stderr ?? ""), message: `${command} exited before reading its stdin: ${stdinFailure?.message ?? "part of the input was never sent"}` })));
             return;
           }
           complete(Effect.succeed({ code: err ? Number(err.code ?? 1) : 0, stdout: String(stdout), stderr: String(stderr) }));
@@ -198,8 +199,10 @@ export const makeLiveProc = (spawnFile: typeof execFile = execFile): ProcShape =
       }
       // An early exit with unread input raises EPIPE on stdin; unhandled, it would crash the process.
       child.stdin?.on("error", error => { stdinFailure = error; });
-      if (options.input !== undefined) child.stdin?.end(options.input);
-      else child.stdin?.end();
+      // Node can see the exit before the EPIPE; it then destroys stdin with no 'error' (6% of 16 parallel runs, 2026-12-23).
+      // The write callback succeeds only once the kernel has taken every byte, so it tells the two apart.
+      if (options.input) child.stdin?.write(options.input, error => { if (!error) undelivered = false; });
+      child.stdin?.end();
       const reaped = new Promise<void>(resolve => {
         child.once("exit", () => resolve());
         child.once("error", () => { if (child.pid === undefined) resolve(); });

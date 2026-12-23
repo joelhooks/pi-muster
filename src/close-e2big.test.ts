@@ -112,6 +112,15 @@ it("turns an early child exit with 1 MB of unread input into a typed failure", a
   expect(failure.message).toContain("before reading its stdin");
 });
 
+// Under load Node saw the exit first and dropped the input with no 'error', so one run in sixteen came back as success.
+it("never calls unread input a success, or read input a failure, across many children at once", async () => {
+  const input = "y".repeat(1024 * 1024);
+  const outcomes = (script: string) => Effect.runPromise(Effect.forEach(Array.from({ length: 320 }), () =>
+    liveProc.run("sh", ["-c", script], { cwd: "/", input }).pipe(Effect.match({ onFailure: error => error.message.includes("before reading its stdin") ? "unread" : error.message, onSuccess: () => "ok" })), { concurrency: 16 }));
+  expect(new Set(await outcomes("exit 0"))).toEqual(new Set(["unread"]));
+  expect(new Set(await outcomes(`head -c ${input.length} >/dev/null`))).toEqual(new Set(["ok"]));
+}, 60_000);
+
 it("still returns a failing child's exit code when its input was unread", async () => {
   const input = "y".repeat(1024 * 1024);
   const result = await Effect.runPromise(liveProc.run("sh", ["-c", "echo no >&2; exit 3"], { cwd: "/", input }));
