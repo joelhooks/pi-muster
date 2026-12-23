@@ -1,5 +1,10 @@
 import type { Project, TurnRecord } from "./domain.ts";
 
+/** The run is over. pi-ratking reports one that failed as blocked, with one of these reasons (fleet #438); a blocked record
+ * for an approval or an ask is a run still going. */
+const ended = (record: TurnRecord) => record.state === "done" ||
+  (record.state === "blocked" && /^(?:error|length): /.test(record.reason ?? ""));
+
 /** In-process turn evidence for tokens and launch proof; pi-ratking renders the owner notice. */
 export class TurnLog {
   private records = new Map<string, TurnRecord>();
@@ -15,10 +20,10 @@ export class TurnLog {
     for (const listener of this.listeners) listener(record);
   }
 
-  /** True on a working record since sinceMs; with ranAfterBusy, a done record since then counts too. */
+  /** True on a working record since sinceMs; with ranAfterBusy, a record since then that ends the run counts too. */
   waitWorking(agent: string, sinceMs: number, timeoutMs: number, ranAfterBusy = false): Promise<boolean> {
     const matches = (record: TurnRecord | undefined) => record?.agent === agent &&
-      (record.state === "working" || (ranAfterBusy && record.state === "done")) && Date.parse(record.at) >= sinceMs - 2000;
+      (record.state === "working" || (ranAfterBusy && ended(record))) && Date.parse(record.at) >= sinceMs - 2000;
     if (matches(this.latest(agent))) return Promise.resolve(true);
     return new Promise(resolve => {
       const finish = (working: boolean) => {
