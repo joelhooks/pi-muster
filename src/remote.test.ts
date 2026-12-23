@@ -146,7 +146,7 @@ async function wakeFixture() {
 
 // Execute the cleanup probe through the SSH fake, with private proc/cgroup and command fixtures.
 // Never let these tests invoke the host's systemctl or sudo.
-async function scopeFixture(options: { live?: boolean; foreign?: boolean; ambiguous?: boolean; staleTwin?: boolean; failStop?: boolean; unreadable?: boolean; slice?: string; description?: string; cleanEnv?: boolean; orphanInClone?: boolean; user?: boolean; invalidGroup?: boolean; wrongPane?: boolean; wrongTerminal?: boolean; wrongArg?: boolean; titled?: boolean } = {}) {
+async function scopeFixture(options: { live?: boolean; foreign?: boolean; ambiguous?: boolean; staleTwin?: boolean; failStop?: boolean; unreadable?: boolean; slice?: string; description?: string; cleanEnv?: boolean; orphanInClone?: boolean; user?: boolean; invalidGroup?: boolean; wrongPane?: boolean; wrongTerminal?: boolean; wrongArg?: boolean; titled?: boolean; exits?: "pi" | "scope" } = {}) {
   const { s, launched } = await launchedFork();
   const row = options.user ? { ...launched.row, machine: "local" as const, restore: { cwd: launched.row.cwd, argv: [], env: { MUSTER_REMOTE_ROW: "wrapped" } } } : launched.row;
   if (options.user) await s.run(mutate(s.dir, project => Effect.succeed([{ ...project, agents: project.agents.map(agent => agent.name === row.name ? { ...row, pane: null } : agent) }, undefined] as const)));
@@ -175,7 +175,12 @@ async function scopeFixture(options: { live?: boolean; foreign?: boolean; ambigu
 const fs=require('node:fs'); const args=process.argv.slice(2);
 const user=args[0]==='--user'; if(user) args.shift();
 if(user!==${Boolean(options.user)}) process.exit(1);
-if(args[0]==='list-units') console.log(JSON.stringify(${JSON.stringify(units.map(unit => ({ unit })))}));
+if(args[0]==='list-units') {
+  // The Pi reads as live once; by the second look it has exited, alone or with its whole scope.
+  const again=fs.existsSync(${JSON.stringify(join(root, "listed"))}); fs.writeFileSync(${JSON.stringify(join(root, "listed"))},'');
+  if(again && ${JSON.stringify(options.exits ?? null)}==='pi') fs.writeFileSync(${JSON.stringify(join(cgroup, "child/cgroup.procs"))},'');
+  console.log(JSON.stringify(${JSON.stringify(units.map(unit => ({ unit })))}.filter(entry=>!(again && ${JSON.stringify(options.exits ?? null)}==='scope' && entry.unit===${JSON.stringify(unit)}))));
+}
 else if(args[0]==='show') {
   if(args[1]!=='--property=Slice,ActiveState,ControlGroup,Description') process.exit(2);
   if(args[2]===${JSON.stringify(twin)}) { console.log(${JSON.stringify(`Slice=fleet-workers.slice
@@ -198,7 +203,8 @@ else process.exit(2);
     }
     if (command !== (options.user ? "node" : "ssh") || !args.at(-1)?.includes("const {row,project}=")) return original(command, args, opts);
     // Preserve the actual probe and SSH boundary; only relocate kernel files and command lookup.
-    const script = args.at(-1)!.replaceAll("/sys/fs/cgroup", join(root, "cgroup")).replaceAll("/proc/", join(root, "proc") + "/");
+    const script = args.at(-1)!.replaceAll("/sys/fs/cgroup", join(root, "cgroup")).replaceAll("/proc/", join(root, "proc") + "/")
+      .replace("exitWaitMs=5000", `exitWaitMs=${options.exits ? 5000 : 300}`);
     s.calls.push({ command, args });
     return liveProc.run(options.user ? process.execPath : "sh", options.user ? [...args.slice(0, -1), script] : ["-c", script], { ...opts, cwd: s.h.home, env: { PATH: `${bin}:${process.env.PATH}` } });
   });
@@ -316,6 +322,17 @@ describe("remote close scope cleanup", () => {
     const result = await f.s.run(agentClose(f.s.dir, { name: f.row.name }));
     expect(result.row.state).toBe("closed"); expect(f.stops()).toEqual([]);
     expect(result.notes.join(" ")).toMatch(/scope kept|scope cleanup incomplete/);
+  });
+  // KITT, 2026-12-23: closing xoembed said "live Pi in scope; left running" while its Pi was still exiting; nothing stayed.
+  it.each([
+    ["leaves children behind", "pi", true, /scope stopped: /],
+    ["takes its scope with it", "scope", false, /scope ended with its Pi/],
+  ] as const)("waits for a Pi that is still exiting when it %s", async (_label, exits, stopped, note) => {
+    const f = await scopeFixture({ live: true, exits });
+    const result = await f.s.run(agentClose(f.s.dir, { name: f.row.name }));
+    expect(f.stops()).toEqual(stopped ? [f.unit] : []);
+    expect(result.notes.join(" ")).toMatch(note);
+    expect(result.notes.join(" ")).not.toContain("left running");
   });
   // Tin-Tin, #37 review: a scope left by an earlier session of the same row name is told apart by its Description.
   it("picks the scope whose Description names this session when an older same-name scope exists", async () => {

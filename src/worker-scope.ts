@@ -69,7 +69,7 @@ const inspect=user=>{
   }
 };
 const note=text=>process.stdout.write(text);
-try {
+const scopes=()=>{
   const found=[];
   let unproven;
   for (const user of managers) {
@@ -77,12 +77,29 @@ try {
     if (match?.unproven) unproven=match.unproven;
     else if (match) found.push(match);
   }
+  return {found,unproven};
+};
+// KITT, 2026-12-23: the pane closes just before this runs, so a Pi that is still exiting read as live and its scope was
+// reported left running. Give it a moment; one that stays keeps its scope as before.
+const exitWaitMs=5000;
+const settled=()=>{
+  const deadline=Date.now()+exitWaitMs;
+  for (let waited=false;;waited=true) {
+    try { return {...scopes(),waited}; }
+    catch (error) {
+      if (action!=='close' || error.message!=='live Pi in scope' || Date.now()>=deadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,250);
+    }
+  }
+};
+try {
+  const {found,unproven,waited}=settled();
   if (found.length>1) throw Error('ambiguous worker scopes');
   if (action==='restart') {
     if (found[0]?.matchedPi===1) note('proven');
   }
   else if (action!=='close') throw Error('unknown scope action');
-  else if (!found.length) note(unproven ?? 'scope cleanup: no matching worker scope for '+row.name);
+  else if (!found.length) note(unproven ?? (waited ? 'scope ended with its Pi: '+row.name : 'scope cleanup: no matching worker scope for '+row.name));
   else {
     const {unit,user}=found[0];
     if (user) run('systemctl',['--user','stop',unit]);
