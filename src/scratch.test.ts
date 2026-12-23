@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AgentRow } from "./domain.ts";
-import { agentClose, agentLaunchForeground as agentLaunch, laneOpen, packetReport, projectOpen } from "./ops.ts";
+import { agentClose, agentLaunchForeground as agentLaunch, laneOpen, packetReport, projectOpen, sweepScratch } from "./ops.ts";
 import { SCRATCH_NOTE_FILE, SCRATCH_REMOVE_FILE, newScratchPath, ownedScratch, recordedScratch, removingPath } from "./scratch.ts";
 import { load, mutate } from "./store.ts";
 import { harness, makeRepo, runWith, sh } from "./test-support.ts";
@@ -284,4 +284,34 @@ it("reads the recorded path from events only", () => {
   const removed = { events: [owned, { type: "SCRATCH_REMOVED", at, detail: "gone" }] };
   expect(ownedScratch(removed)).toBeNull();
   expect(recordedScratch(removed)).toBe(path);
+});
+
+it("a sweep settles another owner's closed rows, leaves open and fresh ones, and a dry run changes nothing", async () => {
+  const { h, dir, launch, row } = await setup();
+  const old = async (name: string) => {
+    const path = ownedScratch((await launch(name)).row)!;
+    writeFileSync(join(path, "notes"), "12345");
+    return path;
+  };
+  const [clear, dirty, open, fresh] = [await old("clear"), await old("dirty"), await old("open"), await old("fresh")];
+  sh(dir, "clone", "-q", dir, join(dirty, "repo"));
+  writeFileSync(join(dirty, "repo/unsaved.ts"), "x");
+  // As a desk on older code leaves them: closed, no clean-up tried.
+  for (const name of ["clear", "dirty", "fresh"]) h.herdr.panes.delete((await row(name)).pane!.paneId);
+  await runWith(h, mutate(dir, (project) => Effect.succeed([{ ...project, agents: project.agents.map((agent) => agent.name === "open" ? agent : { ...agent, state: "closed" as const, pane: null, owner: "another-desk",
+    updatedAt: new Date(h.now.getTime() - (agent.name === "fresh" ? 60_000 : 7_200_000)).toISOString() }) }, undefined] as const)));
+
+  const before = readFileSync(join(dir, ".brain/data/muster/project.json"), "utf8");
+  const dry = await runWith(h, sweepScratch(dir, true));
+  expect(dry.settled.map(({ row: name, verdict }) => [name, verdict.result])).toEqual([["clear", "proved"], ["dirty", "kept"]]);
+  expect(dry.settled[0]!.verdict).toEqual({ result: "proved", files: 1, bytes: 5 });
+  expect(readFileSync(join(dir, ".brain/data/muster/project.json"), "utf8")).toBe(before);
+  expect([clear, dirty, open, fresh].map((path) => existsSync(path))).toEqual([true, true, true, true]);
+
+  const swept = await runWith(h, sweepScratch(dir, false));
+  expect(swept.settled.map(({ row: name, verdict }) => [name, verdict.result])).toEqual([["clear", "removed"], ["dirty", "kept"]]);
+  expect([clear, dirty, open, fresh].map((path) => existsSync(path))).toEqual([false, true, true, true]);
+  expect(types(await row("clear"))).toEqual(["SCRATCH_OWNED", "SCRATCH_REMOVED"]);
+  expect((await row("dirty")).events?.at(-1)?.detail).toContain("repo: untracked unsaved.ts");
+  expect((await runWith(h, sweepScratch(dir, false))).settled.map(({ row: name }) => name)).toEqual(["dirty"]);
 });

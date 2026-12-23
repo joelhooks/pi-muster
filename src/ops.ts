@@ -36,7 +36,7 @@ import { appendDesk, deskRecord, queuePath, readDesk } from "./desk.ts";
 import { DESK_MIRROR_TIMEOUT_MS, deskMirrorAskId, deskMirrored, deskMirrorItem, sendDeskMirrorItem, withDeskAsker, type DeskPostChoice } from "./desk-inbox.ts";
 import type { DeskDecisionFields } from "./domain.ts";
 import { AUTOLAND_CAP, autolandDue, autolandEligible, findLanding, landingEvidence } from "./autoland.ts";
-import type { LaunchJob, RetainedLaunchFile, AgentRow, CheckOutcome, DeskItem, DeskKind, Lane, LaunchProfile, Mode, Packet, PacketGate, PeonPacketSource, PeonExportReceipt, PaneBinding, Project, RestoreCommand, Role, Thinking } from "./domain.ts";
+import type { LaunchJob, RetainedLaunchFile, AgentRow, CheckOutcome, DeskItem, DeskKind, Lane, LaunchProfile, Mode, Packet, PacketGate, PeonPacketSource, PeonExportReceipt, PaneBinding, Project, RestoreCommand, Role, ScratchVerdict, Thinking } from "./domain.ts";
 import { decodeWatchdogProbes, decodeWatchdogTails, decodePacketCorrection, decodePacketReportText, decodePeonIntake, GateReceipt, Project as ProjectSchema, SessionId, CACHE_WARM_CADENCE_MINUTES, MAX_CADENCE_MINUTES, TERMINAL_PACKET_STATES, decodeAgentName, decodeDeployLevel, decodeDeployRule, DEPLOY_RULE_CAPS, decodePolicy, decodeSlug, effectivePolicy, isTempPath, mergePolicy, policyComms, silenceLimits, unknownCommsNote } from "./domain.ts";
 import { GuardFailed, IllegalTransition, InputError, NotFound, PacketCheckFailed, ProcError, StoreError } from "./errors.ts";
 import { busyQueue, gatesLine } from "./fleet.ts";
@@ -1072,13 +1072,13 @@ const unfinishedIn = (project: Project, scratch: string) => {
 const SCRATCH_REMOVE_TIMEOUT_MS = 600_000;
 /** Removes a closed local row's scratch, or records why it stays. Judges left 159 GB of checkouts in ~/.cache/tmp because
  * no row owned them (2026-12). The row keeps a kept folder's path, so the janitor and a second close can find it. */
-const retireScratch = (dir: string, name: string, takeover = false) => Effect.gen(function* () {
+const settleScratch = (dir: string, name: string, { takeover = false, dryRun = false }: { takeover?: boolean; dryRun?: boolean } = {}) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const proc = yield* Proc;
   const project = yield* load(dir);
   const row = yield* findRow(project, name);
   const path = recordedScratch(row);
-  if (!path || row.machine !== "local" || row.state !== "closed" || (!ownedScratch(row) && !existsSync(path) && !existsSync(removingPath(path)))) return [] as string[];
+  if (!path || row.machine !== "local" || row.state !== "closed" || (!ownedScratch(row) && !existsSync(path) && !existsSync(removingPath(path)))) return null;
   const copied: string[] = [];
   const kept = (why: string) => ({ result: "kept" as const, why });
   const request = { path, root: scratchRoot(env.home), slug: project.slug, name: row.name, source: sourceOf(project, project.lanes.find(lane => lane.slug === row.lane), row),
@@ -1100,13 +1100,14 @@ const retireScratch = (dir: string, name: string, takeover = false) => Effect.ge
     // Close leaves a Pi running in a pane Muster did not open; it may still use the folder.
     const holder = restoreSessionHolder(row, yield* paneList());
     if (holder) return kept(`its Pi still runs in pane ${holder.pane_id}`);
+    if (dryRun && existsSync(removingPath(path))) return { result: "proved" as const, files: 0, bytes: 0 };
     // A removal that died halfway comes first: its rename target must be free, and it was already proved.
     const leftover = existsSync(removingPath(path)) ? yield* remove : { result: "absent" as const };
     if (leftover.result === "kept" || !existsSync(path)) return leftover;
     const open = unfinishedIn(project, path);
     if (open) return kept(open);
     const proof = yield* script("prove");
-    if (proof.result !== "proved") return proof;
+    if (proof.result !== "proved" || dryRun) return proof;
     // Finished packets keep their evidence: copy it out and point the packet at the copy.
     const saved = yield* whileUnchanged(current => {
       const files = packetFilesIn(current, path).filter(({ packet, file }) => TERMINAL_PACKET_STATES.includes(packet.state) && existsSync(file));
@@ -1132,6 +1133,7 @@ const retireScratch = (dir: string, name: string, takeover = false) => Effect.ge
     if (moved !== "moved") return kept(moved ?? SCRATCH_ROW_CHANGED);
     return yield* remove;
   }).pipe(Effect.catch(error => Effect.succeed(kept(`the check failed: ${error.message.slice(-200)}`))));
+  if (dryRun || verdict.result === "proved") return { path, verdict, notes: [] as string[] };
   const { type, note } = scratchOutcome(path, verdict);
   // A row restored since then has its own folder at this path; what happened to the old one is not its story.
   yield* whileUnchanged(current => {
@@ -1140,7 +1142,25 @@ const retireScratch = (dir: string, name: string, takeover = false) => Effect.ge
     if (prior?.type === type && prior.detail === note) return [current, true] as const;
     return [withRow(current, { ...latest, events: [...(latest.events ?? []), { type, at: iso(env), detail: note }] }), true] as const;
   });
-  return [note, ...copied];
+  return { path, verdict, notes: [note, ...copied] };
+});
+const retireScratch = (dir: string, name: string, takeover?: boolean) => settleScratch(dir, name, { takeover }).pipe(Effect.map(settled => settled?.notes ?? []));
+
+const SWEEP_AFTER_MS = 3_600_000;
+/** Settles the scratch of rows that are already closed. A close runs inside its desk's Pi, so a desk on older code never
+ * cleans up: 171 closed rows held 236 GB on sloat a day after the clean-up landed (2026-12-23). A timer runs this in a
+ * fresh process. It acts for every owner, because a closed row's folder is Muster's to remove and nothing else here is. */
+export const sweepScratch = (dir: string, dryRun: boolean) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const project = yield* load(dir);
+  const settled: Array<{ row: string; path: string; verdict: ScratchVerdict; notes: string[] }> = [];
+  for (const row of project.agents) {
+    // A recent close may still be at work on its own folder.
+    if (row.state !== "closed" || env.now().getTime() - Date.parse(row.updatedAt) < SWEEP_AFTER_MS) continue;
+    const one = yield* settleScratch(dir, row.name, { takeover: true, dryRun });
+    if (one) settled.push({ row: row.name, ...one });
+  }
+  return { slug: project.slug, settled };
 });
 
 /** Run on the pane's host (the restart caller already supplies that host's Proc). */

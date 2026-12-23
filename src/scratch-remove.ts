@@ -17,7 +17,7 @@ interface Request {
   /** Folders that get cleaned out. A local repo in one of them is no safe second home. */
   readonly temporary: readonly string[];
 }
-type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result: "proved" } | { result: "removed"; files: number; bytes: number };
+type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result: "proved"; files: number; bytes: number } | { result: "removed"; files: number; bytes: number };
 
 /** A reason to keep the folder. Messages reach a receipt, so they carry paths and ref names, never remote addresses. */
 class Keep extends Error {}
@@ -293,7 +293,7 @@ function requireRepoElsewhere(gitDir: string, hasCheckout: boolean, top: string,
   requireElsewhere(gitDir, tips, root);
 }
 
-function prove(top: string, root: string) {
+function prove(top: string, root: string): Found {
   const found = walk(top);
   const reasons = [...found.mounted, ...found.reasons];
   const attempt = <A>(dir: string, check: () => A): A | undefined => {
@@ -334,6 +334,7 @@ function prove(top: string, root: string) {
     }
   }
   if (reasons.length > 0) throw new Keep(reasons.slice(0, REASONS_SHOWN).join("; ") + (reasons.length > REASONS_SHOWN ? `; and ${reasons.length - REASONS_SHOWN} more` : ""));
+  return found;
 }
 
 // ---- the row's processes ----
@@ -406,9 +407,9 @@ function decide(): Verdict {
   if (action === "prove") {
     clearStaleProofs(realRoot);
     requireUnused(top, [top, path]);
-    prove(top, realRoot);
+    const { files, bytes } = prove(top, realRoot);
     requireUnused(top, [top, path]);
-    return { result: "proved" };
+    return { result: "proved", files, bytes };
   }
   // Command lines still say the old name, which a restored row may be using again.
   requireUnused(top, []);
