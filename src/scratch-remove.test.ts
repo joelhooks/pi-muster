@@ -357,6 +357,12 @@ describe("a closed row's scratch folder", () => {
       s.removed();
     });
 
+  it("answers a Pi on older code, which names no clones", () => {
+    const s = setup();
+    s.clone();
+    s.removed({ clones: undefined });
+  });
+
   it("is removed when its own checkouts borrow from each other", () => {
     const s = setup();
     sh(s.home, "clone", "-q", "--shared", s.clone("one"), join(s.path, "two"));

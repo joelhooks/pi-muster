@@ -17,8 +17,9 @@ interface Request {
   /** Folders that get cleaned out, the row's own clone included: its close removes that next. A local repo in one of them
    * is no safe second home. */
   readonly temporary: readonly string[];
-  /** Other rows' clones, which may borrow git objects from a checkout in here. */
-  readonly clones: readonly string[];
+  /** Other rows' clones, which may borrow git objects from a checkout in here. Missing when the caller is a Pi that
+   * loaded older code: it runs this file from disk, so new fields must be optional. */
+  readonly clones?: readonly string[];
 }
 type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result: "proved"; files: number; bytes: number } | { result: "removed"; files: number; bytes: number };
 
@@ -412,7 +413,7 @@ function requireNotLent(top: string, root: string) {
   const check = (dir: string) => {
     if (borrows(join(dir, ".git")) || borrows(dir)) throw new Keep(`${dir} borrows git objects from it`);
   };
-  for (const clone of request.clones) check(clone);
+  for (const clone of request.clones ?? []) check(clone);
   const subfolders = (dir: string) => {
     try { return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name !== "node_modules").map((entry) => join(dir, entry.name)); }
     catch { return []; }
