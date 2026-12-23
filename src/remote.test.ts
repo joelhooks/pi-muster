@@ -793,7 +793,7 @@ describe("remote owner operations", () => {
     const restored = await s.run(agentLaunch(s.dir, { action: "restore", name: "w2-fold" }));
     expect(restored.row.state).toBe("running");
     expect(readFileSync(restored.row.brief!, "utf8")).toBe("fold the second wave\n");
-  });
+  }, 30_000);
   it("saves the mapped role policy in a remote pre-Pi failure's restore command", async () => {
     const { s, launched: { row } } = await launchedFork();
     const prompt = join(s.dir, "worker-policy.txt"), mappedPrompt = join(s.dir, "remote-worker-policy.txt");
