@@ -50,11 +50,25 @@ Object.assign(gitEnv, {
 });
 const QUIET = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false"];
 
+/** `git clone --shared` from the row's clone leaves a checkout nobody can read once that clone is gone (rubicon-fitness,
+ * 2026-12-23: 25 judges). The source repo usually holds the same objects, so lend them to repos inside the folder. This only
+ * makes them readable: whether a commit is safe is still asked of the other repo, which never gets a loan. */
+let loan: string | null | undefined;
+function lent(args: readonly string[]): NodeJS.ProcessEnv {
+  const gitDir = args[0]?.startsWith("--git-dir=") ? args[0].slice("--git-dir=".length) : undefined;
+  if (gitDir === undefined || !(inside(gitDir, request.path) || inside(gitDir, real(request.path) ?? request.path))) return gitEnv;
+  if (loan === undefined) {
+    const found = spawnSync("git", ["-C", request.source, "rev-parse", "--path-format=absolute", "--git-path", "objects"], { cwd: "/", env: gitEnv, encoding: "utf8", timeout: 10_000 });
+    loan = found.status === 0 ? found.stdout.trim() : null;
+  }
+  return loan ? { ...gitEnv, GIT_ALTERNATE_OBJECT_DIRECTORIES: loan } : gitEnv;
+}
+
 /** Null on any failure, including a timeout. Callers decide what a failure means; none may read it as proof. */
 function git(args: readonly string[], input = ""): string | null {
   const left = deadline - Date.now();
   if (left <= 0) throw new Keep("the proof ran out of time");
-  const run = spawnSync("git", [...QUIET, ...args], { cwd: "/", env: gitEnv, encoding: "utf8", input, timeout: left, maxBuffer: 128 * 1048576 });
+  const run = spawnSync("git", [...QUIET, ...args], { cwd: "/", env: lent(args), encoding: "utf8", input, timeout: left, maxBuffer: 128 * 1048576 });
   return run.status === 0 && !run.error ? run.stdout : null;
 }
 const must = (args: readonly string[]): string => {

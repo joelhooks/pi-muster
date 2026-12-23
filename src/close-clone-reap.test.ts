@@ -6,6 +6,7 @@ import { load, mutate } from "./store.ts";
 import { Effect } from "effect";
 import { MusterEnv, Proc, liveProc } from "./runtime.ts";
 import { decodeMachines } from "./domain.ts";
+import { ownedScratch } from "./scratch.ts";
 import { forkHarness, harness, makeRepo, runWith, sh } from "./test-support.ts";
 
 // Build the project, lane and cloned worker once; each case copies it instead of repeating the launch.
@@ -44,6 +45,28 @@ it.each(["source-HEAD", "default branch"])("retires a harvested clone whose reco
   const head = f.commit(f.row.cwd, "work.txt", "landed");
   sh(f.dir, "pull", "-q", "--ff-only", f.row.cwd, head);
   expect((await f.close()).cloneError).toBeNull();
+  expect(existsSync(f.row.cwd)).toBe(false);
+});
+
+it("checks scratch before it removes the clone that scratch borrows from", async () => {
+  const f = await fixture();
+  const path = ownedScratch(f.row)!;
+  mkdirSync(path, { recursive: true });
+  // Only the clone can read this one: its commit is in the clone's branch and nowhere else until the pull below.
+  const head = f.commit(f.row.cwd, "work.txt", "landed");
+  sh(path, "clone", "-q", "--shared", f.row.cwd, join(path, "repo"));
+  sh(f.dir, "pull", "-q", "--ff-only", f.row.cwd, head);
+  const order: string[] = [];
+  const run = f.h.proc.run;
+  Object.assign(f.h.proc, { run: ((command, args, options) => {
+    if (options?.input?.includes('"action":"prove"')) order.push("scratch");
+    if (args[0] === "remove") order.push("clone");
+    return run(command, args, options);
+  }) as typeof run });
+  const closed = await f.close();
+  expect(order).toEqual(["scratch", "clone"]);
+  expect(closed.notes.join("\n")).toContain("owned scratch removed");
+  expect(existsSync(path)).toBe(false);
   expect(existsSync(f.row.cwd)).toBe(false);
 });
 

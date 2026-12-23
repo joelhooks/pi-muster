@@ -345,6 +345,41 @@ describe("a closed row's scratch folder", () => {
     s.removed();
   });
 
+  describe("a shared clone whose lender is gone", () => {
+    const orphan = (lend: (s: ReturnType<typeof setup>, lender: string) => void = () => {}, use: (s: ReturnType<typeof setup>, repo: string) => void = () => {}) => {
+      const s = setup();
+      const lender = join(s.home, "worker-clone");
+      sh(s.home, "clone", "-q", s.source, lender);
+      lend(s, lender);
+      const repo = join(s.path, "repo");
+      sh(s.home, "clone", "-q", "--shared", lender, repo);
+      use(s, repo);
+      rmSync(lender, { recursive: true });
+      return { ...s, repo };
+    };
+
+    it("is removed when it is clean and the source repo has its commits", () => {
+      const s = orphan();
+      expect(spawnSync("git", ["-C", s.repo, "status"]).status).not.toBe(0);
+      s.removed();
+    });
+
+    it("is kept when it has unsaved work, a commit of its own, or a commit only the lender had", () => {
+      orphan(undefined, (_, repo) => writeFileSync(join(repo, "unsaved"), "x")).kept(/repo: untracked unsaved/);
+      orphan(undefined, (s, repo) => { s.commit(repo); }).kept(/refs\/heads\/main.*not in the source repo/);
+      orphan((s, lender) => { s.commit(lender); }).kept(/git could not read it/);
+    });
+
+    it("is kept when the source repo has the commit's files but no branch holds it", () => {
+      const s = orphan((one, lender) => {
+        const sha = one.commit(lender);
+        sh(one.source, "fetch", "-q", lender, sha);
+        rmSync(join(one.source, ".git/FETCH_HEAD"), { force: true });
+      });
+      s.kept(/refs\/heads\/main.*not in the source repo/);
+    });
+  });
+
   describe("a local repo as the remote", () => {
     const peer = (at: string) => {
       const s = setup();

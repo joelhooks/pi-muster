@@ -5598,8 +5598,8 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
     if (row.state === "closed") {
       const scope = yield* stopWorkerScope(project, row, localWrap);
       if (row.machine === "local") yield* settlePriorLaunchFiles(dir, row);
-      const retirement = yield* retireClone(dir, row, params.force === true, params.takeover);
       const scratch = yield* retireScratch(dir, row.name, params.takeover);
+      const retirement = yield* retireClone(dir, row, params.force === true, params.takeover);
       const latest = (yield* load(dir)).agents.find(agent => agent.name === row.name)!;
       return { row: latest, restore: latest.restore ?? { cwd: row.cwd, argv: [], env: {} }, cloneError: retirement.cloneError, notes: [...scope, ...retirement.notes, ...(retirement.cloneError ? [retirement.cloneError] : []), ...scratch] };
     }
@@ -5662,10 +5662,12 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
 
     notes.push(...yield* stopWorkerScope(project, row, localWrap));
     yield* settlePriorLaunchFiles(dir, closed);
+    // Before the clone: scratch checkouts often borrow its git objects, and cannot be read once it is gone.
+    const scratch = yield* retireScratch(dir, row.name, params.takeover);
     const retirement = yield* retireClone(dir, closed, params.force === true, params.takeover);
     notes.push(...retirement.notes);
     if (retirement.cloneError) notes.push(retirement.cloneError);
-    notes.push(...yield* retireScratch(dir, row.name, params.takeover));
+    notes.push(...scratch);
     notes.push(...yield* settlePrCloseout(dir, row.name, prPlan, prCwd));
     const final = yield* load(dir);
     notes.push(yield* publishTokens(final));
