@@ -999,9 +999,15 @@ const clonePresent = (row: AgentRow) => cloneOnMachine(row, () => Effect.gen(fun
 
 /** Removal attempts, a second apart, while a just-closed session still has its cwd in the clone. */
 const CLONE_HOLDER_TRIES = 6;
+/** cliproxy desk, 2026-12-23: three rows launched with cwd in a clone made outside Muster closed without a word, and the
+ * clones sat on pennywise for 12 days. Close can't tell whose such a folder is, so it says so and leaves it. A judge
+ * working in another row's clone is ordinary, and that row's own close removes it. */
+export const unownedCloneNotes = (project: Project, row: AgentRow): string[] =>
+  !row.cwd.includes("/.worktrees/") || project.agents.some(other => other.clone && other.machine === row.machine && other.cwd === row.cwd) ? []
+    : [`folder not removed: ${row.cwd} on ${row.machine}. This row has no clone of its own on record, so close leaves it. If nobody else uses it, run there: worker-worktree.sh remove ${row.cwd}`];
 const retireClone = (dir: string, row: AgentRow, force: boolean, takeover = false, sources?: ReapSources) => Effect.gen(function* () {
-  if (!row.clone) return { cloneError: null, notes: [] as string[] };
   const project = yield* load(dir);
+  if (!row.clone) return { cloneError: null, notes: unownedCloneNotes(project, row) };
   const env = yield* MusterEnv;
   const notes: string[] = [];
   const result = yield* cloneOnMachine(row, (source, script) => Effect.gen(function* () {
