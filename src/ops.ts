@@ -111,7 +111,7 @@ import { traceProjectTasks, type TaskTrace } from "./task-status.ts";
 import type { LiveCounts } from "./tokens.ts";
 import type { DeployLevel, ScopeLease } from "./domain.ts";
 import { TEMP_ROOTS, decodeScratchVerdict } from "./domain.ts";
-import { SCRATCH_OWNED, SCRATCH_REMOVE_FILE, SCRATCH_ROW_CHANGED, newScratchPath, ownedScratch, recordedScratch, removingPath, scratchLaunchNote, scratchOutcome, scratchRoot } from "./scratch.ts";
+import { SCRATCH_OWNED, SCRATCH_REMOVED, SCRATCH_REMOVE_FILE, SCRATCH_ROW_CHANGED, newScratchPath, ownedScratch, recordedScratch, removingPath, scratchLaunchNote, scratchOutcome, scratchRoot } from "./scratch.ts";
 import { PR_DISPOSITION_EVENT, closeSupersededPull, dispositionDetail, githubRepo, prCloseoutPlan, type CloseoutPlan, type PrCloseoutInput } from "./pr-disposition.ts";
 import { acquireWorkScope, mirrorPrDisposition, releaseWorkScope, workHostConfig } from "./work-host.ts";
 
@@ -1072,13 +1072,15 @@ const unfinishedIn = (project: Project, scratch: string) => {
 const SCRATCH_REMOVE_TIMEOUT_MS = 600_000;
 /** Removes a closed local row's scratch, or records why it stays. Judges left 159 GB of checkouts in ~/.cache/tmp because
  * no row owned them (2026-12). The row keeps a kept folder's path, so the janitor and a second close can find it. */
-const settleScratch = (dir: string, name: string, { takeover = false, dryRun = false }: { takeover?: boolean; dryRun?: boolean } = {}) => Effect.gen(function* () {
+const settleScratch = (dir: string, name: string, { takeover = false, dryRun = false, minAgeMs = 0 }: { takeover?: boolean; dryRun?: boolean; minAgeMs?: number } = {}) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const proc = yield* Proc;
   const project = yield* load(dir);
   const row = yield* findRow(project, name);
   const path = recordedScratch(row);
   if (!path || row.machine !== "local" || row.state !== "closed" || (!ownedScratch(row) && !existsSync(path) && !existsSync(removingPath(path)))) return null;
+  // Read fresh: a sweep can reach this row long after it listed it. An unreadable time counts as new.
+  if (minAgeMs > 0 && !(env.now().getTime() - Date.parse(row.updatedAt) >= minAgeMs)) return null;
   const copied: string[] = [];
   const kept = (why: string) => ({ result: "kept" as const, why });
   const request = { path, root: scratchRoot(env.home), slug: project.slug, name: row.name, source: sourceOf(project, project.lanes.find(lane => lane.slug === row.lane), row),
@@ -1127,9 +1129,12 @@ const settleScratch = (dir: string, name: string, { takeover = false, dryRun = f
     const moved = yield* whileUnchanged(current => {
       const late = unfinishedIn(current, path) ?? packetFilesIn(current, path).filter(({ file }) => existsSync(file)).map(({ packet, file }) => `packet ${packet.id.slice(0, 12)} now names ${file}`)[0];
       if (late) return [current, late] as const;
+      // Another close or sweep of the same row finished first.
+      if (!existsSync(path)) return [current, "gone" as const] as const;
       renameSync(path, removingPath(path));
       return [current, "moved" as const] as const;
     });
+    if (moved === "gone") return { result: "absent" as const };
     if (moved !== "moved") return kept(moved ?? SCRATCH_ROW_CHANGED);
     return yield* remove;
   }).pipe(Effect.catch(error => Effect.succeed(kept(`the check failed: ${error.message.slice(-200)}`))));
@@ -1139,7 +1144,7 @@ const settleScratch = (dir: string, name: string, { takeover = false, dryRun = f
   yield* whileUnchanged(current => {
     const latest = current.agents.find(agent => agent.name === name)!;
     const prior = latest.events?.filter(event => event.type.startsWith("SCRATCH_")).at(-1);
-    if (prior?.type === type && prior.detail === note) return [current, true] as const;
+    if (prior?.type === type && (type === SCRATCH_REMOVED || prior.detail === note)) return [current, true] as const;
     return [withRow(current, { ...latest, events: [...(latest.events ?? []), { type, at: iso(env), detail: note }] }), true] as const;
   });
   return { path, verdict, notes: [note, ...copied] };
@@ -1151,16 +1156,17 @@ const SWEEP_AFTER_MS = 3_600_000;
  * cleans up: 171 closed rows held 236 GB on sloat a day after the clean-up landed (2026-12-23). A timer runs this in a
  * fresh process. It acts for every owner, because a closed row's folder is Muster's to remove and nothing else here is. */
 export const sweepScratch = (dir: string, dryRun: boolean) => Effect.gen(function* () {
-  const env = yield* MusterEnv;
   const project = yield* load(dir);
   const settled: Array<{ row: string; path: string; verdict: ScratchVerdict; notes: string[] }> = [];
+  const failed: Array<{ row: string; why: string }> = [];
   for (const row of project.agents) {
+    if (row.state !== "closed") continue;
     // A recent close may still be at work on its own folder.
-    if (row.state !== "closed" || env.now().getTime() - Date.parse(row.updatedAt) < SWEEP_AFTER_MS) continue;
-    const one = yield* settleScratch(dir, row.name, { takeover: true, dryRun });
+    const one = yield* settleScratch(dir, row.name, { takeover: true, dryRun, minAgeMs: SWEEP_AFTER_MS }).pipe(
+      Effect.catch(error => Effect.sync(() => { failed.push({ row: row.name, why: error.message }); return null; })));
     if (one) settled.push({ row: row.name, ...one });
   }
-  return { slug: project.slug, settled };
+  return { slug: project.slug, settled, failed };
 });
 
 /** Run on the pane's host (the restart caller already supplies that host's Proc). */

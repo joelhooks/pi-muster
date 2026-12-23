@@ -305,6 +305,7 @@ it("a sweep settles another owner's closed rows, leaves open and fresh ones, and
   const dry = await runWith(h, sweepScratch(dir, true));
   expect(dry.settled.map(({ row: name, verdict }) => [name, verdict.result])).toEqual([["clear", "proved"], ["dirty", "kept"]]);
   expect(dry.settled[0]!.verdict).toEqual({ result: "proved", files: 1, bytes: 5 });
+  expect(dry.settled[1]!.verdict).toEqual({ result: "kept", why: "repo: untracked unsaved.ts" });
   expect(readFileSync(join(dir, ".brain/data/muster/project.json"), "utf8")).toBe(before);
   expect([clear, dirty, open, fresh].map((path) => existsSync(path))).toEqual([true, true, true, true]);
 
@@ -314,4 +315,44 @@ it("a sweep settles another owner's closed rows, leaves open and fresh ones, and
   expect(types(await row("clear"))).toEqual(["SCRATCH_OWNED", "SCRATCH_REMOVED"]);
   expect((await row("dirty")).events?.at(-1)?.detail).toContain("repo: untracked unsaved.ts");
   expect((await runWith(h, sweepScratch(dir, false))).settled.map(({ row: name }) => name)).toEqual(["dirty"]);
-});
+}, 30_000);
+
+it("a sweep leaves a row that was restored and closed again after the sweep listed it", async () => {
+  const { h, dir, launch, close, row } = await setup();
+  const path = ownedScratch((await launch()).row)!;
+  mkdirSync(join(path, "repo/.git"), { recursive: true });
+  await close();
+  rmSync(join(path, "repo"), { recursive: true });
+  const first = ownedScratch((await launch("another")).row)!;
+  mkdirSync(join(first, "repo/.git"), { recursive: true });
+  await close("another");
+  rmSync(join(first, "repo"), { recursive: true });
+  // "another" is listed after "worker"; restoring and closing it while worker is proved makes it fresh again.
+  h.now = new Date(h.now.getTime() + 7_200_000);
+  beforeScript(h, "prove", async () => {
+    await runWith(h, agentLaunch(dir, { action: "restore", name: "another" }));
+    mkdirSync(join(first, "repo/.git"), { recursive: true });
+    await close("another");
+  });
+  const swept = await runWith(h, sweepScratch(dir, false));
+  expect(swept.settled.map(({ row: name, verdict }) => [name, verdict.result])).toEqual([["worker", "removed"]]);
+  expect(swept.failed).toEqual([]);
+  expect(existsSync(first)).toBe(true);
+  expect(types(await row("another"))).toEqual(["SCRATCH_OWNED", "SCRATCH_KEPT"]);
+}, 30_000);
+
+it("two removals of one row leave one removal on its record", async () => {
+  const { h, launch, close, row } = await setup();
+  const path = ownedScratch((await launch()).row)!;
+  mkdirSync(join(path, "repo/.git"), { recursive: true });
+  await close();
+  rmSync(join(path, "repo"), { recursive: true });
+  const run = h.proc.run;
+  // The second close starts and finishes once the first one's proof has answered.
+  const patched: typeof run = (command, args, options) => args.includes(SCRATCH_REMOVE_FILE) && options?.input?.includes('"action":"prove"')
+    ? run(command, args, options).pipe(Effect.tap(() => Effect.promise(async () => { Object.assign(h.proc, { run }); await close(); })))
+    : run(command, args, options);
+  Object.assign(h.proc, { run: patched });
+  expect((await close()).notes.join("\n")).toContain("no scratch left");
+  expect(types(await row())).toEqual(["SCRATCH_OWNED", "SCRATCH_KEPT", "SCRATCH_REMOVED"]);
+}, 30_000);

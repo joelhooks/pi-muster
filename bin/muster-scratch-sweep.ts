@@ -3,7 +3,8 @@
 //
 //   muster-scratch-sweep [--apply] [<projectDir>...]
 //
-// One JSON line per folder, then one total. Exit 1 when a project could not be read; the others are still swept.
+// One JSON line per folder, then one total. Exit 1 when a project or row could not be read; the others are still swept.
+// Never run it in a unit with ProtectProc or a private PID namespace: it could not see which folders are in use.
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -37,13 +38,14 @@ const layer = Layer.mergeAll(
 const total = { dryRun, projects: dirs.length, clear: 0, clearBytes: 0, kept: 0, absent: 0, failed: 0 };
 for (const dir of dirs) {
   try {
-    const { slug, settled } = await Effect.runPromise(sweepScratch(dir, dryRun).pipe(Effect.provide(layer)));
+    const { slug, settled, failed } = await Effect.runPromise(sweepScratch(dir, dryRun).pipe(Effect.provide(layer)));
     for (const { row, path, verdict, notes } of settled) {
       if (verdict.result === "kept") total.kept++;
       else if (verdict.result === "absent") total.absent++;
       else { total.clear++; total.clearBytes += verdict.bytes; }
       console.log(JSON.stringify({ project: slug, row, path, ...verdict, ...(notes.length > 0 ? { notes } : {}) }));
     }
+    for (const one of failed) { total.failed++; console.log(JSON.stringify({ project: slug, row: one.row, failed: one.why })); }
   } catch (error) {
     total.failed++;
     console.log(JSON.stringify({ dir, failed: error instanceof Error ? error.message : String(error) }));
