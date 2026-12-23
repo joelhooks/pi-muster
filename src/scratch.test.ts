@@ -36,6 +36,8 @@ it("gives a local launch its own folder, tells it, and removes it at close", asy
   expect(launched.notes.join("\n")).toContain(`scratch: ${path}`);
   expect(prompts(launched.argv)).toEqual([SCRATCH_NOTE_FILE]);
   expect(readFileSync(SCRATCH_NOTE_FILE, "utf8")).toContain("$MUSTER_SCRATCH");
+  // 2026-12-23: two judges copied worker clones, and their copies broke when those clones were removed.
+  expect(readFileSync(SCRATCH_NOTE_FILE, "utf8")).toContain("Never clone a worker clone itself");
   expect(launched.row.restore?.env.MUSTER_SCRATCH).toBe(path);
   expect(launched.row.profile.appendSystemPrompt).toEqual([]);
 
