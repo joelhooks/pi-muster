@@ -36,6 +36,17 @@ async function fixture() {
   return { h, dir, row, commit, close: () => runWith(h, agentClose(dir, { name: row.name })), status: (act = false) => runWith(h, projectStatus(dir, { act })) };
 }
 
+// capture-perf, 2026-12-22 (#418): with no origin, worker-worktree.sh reports the base as the label "source-HEAD". Close
+// asked Git for a ref of that name and kept every such clone.
+it.each(["source-HEAD", "default branch"])("retires a harvested clone whose recorded base is the label %s", async ref => {
+  const f = await fixture();
+  await runWith(f.h, mutate(f.dir, p => Effect.succeed([{ ...p, agents: p.agents.map(row => ({ ...row, clone: { ...row.clone!, base: { ...row.clone!.base!, ref } } })) }, undefined] as const)));
+  const head = f.commit(f.row.cwd, "work.txt", "landed");
+  sh(f.dir, "pull", "-q", "--ff-only", f.row.cwd, head);
+  expect((await f.close()).cloneError).toBeNull();
+  expect(existsSync(f.row.cwd)).toBe(false);
+});
+
 it.each([".wzrrd/output.json", ".pi/notes-bridge/output.json", "worker.log", "worker.pid", ".rift", ".brain/data/reap-status.json"])("force-removes harness-only dirt %s after harvest proof", async path => {
   const f = await fixture();
   mkdirSync(join(f.row.cwd, path, ".."), { recursive: true });

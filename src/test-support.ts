@@ -333,7 +333,7 @@ case "$1" in
   create)
     target="${root}/clones/$3"
     git clone -q "$2" "$target"
-    base="default branch"
+    base=source-HEAD
     if [ "\${4:-}" = "--base" ]; then
       base="$5"
       sha=$(git -C "$2" rev-parse "$base^{commit}")

@@ -913,7 +913,8 @@ process.stdout.write(JSON.stringify(same));`, row.cwd, source], { cwd: source, t
   }
   if (!refreshed.fetched) return { safe: false, force: false, detail: `unreachable: ${row.cwd}; HEAD ${head}; origin fetch failed` };
   let ref = lane?.base ?? row.clone?.base?.ref ?? "HEAD";
-  if (ref === "default branch") ref = "HEAD";
+  // Labels worker-worktree.sh prints for a clone started from the source's own HEAD, not refs.
+  if (ref === "default branch" || ref === "source-HEAD") ref = "HEAD";
   if (refreshed.origin && !ref.startsWith("origin/")) {
     const remote = yield* run(source, "rev-parse", "--verify", `origin/${ref}^{commit}`);
     if (remote.code === 0) ref = `origin/${ref}`;
