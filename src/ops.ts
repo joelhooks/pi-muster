@@ -5523,7 +5523,7 @@ function standingLine(row: AgentRow, nowMs: number): string[] {
 const keepStandingName = (project: Project, row: AgentRow) => {
   if (project.policy?.comms && project.policy.comms !== "ratking") return null;
   const name = row.restore?.env.RATKING_NAME ?? `${project.slug}/${row.name}`;
-  return `Rat King name ${name} kept: mail queues until restore. For a permanent close: sh ~/.config/muster/fleet-mailbox.sh retire --name ${name}`;
+  return `Rat King name ${name} kept: mail queues until restore. Closing its lane retires the name. To do it now, run on ${row.machine === "local" ? "this host" : row.machine}: ~/.local/bin/ratking retire --as ${name}`;
 };
 
 const retireClosedStandingNames = (dir: string, project: Project, lane?: string) => Effect.gen(function* () {

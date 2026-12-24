@@ -30,7 +30,7 @@ describe("standing Rat King names on close", () => {
     const closed = await s.close(role);
     expect(closed.row.state).toBe("closed");
     expect(s.retires()).toEqual([]);
-    expect(closed.notes).toContain(`Rat King name probe/${role} kept: mail queues until restore. For a permanent close: sh ~/.config/muster/fleet-mailbox.sh retire --name probe/${role}`);
+    expect(closed.notes).toContain(`Rat King name probe/${role} kept: mail queues until restore. Closing its lane retires the name. To do it now, run on this host: ~/.local/bin/ratking retire --as probe/${role}`);
   });
 
   it.each(["worker", "judge"] as const)("still retires a finished %s so sends get Retired", async role => {
