@@ -146,7 +146,7 @@ async function wakeFixture() {
 
 // Execute the cleanup probe through the SSH fake, with private proc/cgroup and command fixtures.
 // Never let these tests invoke the host's systemctl or sudo.
-async function scopeFixture(options: { live?: boolean; foreign?: boolean; ambiguous?: boolean; staleTwin?: boolean; failStop?: boolean; unreadable?: boolean; slice?: string; description?: string; cleanEnv?: boolean; orphanInClone?: boolean; user?: boolean; invalidGroup?: boolean; wrongPane?: boolean; wrongTerminal?: boolean; wrongArg?: boolean; titled?: boolean; exits?: "pi" | "scope" } = {}) {
+async function scopeFixture(options: { live?: boolean; foreign?: boolean; ambiguous?: boolean; staleTwin?: boolean; failStop?: boolean; unreadable?: boolean; locked?: string; slice?: string; description?: string; cleanEnv?: boolean; orphanInClone?: boolean; user?: boolean; invalidGroup?: boolean; wrongPane?: boolean; wrongTerminal?: boolean; wrongArg?: boolean; titled?: boolean; exits?: "pi" | "scope" } = {}) {
   const { s, launched } = await launchedFork();
   const row = options.user ? { ...launched.row, machine: "local" as const, restore: { cwd: launched.row.cwd, argv: [], env: { MUSTER_REMOTE_ROW: "wrapped" } } } : launched.row;
   if (options.user) await s.run(mutate(s.dir, project => Effect.succeed([{ ...project, agents: project.agents.map(agent => agent.name === row.name ? { ...row, pane: null } : agent) }, undefined] as const)));
@@ -165,10 +165,11 @@ async function scopeFixture(options: { live?: boolean; foreign?: boolean; ambigu
   writeFileSync(join(cgroup, "child/cgroup.procs"), options.live ? "102\n" : "");
   const member = (pid: string, live: boolean) => {
     const proc = join(root, "proc", pid); mkdirSync(proc, { recursive: true });
-    writeFileSync(join(proc, "comm"), live ? options.titled ? "pi\n" : "node\n" : "mysqld\n");
+    writeFileSync(join(proc, "comm"), live ? options.titled ? "pi\n" : "node\n" : `${options.locked ?? "mysqld"}\n`);
     writeFileSync(join(proc, "cmdline"), live ? options.titled ? "pi\0" : `node\0/package/pi-coding-agent/dist/cli.js\0--session-id\0${options.wrongArg ? "other-session" : row.sessionId}\0` : "mysqld\0");
     const binding = { ...row, ...(options.foreign ? { sessionId: "replacement-session" } : {}), ...(options.wrongTerminal ? { pane: { ...row.pane, terminalId: "other-terminal" } } : {}) };
     if (!options.unreadable) writeFileSync(join(proc, "environ"), options.cleanEnv ? "PATH=/usr/bin\0" : `HERDR_PANE_ID=${options.wrongPane ? "other-pane" : row.pane!.paneId}\0MUSTER_PROJECT_SLUG=probe\0MUSTER_REMOTE_ROW=${JSON.stringify(binding)}\0`);
+    if (options.locked) chmodSync(join(proc, "environ"), 0o000);
   };
   member("101", false); if (options.live) member("102", true);
   writeFileSync(join(bin, "systemctl"), `#!/usr/bin/env node
@@ -366,6 +367,17 @@ describe("remote close scope cleanup", () => {
     const f = await scopeFixture({ cleanEnv: true });
     const result = await f.s.run(agentClose(f.s.dir, { name: f.row.name }));
     expect(result.row.state).toBe("closed"); expect(f.stops()).toEqual([f.unit]);
+  });
+  // aih-launch, #553, 2026-12-24: a commit-signing test left gpg-agent and scdaemon, which block reads of /proc/<pid>/environ.
+  it.each([
+    ["gpg-agent", true],
+    ["scdaemon", true],
+    ["mystery", false],
+  ])("treats a leftover %s that hides its environment as unbound: %s", async (locked, stops) => {
+    const f = await scopeFixture({ locked });
+    const result = await f.s.run(agentClose(f.s.dir, { name: f.row.name }));
+    expect(result.row.state).toBe("closed"); expect(f.stops()).toEqual(stops ? [f.unit] : []);
+    if (!stops) expect(result.notes.join(" ")).toContain("scope cleanup incomplete");
   });
   it.each([
     ["an old wrapper's description", "pw-worker-scope closescope"],

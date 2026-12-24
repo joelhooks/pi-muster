@@ -3,7 +3,9 @@
  * Names alone are not ownership: another project or a replacement can reuse a row name.
  * pw-worker-scope stamps Description=muster:<project>/<row>:<sessionId> (Servo, pennywise 29c4445); require it exactly.
  * A member's launch binding can't prove ownership, because test runners start children with a cleaned environment
- * (Tin-Tin, #37), but a member bound to another row, or a live Pi, still keeps the scope. */
+ * (Tin-Tin, #37), but a member bound to another row, or a live Pi, still keeps the scope.
+ * gpg-agent and its helpers block reads of their environment, so a commit-signing test kept its scope (#553). Those
+ * programs count as unbound; any other unreadable member still keeps the scope. */
 export const WORKER_SCOPE_SCRIPT = `
 import fs from 'node:fs';
 import {join,basename} from 'node:path';
@@ -14,6 +16,7 @@ const {action}=request;
 const run=(cmd,args)=>execFileSync(cmd,args,{encoding:'utf8',timeout:5000,stdio:['ignore','pipe','pipe']}).trim();
 const description='muster:'+project+'/'+row.name+':'+row.sessionId;
 const prefix='worker-'+row.name+'-';
+const keyAgents=['gpg-agent','scdaemon','keyboxd','ssh-agent'];
 const managers=row.machine==='local' ? [true] : [false,true];
 const inspect=user=>{
   const systemctl=(...args)=>run('systemctl',user ? ['--user',...args] : args);
@@ -48,7 +51,10 @@ const inspect=user=>{
         const argv=fs.readFileSync(join(root,'cmdline'),'utf8').split('\\0').filter(Boolean);
         const pi=comm==='pi' || argv.slice(0,2).some(arg=>basename(arg)==='pi' || arg.includes('/pi-coding-agent/') || arg.includes('/pi/dist/'));
         if (pi && action==='close') throw Error('live Pi in scope');
-        const env=Object.fromEntries(fs.readFileSync(join(root,'environ'),'utf8').split('\\0').filter(Boolean).map(entry=>{const i=entry.indexOf('=');return [entry.slice(0,i),entry.slice(i+1)];}));
+        let environ='';
+        try { environ=fs.readFileSync(join(root,'environ'),'utf8'); }
+        catch (error) { if (error.code!=='EACCES' || pi || !keyAgents.includes(comm)) throw error; }
+        const env=Object.fromEntries(environ.split('\\0').filter(Boolean).map(entry=>{const i=entry.indexOf('=');return [entry.slice(0,i),entry.slice(i+1)];}));
         const binding=env.MUSTER_REMOTE_ROW ? JSON.parse(env.MUSTER_REMOTE_ROW) : null;
         if (binding && (binding.name!==row.name || binding.sessionId!==row.sessionId || binding.cwd!==row.cwd || binding.machine!==row.machine || env.MUSTER_PROJECT_SLUG!==project)) throw Error('different row in scope');
         if (pi && action==='restart') {
