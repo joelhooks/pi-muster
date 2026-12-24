@@ -134,13 +134,22 @@ export function profileFor(role: Role, input: ProfileInput, d: RoleDefaults = RO
   };
 }
 
+/**
+ * KITT, 2026-12-23: a role's MUSTER_CAPTURE=off did nothing, because the capture hooks never read it, so a desk that
+ * set it was still being indexed. The hooks do stop, before sending or queueing, when their auth file is missing.
+ * Off wins over an auth path set beside it: a privacy setting must never lose in silence.
+ */
+export const CAPTURE_OFF_AUTH_PATH = "/nonexistent/capture-off";
+const captureOff = (env: Readonly<Record<string, string>>) => /^(off|0|false|no)$/i.test((env.MUSTER_CAPTURE ?? "").trim());
+
 /** Environment a launched agent receives. Muster's worker tools read these; nothing else does. */
 export function agentEnv(project: Project, row: AgentRow): Record<string, string> {
   const self = `${project.slug}/${row.name}`;
   const scratch = ownedScratch(row);
+  const configured = { ...row.profile.policy?.env, ...row.profile.env };
   return {
-    ...row.profile.policy?.env,
-    ...row.profile.env,
+    ...configured,
+    ...(captureOff(configured) ? { JOELCLAW_AUTH_PATH: CAPTURE_OFF_AUTH_PATH } : {}),
     ...(row.role === "desk" ? { HERDR_DESK_PROJECT: project.slug } : {}),
     MUSTER_PROJECT: project.dir,
     MUSTER_AGENT: row.name,

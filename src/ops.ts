@@ -1267,10 +1267,11 @@ const remoteReport = (params: PacketReportInput) => Effect.gen(function* () {
   if (row.machine !== process.env.MUSTER_MACHINE || row.name !== params.agent || row.cwd !== params.cwd) return yield* input("remote report identity differs from the launch row");
   const artifact = params.artifact ? yield* requireAbsolute("artifact", params.artifact) : null;
   const id = params.commit ? yield* reportCommit(params.cwd, params.commit) : yield* decodeWith(() => sha256File(artifact!), null);
+  const commitPlace = params.commit ? yield* reportedCommitPlace(row, params.cwd, id) : undefined;
   const root = yield* decodeWith(() => join(sidecarRoots(params.cwd)[0]!, "packets", id), null);
   const report = join(root, "report.svx");
   const packet: Packet = { id, kind: params.commit ? "commit" : "artifact", artifact, lane: row.lane, agent: row.name, report, checks: [...params.checks], state: "reported", verification: null, landedAs: null, gate: null, supersedes: null, reportedAt: iso(env), updatedAt: iso(env) };
-  const sidecar = yield* decodeWith(decodeRemotePacket, { project: process.env.MUSTER_PROJECT_SLUG, machine: row.machine, packet, reportText: reportMarkdown(row, packet, params.summary, params.body, params) });
+  const sidecar = yield* decodeWith(decodeRemotePacket, { project: process.env.MUSTER_PROJECT_SLUG, machine: row.machine, packet, reportText: reportMarkdown(row, packet, params.summary, params.body, params, commitPlace) });
   mkdirSync(root, { recursive: true });
   writeFileSync(report, sidecar.reportText);
   // Publishing the sidecar last makes an interrupted report invisible to ingestion.
@@ -5756,7 +5757,20 @@ const peonCustodyLine = (source: PeonPacketSource) => {
   return `${PEON_CUSTODY_LINE}${receipt ? `permanent raw-session export receipt ${reportCell(receipt.id)} (manifest SHA-256 ${reportCell(receipt.sha256)})` : peonCustodyAlarm(source)}`;
 };
 
-export function reportMarkdown(row: Pick<AgentRow, "name" | "lane" | "clone" | "cwd">, packet: Pick<Packet, "id" | "kind" | "artifact" | "checks" | "peon">, summary: string, body: string | undefined, delivery: Pick<PacketReportInput, "deploy" | "proof" | "signals"> = {}): string {
+/**
+ * Where a reported commit really is. A clone can move to a second branch after launch, and the row keeps the first
+ * until packet_verify updates it, so naming the row's branch sent readers to the wrong one (#476).
+ */
+const reportedCommitPlace = (row: Pick<AgentRow, "clone">, cwd: string, commit: string) => Effect.gen(function* () {
+  if (!row.clone) return undefined;
+  const rowBranch = row.clone.branch;
+  const found = yield* verifyCommitBranch(yield* Proc, cwd, commit, rowBranch).pipe(Effect.orElseSucceed(() => null));
+  if (!found) return undefined;
+  if (found.check.outcome === "fail") return "on no branch";
+  return found.branch === "HEAD" ? "on a detached HEAD" : `on ${reportCell(found.branch ?? rowBranch)}`;
+});
+
+export function reportMarkdown(row: Pick<AgentRow, "name" | "lane" | "clone" | "cwd">, packet: Pick<Packet, "id" | "kind" | "artifact" | "checks" | "peon">, summary: string, body: string | undefined, delivery: Pick<PacketReportInput, "deploy" | "proof" | "signals"> = {}, commitPlace?: string): string {
   const title = `Packet ${packet.id.slice(0, 12)} from ${row.name}`;
   return [
     "---",
@@ -5769,7 +5783,7 @@ export function reportMarkdown(row: Pick<AgentRow, "name" | "lane" | "clone" | "
     "",
     `- Lane: ${reportCell(row.lane)}`,
     `- Kind: ${packet.kind}`,
-    `- Id: ${reportCell(packet.id)}${packet.kind === "artifact" ? ` (sha256 of ${reportCell(packet.artifact ?? "")})` : packet.peon ? ` (bundle commit ${reportCell(packet.peon.head)})` : ` (commit on ${reportCell(row.clone?.branch ?? "the clone's branch")} in ${reportCell(row.cwd)})`}`,
+    `- Id: ${reportCell(packet.id)}${packet.kind === "artifact" ? ` (sha256 of ${reportCell(packet.artifact ?? "")})` : packet.peon ? ` (bundle commit ${reportCell(packet.peon.head)})` : ` (commit ${commitPlace ?? `on ${reportCell(row.clone?.branch ?? "the clone's branch")}`} in ${reportCell(row.cwd)})`}`,
     ...(packet.peon ? [
       `- Box: ${reportCell(packet.peon.box)}`,
       `- Peon: ${reportCell(packet.peon.peon)}`,
@@ -5821,6 +5835,7 @@ export const packetReport = (params: PacketReportInput) =>
       if (!ancestor) return yield* input(`earlier packet ${earlier.id.slice(0, 12)} needs an outcome first; land or reject it before reporting a non-ancestor follow-up; the owner can record it \`rejected\` or \`no_changes\` with evidence; verification is not needed for those`);
     }
     const report = join(reportsDir(params.dir), row.lane, `${row.name}-${id.slice(0, 12)}.svx`);
+    const commitPlace = params.commit ? yield* reportedCommitPlace(row, params.cwd, id) : undefined;
     const now = iso(env);
     const draft = { id, kind: params.commit ? ("commit" as const) : ("artifact" as const), artifact, checks: [...params.checks] };
     const saved = yield* mutate(params.dir, (current) =>
@@ -5866,7 +5881,7 @@ export const packetReport = (params: PacketReportInput) =>
         const state = yield* stepAgent(latest.name, latest.state, { type: "REPORT", paneLive: !!livePane?.agent });
         const next: AgentRow = { ...latest, state, updatedAt: now };
         mkdirSync(dirname(report), { recursive: true });
-        writeFileSync(report, reportMarkdown(latest, draft, params.summary, params.body, params));
+        writeFileSync(report, reportMarkdown(latest, draft, params.summary, params.body, params, commitPlace));
         return [withPacket(withRow(current, next), packet), { packet, owner: latest.owner }] as const;
       }),
     );

@@ -84,6 +84,19 @@ describe("role launch policy", () => {
     expect(env).toMatchObject({ LEAN_LOADOUT_READONLY: "0", LEAN_LOADOUT_WRITE_ALLOW: "/reports" });
   });
 
+  // KITT, 2026-12-23: Security set this believing its sessions stayed out of search; nothing read it.
+  it("MUSTER_CAPTURE=off sets the switch the capture hooks obey, from the role policy or the row", () => {
+    const envOf = (profile: unknown) => agentEnv({ slug: "p", dir: "/p" } as Project, { name: "w", role: "worker", lane: "l", owner: "o", profile } as unknown as AgentRow);
+    const off = withRoleLaunch(base, decodePolicy({ roles: { worker: { env: { MUSTER_CAPTURE: "off" } } } }), "worker");
+    expect(envOf(off).JOELCLAW_AUTH_PATH).toBe("/nonexistent/capture-off");
+    expect(envOf({ ...base, env: { MUSTER_CAPTURE: " Off " } }).JOELCLAW_AUTH_PATH).toBe("/nonexistent/capture-off");
+    // Off beats a real auth path set beside it.
+    expect(envOf({ ...base, env: { MUSTER_CAPTURE: "off", JOELCLAW_AUTH_PATH: "/real/auth.json" } }).JOELCLAW_AUTH_PATH).toBe("/nonexistent/capture-off");
+    expect(envOf(base)).not.toHaveProperty("JOELCLAW_AUTH_PATH");
+    expect(envOf({ ...base, env: { MUSTER_CAPTURE: "on" } })).not.toHaveProperty("JOELCLAW_AUTH_PATH");
+    expect(() => roleLaunch(decodePolicy({ roles: { worker: { env: { MUSTER_CAPTURE: "false" } } } }), "worker")).toThrow("only off is supported");
+  });
+
   it("stamps the catalog so an older writer cannot drop a role's tool policy", () => {
     const project = { lanes: [], agents: [], packets: [], policy: undefined } as unknown as Project;
     expect(requiredWriterSchema(project)).toBe(1);

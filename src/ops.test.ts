@@ -1962,6 +1962,22 @@ describe("packet_verify against fixtures", () => {
     expect((await runWith(h, load(dir))).agents[0]?.clone?.branch).toBe("worker/next-slice");
   });
 
+  // fleet-compute/localremote, #476: the report named the row's launch branch after the clone moved to a second one.
+  it.each([
+    ["the branch that holds the commit", "worker/next-slice", false, "commit on <code>worker/next-slice</code> in"],
+    ["the row branch when the commit is on it", "worker/probe-w", false, "commit on <code>worker/probe-w</code> in"],
+    ["no branch when none holds it", null, true, "commit on no branch in"],
+  ] as const)("the packet report names %s", async (_name, branch, leave, line) => {
+    const h = harness();
+    const { dir, clone } = await copiedWorker(h);
+    if (branch === null) sh(clone, "checkout", "--detach", "main");
+    else sh(clone, "checkout", "-qB", branch, "main");
+    const commit = commitInClone(clone);
+    if (leave) sh(clone, "checkout", "worker/probe-w");
+    const { packet } = await runWith(h, packetReport({ dir, agent: "probe_w", owner: "o", cwd: clone, commit, summary: "where", checks: [] }));
+    expect(readFileSync(packet.report, "utf8")).toContain(line);
+  });
+
   it("keeps the row branch when a sibling packet has dirty paths", async () => {
     const h = harness();
     const { dir, clone } = await copiedWorker(h);
