@@ -5368,6 +5368,7 @@ const retireNameOutcome = (project: Project, row: AgentRow, verb: "retire" | "un
     ? proc.run("sh", [shim, verb, "--name", name, ...args], { cwd: env.home, timeoutMs: 60_000 }).pipe(Effect.result)
     : Effect.succeed(null);
   let result = yield* run(successor ? ["--successor", successor] : []);
+  if (result === null && verb === "unretire") return plainNote(yield* stillRetiredNote(name));
   if (result === null) return plainNote(`Rat King name ${name} not ${verb}d: no ${shim}`);
   // A live reader still holds the name: no retry retires it, so report the refusal below.
   const leaseLive = result._tag === "Success" && /LeaseLive/.test(`${result.success.stderr}\n${result.success.stdout}`);
@@ -5390,6 +5391,34 @@ const retireNameOutcome = (project: Project, row: AgentRow, verb: "retire" | "un
   const leaseUntil = leaseLiveUntil(`${result.success.stderr}\n${result.success.stdout}`, nowMs) ?? new Date(nowMs + LEASE_FALLBACK_MS).toISOString();
   return { note, retryAt: retryAfter(leaseUntil), leaseLive: true };
 });
+/**
+ * Only the operator wrapper can unretire, and Sloat has none, so every restore there warned about names that were never
+ * retired. `ratking standing` needs no operator rights: warn only for a name that is retired, or that it can't vouch for.
+ */
+const stillRetiredNote = (name: string) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const proc = yield* Proc;
+  const bin = join(env.home, ".local/bin/ratking");
+  const asked = existsSync(bin) ? yield* proc.run(bin, ["standing", "--json", name], { cwd: env.home, timeoutMs: 30_000 }).pipe(Effect.result) : null;
+  const status = asked?._tag === "Success" && asked.success.code === 0 ? standingStatus(asked.success.stdout, name) : null;
+  if (status === "live" || status === "idle" || status === "notFound") return null;
+  const fix = `on a host with the operator wrapper (Flagg): sh ~/.config/muster/fleet-mailbox.sh unretire --name ${name}`;
+  return status === "retired" ? `Rat King name ${name} is still retired, so mail to it fails. To clear it, ${fix}`
+    : `Rat King name ${name} may still be retired: this host has no operator wrapper, and its standing couldn't be read. If mail to it fails Retired, ${fix}`;
+});
+
+/** The status in `ratking standing --json` output, if the record is for this name. */
+export const standingStatus = (stdout: string, name: string) => {
+  const line = stdout.trim().split(/\r?\n/).reverse().find(text => text.trim().startsWith("{"));
+  if (!line) return null;
+  try {
+    const value: unknown = JSON.parse(line);
+    if (typeof value !== "object" || value === null) return null;
+    const record = value as Record<string, unknown>;
+    return record.name === name && typeof record.status === "string" ? record.status : null;
+  } catch { return null; }
+};
+
 /** A self-signed retirement (`by` equals `did`) for exactly this name; anything else is not proof it retired. */
 export const selfRetired = (stdout: string, name: string) => {
   const line = stdout.trim().split(/\r?\n/).reverse().find(text => text.trim().startsWith("{"));

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { Role } from "./domain.ts";
@@ -95,5 +95,29 @@ describe("standing Rat King names on close", () => {
     const restored = await runWith(s.h, agentLaunchForeground(s.dir, { action: "restore", name: "desk" }));
     expect(s.args()).toContain("unretire --name probe/desk");
     expect(restored.notes).toContain("Rat King name probe/desk unretired: it takes mail again");
+  });
+
+  // Sloat has no operator wrapper, so every restore there said "not unretired" about names nobody had retired.
+  it.each([
+    ["live", null],
+    ["idle", null],
+    ["notFound", null],
+    ["retired", "Rat King name probe/desk is still retired, so mail to it fails."],
+    ["unknown", "Rat King name probe/desk may still be retired"],
+    ["another name", "Rat King name probe/desk may still be retired"],
+  ])("without the operator wrapper, a restore warns only when the name isn't known to be fine: %s", async (status, want) => {
+    const s = await setup();
+    await s.launch("desk", "desk");
+    await s.close("desk");
+    rmSync(join(s.h.home, ".config/muster/fleet-mailbox.sh"));
+    const bin = join(s.h.home, ".local/bin/ratking");
+    mkdirSync(join(bin, ".."), { recursive: true });
+    const answer = JSON.stringify(status === "another name" ? { name: "probe/other", status: "live" } : { name: "probe/desk", status });
+    writeFileSync(bin, `#!/bin/sh\n[ "$*" = "standing --json probe/desk" ] && echo '${answer}'\n`, { mode: 0o755 });
+    const restored = await runWith(s.h, agentLaunchForeground(s.dir, { action: "restore", name: "desk" }));
+    const said = restored.notes.filter(note => note.startsWith("Rat King name"));
+    if (want === null) expect(said).toEqual([]);
+    else expect(said).toEqual([expect.stringContaining(want)]);
+    if (want) expect(said[0]).toContain("unretire --name probe/desk");
   });
 });
