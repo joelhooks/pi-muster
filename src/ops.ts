@@ -813,10 +813,11 @@ const cloneReapAssessment = (project: Project, row: AgentRow, source: string, re
     !isGenerated(path, [".rift", ".wzrrd/", NOTES_CACHE, ...(row.machine === "local" ? [".pi/notes-bridge/"] : [])]) && !NOTES_BRIDGE_RUNTIME.includes(path) && !/\.(log|pid)$/.test(path) &&
     !/^\.brain\/data\/[^/]+-status\.json$/.test(path))));
   const comparable = candidates.filter(path => !isTranscriptPath(path) && (isGenerated(path, generated) || path.startsWith(".pi/notes-bridge/")));
-  // Exact templates from pi-notes 8a8c3da, initLocalBrain. Never allow a tracked edit by template hash.
+  // Exact templates from pi-notes initLocalBrain: 8a8c3da, then the index from f172bc1 (2026-11-29), which added .mdfx (fleet
+  // issue #483). Never allow a tracked edit by template hash.
   const scaffoldHashes = Object.fromEntries(fields.filter(field => field.startsWith("?? ")).map(field => field.slice(3)).flatMap(path =>
-    path === "BRAIN.md" ? [[path, "f501d733ce49d5995ab33b42b189e02518144905be3aa4b32007e1811c9fce07"]] :
-    path === ".brain/index.svx" ? [[path, "0c946be7234d6669e2f349a4b9f1e964e379441a95c195d67afcc077e51ac777"]] : []));
+    path === "BRAIN.md" ? [[path, ["f501d733ce49d5995ab33b42b189e02518144905be3aa4b32007e1811c9fce07"]]] :
+    path === ".brain/index.svx" ? [[path, ["0c946be7234d6669e2f349a4b9f1e964e379441a95c195d67afcc077e51ac777", "12663eb1f39aee9248ffc9c6b48fbb73dec18bea678ee1e0d95b2d6d61665f4c"]]] : []));
   // Run on the row's machine, not the desk's filesystem. Missing paths,
   // directories, symlinks and read failures do not establish byte equality.
   const identical = comparable.length ? yield* decodeJsonWith(Schema.decodeUnknownSync(Schema.Array(Schema.String)),
@@ -826,7 +827,7 @@ const same=paths.filter(path=>{try{
   const a=join(clone,path), b=join(source,path);
   if(!fs.lstatSync(a).isFile())return false;
   const bytes=fs.readFileSync(a);
-  if(templates[path] && crypto.createHash('sha256').update(bytes).digest('hex')===templates[path])return true;
+  if(templates[path] && templates[path].includes(crypto.createHash('sha256').update(bytes).digest('hex')))return true;
   return fs.lstatSync(b).isFile() && bytes.equals(fs.readFileSync(b));
 }catch{return false}});
 process.stdout.write(JSON.stringify(same));`, row.cwd, source], { cwd: source, timeoutMs: 10_000, input: JSON.stringify({ paths: comparable, hashes: scaffoldHashes }) })) : [];

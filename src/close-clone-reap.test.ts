@@ -113,6 +113,20 @@ it.each(["missing", "identical", "different"])("removes identical Brain dirt and
   expect(existsSync(f.row.cwd)).toBe(false);
 });
 
+// Fleet issue #483, 2026-12-24: pi-notes changed its index template on 2026-11-29, and close kept every clone that held the new one.
+it.each([
+  ["the first template", "`.brain/**/*.svx` is discovered automatically.\n", false],
+  ["the .mdfx template", "`.brain/**/*.svx` and `.brain/**/*.mdfx` are discovered automatically.\n", false],
+  ["an edited template", "`.brain/**/*.svx` and `.brain/**/*.mdfx` are discovered automatically.\n\nMy note.\n", true],
+])("treats pi-notes' own Brain index as disposable: %s", async (_name, last, kept) => {
+  const f = await fixture();
+  mkdirSync(join(f.row.cwd, ".brain"), { recursive: true });
+  writeFileSync(join(f.row.cwd, ".brain/index.svx"), "# Project Brain\n\nThe rendered Brain index is programmatic.\n\nOpen `/notes` in the local pi-notes Document Host to browse entries sorted by PARA.\n\nDo not maintain a manual page list here; " + last);
+  const result = await f.close();
+  expect(result.cloneError === null).toBe(!kept);
+  expect(existsSync(f.row.cwd)).toBe(kept);
+});
+
 it("keeps differing Brain dirt even with force", async () => {
   const f = await fixture();
   for (const root of [f.dir, f.row.cwd]) mkdirSync(join(root, ".brain"), { recursive: true });
