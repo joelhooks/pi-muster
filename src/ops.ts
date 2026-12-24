@@ -6383,8 +6383,9 @@ const riftMerge = (project: Project, packet: Packet, params: PacketLandInput, ta
       const why = (aborted.stderr || aborted.stdout).trim().slice(-400);
       return `merge NOT fully aborted: ${state.mergeHead ? "MERGE_HEAD is still present; " : ""}${state.left.length} merged path(s) remain in ${source}: ${state.left.slice(0, 20).join(", ")}${state.left.length > 20 ? ", …" : ""}${why ? ` (merge --abort: ${why})` : ""}. Clean it before landing again`;
     });
+    const startHead = (yield* git(source, "rev-parse", "HEAD")).trim();
     return yield* Effect.gen(function* () {
-      yield* isolatedGit("read-tree", "HEAD");
+      yield* isolatedGit("read-tree", startHead);
       const merge = yield* proc.run("git", ["-c", "user.name=shitratgit[bot]", "-c", "user.email=286405550+shitratgit[bot]@users.noreply.github.com", "merge", "--no-ff", "--no-commit", ...(target.kind === "bundle" ? ["--no-overwrite-ignore"] : []), packetHead], { cwd: source, env: indexEnv });
       if (merge.code !== 0) {
         yield* abort();
@@ -6416,6 +6417,20 @@ const riftMerge = (project: Project, packet: Packet, params: PacketLandInput, ta
           yield* abort();
           return yield* new GuardFailed({ guard: "gate-tree", message: `private index tree ${currentTree} differs from gated tree ${receipt.tree}; merge aborted before commit` });
         }
+      }
+      // Harm (dark-wizard 1827d908, 2026-12-24): a sync pulled in this checkout while the gate ran. It moved HEAD and
+      // cleared MERGE_HEAD, so this commit put the older gated tree on the new HEAD and undid the pulled commit.
+      const nowHead = (yield* git(source, "rev-parse", "HEAD")).trim();
+      const mergeHeadPath = join(gitDir, "MERGE_HEAD");
+      const mergeHead = existsSync(mergeHeadPath) ? readFileSync(mergeHeadPath, "utf8").trim() : null;
+      const ourHead = (yield* git(source, "rev-parse", `${packetHead}^{commit}`)).trim();
+      if (nowHead !== startHead || mergeHead !== ourHead) {
+        const what = nowHead !== startHead ? `HEAD moved from ${startHead.slice(0, 12)} to ${nowHead.slice(0, 12)}` : mergeHead ? "another merge started" : "the merge was cleared";
+        // Someone else's merge is theirs: aborting it would lose their work.
+        const outcome = mergeHead !== null && mergeHead !== ourHead
+          ? `another merge (${mergeHead.slice(0, 12)}) is in progress there, so nothing was cleaned up`
+          : yield* abortVerified((yield* isolatedGit("write-tree")).trim());
+        return yield* new GuardFailed({ guard: "source-moved", message: `${what} in ${source} while this landing ran, so committing would undo what arrived; nothing was landed. ${outcome}. Run packet_land again` });
       }
       // Harm (pennywise, 2026-12-06): a source repo's pre-commit hook re-ran its whole suite, outlived the 120 s
       // proc default, and aborted three gated landings. The hooked commit gets the gate's budget.
