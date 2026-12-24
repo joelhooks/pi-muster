@@ -215,7 +215,7 @@ const sessionRestore = (profile: LaunchProfile, file: string | null, project: Pr
  * path-scoped dcg allow doesn't scope its target, so a worker told only "clean it" piled scratch up (remote1, 2026-10-15).
  */
 export function scratchCleanupNote(scratch: string): string {
-  return `Your scratch path is ${scratch}. This row owns it. Leave disposable scratch there: agent_close deletes the whole directory when the row closes, unless it holds git metadata. Move anything that must survive out of it before you report, and say where. Do not delete or trash scratch yourself: no \`rm -rf\`, no \`find -delete\`, no \`gio trash\` (the Trash is never emptied and fills the host's disk).`;
+  return `Your scratch path is ${scratch}. This row owns it. Leave disposable scratch there: agent_close deletes the whole directory when the row closes, unless it holds git metadata. Move anything that must survive out of it before you report, and say where. Do not delete or trash scratch yourself: no \`rm -rf\`, no \`find -delete\`, no \`gio trash\` (the Trash is never emptied and fills the host's disk). Testing planted faults? Reuse one copy: plant a fault, run, save the result, put the file back, then plant the next. If faults must run side by side, share a few copies between them and have the test script remove its own copies when it ends. Don't keep copies from an earlier round.`;
 }
 
 /** Deletes a closed row's remote scratch on its host (pennywise, 2026-12-14: rows told to \`gio trash\` their scratch piled

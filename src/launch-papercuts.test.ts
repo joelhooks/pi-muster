@@ -24,6 +24,7 @@ describe("launch papercuts (drovr, 2026-10-11)", () => {
   // pennywise and front-desk, 2026-12-14: rows told to `gio trash` scratch filled a Trash nothing empties (150 GiB).
   it("tells the row that close deletes its scratch, and forbids deleting or trashing it by hand", () => {
     const note = scratchCleanupNote("/home/alice/.cache/drovr/merge-train");
+    expect(note).toContain("Testing planted faults? Reuse one copy");
     expect(note).toContain("Your scratch path is /home/alice/.cache/drovr/merge-train.");
     expect(note).toContain("agent_close deletes the whole directory");
     expect(note).toContain("no `gio trash`");
