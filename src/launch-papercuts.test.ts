@@ -40,6 +40,12 @@ describe("launch papercuts (drovr, 2026-10-11)", () => {
       expect(run(dir)).toEqual({ result: "removed", files: 2, bytes: 30 });
       expect(existsSync(dir)).toBe(false);
     });
+    it.runIf(process.platform === "linux")("deletes file names that are not valid UTF-8 (fleet #504)", () => {
+      const dir = join(mkdtempSync(join(tmpdir(), "scratch-")), "row");
+      mkdirSync(dir);
+      writeFileSync(Buffer.concat([Buffer.from(join(dir, "f")), Buffer.from([0xff])]), "x");
+      expect(run(dir)).toEqual({ result: "removed", files: 1, bytes: 1 });
+    });
     it("keeps the whole tree when any git metadata is inside", () => {
       const dir = join(mkdtempSync(join(tmpdir(), "scratch-")), "row");
       mkdirSync(join(dir, "copy/.git"), { recursive: true });

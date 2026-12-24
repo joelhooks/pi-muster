@@ -220,13 +220,13 @@ export function scratchCleanupNote(scratch: string): string {
 
 /** Deletes a closed row's remote scratch on its host (pennywise, 2026-12-14: rows told to \`gio trash\` their scratch piled
  * 150 GiB into a Trash nothing empties). Walks without following links; any \`.git\` keeps the whole directory. Prints one JSON line. */
-export const SCRATCH_REMOVE_SCRIPT = `import {existsSync,lstatSync,readdirSync,rmSync} from 'node:fs'; import {join} from 'node:path';
+export const SCRATCH_REMOVE_SCRIPT = `import {existsSync,lstatSync,readdirSync,rmSync} from 'node:fs';
 const dir=process.argv[1]; const out=v=>console.log(JSON.stringify(v));
 if(!existsSync(dir)) { out({result:'absent'}); process.exit(0); }
 const top=lstatSync(dir); if(!top.isDirectory()||top.isSymbolicLink()) { out({result:'kept',why:'not a plain directory'}); process.exit(0); }
-let files=0, bytes=0; const stack=[dir];
-while(stack.length){ const cur=stack.pop(); for(const name of readdirSync(cur)){ const path=join(cur,name);
-  if(name==='.git') { out({result:'kept',why:'git metadata at '+path.slice(dir.length+1)}); process.exit(0); }
+let files=0, bytes=0; const stack=[Buffer.from(dir)];
+while(stack.length){ const cur=stack.pop(); for(const name of readdirSync(cur,{encoding:'buffer'})){ const path=Buffer.concat([cur,Buffer.from('/'),name]);
+  if(name.toString()==='.git') { out({result:'kept',why:'git metadata at '+path.toString().slice(dir.length+1)}); process.exit(0); }
   const st=lstatSync(path); if(st.isDirectory()) stack.push(path); else { files++; bytes+=st.size; } } }
 rmSync(dir,{recursive:true}); out({result:'removed',files,bytes});`;
 const scratchReceipt = (scratch: string, raw: string) => {

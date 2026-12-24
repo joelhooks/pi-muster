@@ -118,7 +118,7 @@ interface Found {
   readonly gitDirs: string[];
   readonly checkouts: string[];
   readonly sessions: string[];
-  readonly lockedDirs: string[];
+  readonly lockedDirs: Buffer[];
   readonly mounted: string[];
   readonly reasons: string[];
   files: number;
@@ -126,8 +126,8 @@ interface Found {
 }
 
 /** Pi, Codex and Claude sessions, whatever they were renamed to. */
-function hasSessionHeader(path: string): boolean {
-  if (!basename(path).includes(".jsonl")) return false;
+function hasSessionHeader(path: Buffer, name: string): boolean {
+  if (!name.includes(".jsonl")) return false;
   const buffer = Buffer.alloc(HEADER_BYTES);
   const fd = openSync(path, "r");
   try {
@@ -136,17 +136,30 @@ function hasSessionHeader(path: string): boolean {
   } finally { closeSync(fd); }
 }
 
+/** A file name is bytes, and one that is not valid UTF-8 does not survive as text: the text names no file (fleet #504). */
+const survivesAsText = (path: Buffer) => Buffer.from(path.toString()).equals(path);
+
 function walk(top: string): Found {
   const found: Found = { gitDirs: [], checkouts: [], sessions: [], lockedDirs: [], mounted: [], reasons: [], files: 0, bytes: 0 };
   const { dev, uid } = lstatSync(top);
   const links = new Map<number, number>();
-  const stack = [top];
+  const stack = [Buffer.from(top)];
   for (let dir = stack.pop(); dir !== undefined; dir = stack.pop()) {
     if (Date.now() > deadline) throw new Keep("the proof ran out of time");
-    if (looksLikeGitDir(dir)) found.gitDirs.push(dir);
-    for (const name of readdirSync(dir)) {
-      const path = join(dir, name);
-      const label = relative(top, path);
+    const names = readdirSync(dir, { encoding: "buffer" });
+    const has = new Set(names.map(String));
+    // Git runs on text paths, so a repo under a name that is not text cannot be proved.
+    const repo = (holds: boolean, list: string[]) => {
+      if (!holds) return;
+      if (survivesAsText(dir)) list.push(dir.toString());
+      else found.reasons.push(`${relative(top, dir.toString())} is a git repo under a name this check cannot read`);
+    };
+    repo(["HEAD", "objects", "refs"].every((name) => has.has(name)), found.gitDirs);
+    repo(has.has(".git"), found.checkouts);
+    for (const bytes of names) {
+      const name = bytes.toString();
+      const path = Buffer.concat([dir, Buffer.from(sep), bytes]);
+      const label = relative(top, path.toString());
       const stat = lstatSync(path);
       if (stat.uid !== uid) found.reasons.push(`${label} belongs to another user`);
       if (stat.isSymbolicLink()) {
@@ -156,14 +169,16 @@ function walk(top: string): Found {
         continue;
       }
       if (name === ".jj" || name === ".hg" || name === ".svn") found.reasons.push(`${label} is version control metadata this check cannot read`);
-      if (name === ".git") found.checkouts.push(dir);
       if (stat.isDirectory()) {
         if (stat.dev !== dev) { found.mounted.push(`${label} is another filesystem`); continue; }
         if ((stat.mode & 0o700) !== 0o700) found.lockedDirs.push(path);
         stack.push(path);
         continue;
       }
-      if (isScratchTranscript(label) || (stat.isFile() && hasSessionHeader(path))) found.sessions.push(path);
+      if (isScratchTranscript(label) || (stat.isFile() && hasSessionHeader(path, name))) {
+        if (survivesAsText(path)) found.sessions.push(path.toString());
+        else found.reasons.push(`agent transcript at ${label}`);
+      }
       found.files++;
       // A hard link frees its bytes only when the last name goes.
       const seen = (links.get(stat.ino) ?? 0) + 1;
@@ -267,7 +282,7 @@ function requireCleanCheckout(dir: string, found: Found): string {
   const [gitDir, common] = must([...at, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).split("\n") as [string, string];
   const unfinished = UNFINISHED.find((name) => existsSync(join(gitDir, name)));
   if (unfinished) throw new Keep(`an unfinished merge, rebase, cherry-pick or revert (${unfinished})`);
-  const hidden = must([...at, "ls-files", "-v", "-z"]).split("\0").filter((entry) => /^[a-z] /.test(entry) || (entry.startsWith("S ") && lstat(join(dir, entry.slice(2)))))
+  const hidden = must([...at, "ls-files", "-v", "-z"]).split("\0").filter((entry) => /^[a-z] /.test(entry) || (entry.startsWith("S ") && (entry.includes("\uFFFD") || lstat(join(dir, entry.slice(2))))))
     .map((entry) => entry.slice(2));
   if (hidden.length > 0) throw new Keep(`the index hides changes to ${short(hidden)}`);
   const entries = must([...at, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none"]).split("\0").filter(Boolean);

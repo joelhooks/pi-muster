@@ -64,6 +64,49 @@ describe("a closed row's scratch folder", () => {
     expect(verdict.result === "removed" && verdict.bytes).toBeGreaterThanOrEqual(3 * 1048576);
   });
 
+  // Linux only: APFS refuses a name that is not valid UTF-8.
+  describe.runIf(process.platform === "linux")("with file names that are not valid UTF-8 (fleet #504)", () => {
+    const raw = (base: string, ...rest: (string | number[])[]) => Buffer.concat([Buffer.from(base), ...rest.map((part) => Buffer.from(part as string))]);
+
+    it("removes them, in a folder named the same way and in a clean clone", () => {
+      const s = setup();
+      mkdirSync(raw(s.path, "/d", [0xff]));
+      writeFileSync(raw(s.path, "/d", [0xff], "/f", [0xfe]), "x");
+      chmodSync(raw(s.path, "/d", [0xff]), 0o500);
+      const repo = s.clone();
+      writeFileSync(raw(repo, "/t", [0xff]), "x");
+      sh(repo, "add", "-A");
+      sh(repo, "commit", "-q", "-m", "odd name");
+      sh(repo, "push", "-q", "origin", "HEAD:refs/heads/odd");
+      s.removed();
+    });
+
+    it("keeps an untracked one, one hidden by the index, a repo and a transcript", () => {
+      const loose = setup();
+      writeFileSync(raw(loose.clone(), "/t", [0xff]), "x");
+      loose.kept(/untracked/);
+
+      const hidden = setup();
+      const repo = hidden.clone();
+      writeFileSync(raw(repo, "/t", [0xff]), "x");
+      sh(repo, "add", "-A");
+      sh(repo, "commit", "-q", "-m", "odd name");
+      sh(repo, "push", "-q", "origin", "HEAD:refs/heads/odd");
+      execFileSync("git", ["-C", repo, "update-index", "-z", "--skip-worktree", "--stdin"], { input: raw("t", [0xff, 0]) });
+      writeFileSync(raw(repo, "/t", [0xff]), "changed");
+      hidden.kept(/the index hides changes/);
+
+      const nested = setup();
+      nested.clone();
+      renameSync(join(nested.path, "repo"), raw(nested.path, "/r", [0xff]));
+      nested.kept(/git repo under a name this check cannot read/);
+
+      const session = setup();
+      writeFileSync(raw(session.path, "/s", [0xff], ".jsonl"), '{"type":"session"}\n');
+      session.kept(/agent transcript/);
+    });
+  });
+
   it("reports a folder that is already gone", () => {
     const s = setup();
     rmSync(s.path, { recursive: true });
