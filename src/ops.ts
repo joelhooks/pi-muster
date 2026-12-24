@@ -6155,12 +6155,15 @@ const runGate = (source: string, gate: string, context: {
     const env = yield* MusterEnv;
     const proc = yield* Proc;
     const runner = yield* fleetRunner(source);
+    // Our child processes get a socket as stdin. Bash with a socket there takes itself for a remote shell and reads
+    // ~/.bashrc, even for `bash -c`, so tests that pass by hand failed in a gate (pennywise desk, 2026-12-23).
+    const command = ["sh", "-c", `exec </dev/null; ${gate}`];
     if (runner) {
       const result = yield* proc.run(runner.command, [
         ...runner.prefix, "gate", "--project", project.slug,
         "--repo", basename(source), "--source", source, "--tree", tree,
         "--head", head, "--branch", branch, "--wait", "1200", "--receipt", receiptPath,
-        "--", "sh", "-c", gate,
+        "--", ...command,
       ], { cwd: source, timeoutMs: gateTimeoutMs(project) }).pipe(
         Effect.mapError((error) => gateTimedOut(project)(error) ?? new GuardFailed({ guard: "gate-runner", message: error.message })),
       );
@@ -6188,7 +6191,7 @@ const runGate = (source: string, gate: string, context: {
       return { ...result, code: receipt.exit, receipt };
     }
     // The CLI owns registration and sampling. Pi gets no timer or admission loop.
-    const result = yield* proc.run(process.execPath, [fileURLToPath(new URL("../bin/muster-heavy.ts", import.meta.url)), "--", "sh", "-c", gate], {
+    const result = yield* proc.run(process.execPath, [fileURLToPath(new URL("../bin/muster-heavy.ts", import.meta.url)), "--", ...command], {
       cwd: source, timeoutMs: gateTimeoutMs(project), env: { HOME: env.home },
     }).pipe(Effect.mapError(error => gateTimedOut(project)(error) ?? error));
     return { ...result, receipt: null };

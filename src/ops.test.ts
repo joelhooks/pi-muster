@@ -1544,10 +1544,11 @@ describe("a lane from launch to close", () => {
     await runWith(h, packetVerify(dir, commit));
     registerJob({ home: h.home }, "other gate a");
     registerJob({ home: h.home }, "other gate b");
-    const landed = await runWith(h, packetLand(dir, { id: commit, outcome: "committed", gate: "test -f work.txt" }));
+    // A socket here makes Bash read ~/.bashrc, even for `bash -c`, and good tests fail.
+    const landed = await runWith(h, packetLand(dir, { id: commit, outcome: "committed", gate: "test -c /dev/stdin && test -f work.txt" }));
     expect(landed.packet.state).toBe("committed");
     expect(landed.packet.gate).toBeNull();
-    expect(readJobs(h.home)).toEqual(expect.arrayContaining([expect.objectContaining({ command: "sh -c test -f work.txt", state: "finished", exit: 0 })]));
+    expect(readJobs(h.home)).toEqual(expect.arrayContaining([expect.objectContaining({ command: "sh -c exec </dev/null; test -c /dev/stdin && test -f work.txt", state: "finished", exit: 0 })]));
   }, 15000); // A real CLI registration and gate join this fixture's Git/launch subprocesses.
 
   describe("fleet-compute admission", () => {
@@ -1679,7 +1680,7 @@ describe("a lane from launch to close", () => {
       const packet = (await runWith(h, load(dir))).packets[0];
       expect(existsSync(`${packet?.report}.gate-receipt.json`)).toBe(scenario.receipt);
       const args = JSON.parse(readFileSync(argvPath, "utf8"));
-      expect(args).toEqual(["gate", "--project", "probe", "--repo", "repo", "--source", dir, "--tree", expect.any(String), "--head", before.trim(), "--branch", (await runWith(h, load(dir))).agents[0]?.clone?.branch, "--wait", "1200", "--receipt", expect.any(String), "--", "sh", "-c", "test -f work.txt"]);
+      expect(args).toEqual(["gate", "--project", "probe", "--repo", "repo", "--source", dir, "--tree", expect.any(String), "--head", before.trim(), "--branch", (await runWith(h, load(dir))).agents[0]?.clone?.branch, "--wait", "1200", "--receipt", expect.any(String), "--", "sh", "-c", "exec </dev/null; test -f work.txt"]);
       expect(existsSync(join(sh(dir, "rev-parse", "--absolute-git-dir").trim(), "MERGE_HEAD"))).toBe(false);
       if (scenario.guard === "busy") {
         expect(runnerCalls).toEqual(["gate", "status"]);

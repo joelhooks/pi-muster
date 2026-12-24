@@ -359,7 +359,7 @@ describe("peon packet intake", () => {
     const resume = latch();
     const proc = h.proc;
     const gate = "test -f work.txt";
-    h.proc = { run: (command, args, options) => args.includes(gate)
+    h.proc = { run: (command, args, options) => args.some(arg => arg.endsWith(gate))
       ? Effect.promise(() => { atGate.resolve(); return resume.promise; }).pipe(Effect.andThen(proc.run(command, args, options)))
       : proc.run(command, args, options) };
     const first = runWith(h, f.land(packet.id, gate));

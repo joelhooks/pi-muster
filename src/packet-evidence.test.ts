@@ -345,7 +345,7 @@ describe("packet evidence integration", () => {
       const result = await runWith(s.h, packetLand(s.dir, { id: s.id, outcome: "committed", gate: "true" }));
       expect(calls).toHaveLength(1);
       expect(calls[0]).toEqual(expect.arrayContaining(["gate", "--receipt", "--tree"]));
-      expect(calls[0]!.slice(-4)).toEqual(["--", "sh", "-c", "true"]);
+      expect(calls[0]!.slice(-4)).toEqual(["--", "sh", "-c", "exec </dev/null; true"]);
       expect(result.packet.gate).toMatchObject({ runId: "packet-evidence-gate", tree: sh(s.dir, "rev-parse", "HEAD^{tree}").trim() });
       expect(result.note).not.toContain("evidence stale:");
     } finally {
