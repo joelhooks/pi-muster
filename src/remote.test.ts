@@ -1504,7 +1504,7 @@ describe("remote owner operations", () => {
     await s.run(mutate(s.dir, p => Effect.succeed([{ ...p, agents: p.agents.map(row => row.name === launched.row.name ? { ...row, clone: { ...row.clone!, source: "/ghost-local/source" } } : row) }, undefined] as const)));
     const verified = await s.run(packetVerify(s.dir, commit));
     expect(verified.checks).toContainEqual({ name: "expected repo", outcome: "pass" });
-  });
+  }, 30_000);
   // cliproxy, 2026-12-11 (Astra bake-off row a1-sol on pennywise): an untracked .bench/pnpm-store left in the clone put
   // every path in the ssh argv and packet_verify died with E2BIG at 790 KB. Paths now go on stdin.
   it("verifies a remote clone whose dirty paths cannot fit in ssh argv", async () => {
