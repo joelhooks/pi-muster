@@ -919,10 +919,19 @@ process.stdout.write(JSON.stringify(same));`, row.cwd, source], { cwd: source, t
     const remote = yield* run(source, "rev-parse", "--verify", `origin/${ref}^{commit}`);
     if (remote.code === 0) ref = `origin/${ref}`;
   }
-  const base = (yield* git(source, "rev-parse", "--verify", `${ref}^{commit}`)).trim();
+  const bases = [(yield* git(source, "rev-parse", "--verify", `${ref}^{commit}`)).trim()];
+  // front-desk/fdboss2b, 2026-12-23: a lane pinned to a commit or tag never contains its own later landings, so close
+  // refused three clones whose every packet had landed. Try the pin, then the branch those landings go to.
+  if (branchBase(ref) === null || (yield* tagBase((yield* Proc).run, source, ref)) !== null) {
+    const landing = yield* landingBase(source, null);
+    const tip = yield* run(source, "rev-parse", "--verify", `${landing.hasRemote ? `${landing.remote}/` : ""}${landing.branch}^{commit}`);
+    if (tip.code === 0 && !bases.includes(tip.stdout.trim())) bases.push(tip.stdout.trim());
+  }
+  let base = bases[0]!;
+  let proof: string | null = null;
+  for (base of bases) {
   // Bring only the base object into the clone, never change its checkout or refs.
   yield* must("git", ["fetch", "--no-write-fetch-head", "-q", "--", source, base], { cwd: row.cwd, timeoutMs: 30_000 });
-  let proof: string | null = null;
   for (const packet of project.packets.filter(packet => !packet.peon && packet.agent === row.name && (packet.state === "committed" || packet.state === "no_changes") && packet.landedAs)) {
     // A landed packet does not license deleting newer commits from the worker.
     if ((yield* run(row.cwd, "merge-base", "--is-ancestor", head, packet.id)).code === 0 &&
@@ -944,6 +953,8 @@ process.stdout.write(JSON.stringify(same));`, row.cwd, source], { cwd: source, t
       const diff = paths.length ? yield* run(row.cwd, "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv", head, base, "--", ...paths) : { code: 0 };
       if (diff.code === 0) proof = `squash-equivalent on ${base}`;
     }
+  }
+  if (proof) break;
   }
   if (proof) {
     const missing = yield* unharvestedTips;

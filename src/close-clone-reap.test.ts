@@ -277,6 +277,30 @@ it.each(["unharvested", "harvested", "offline"])("refreshes each source once per
   }
 });
 
+// front-desk/fdboss2b, 2026-12-23: the lane was pinned to a commit, so landings after it were never "on base" and close
+// refused clones whose work had all landed.
+it.each([
+  ["commit", "landed"], ["commit", "unlanded"], ["short commit", "landed"], ["tag", "landed"], ["tag", "unlanded"],
+])("checks where landings go when the lane is pinned to a %s (%s)", async (pin, kind) => {
+  const f = await fixture();
+  const origin = makeRepo(join(f.h.root, "origin"));
+  sh(f.dir, "remote", "add", "origin", origin);
+  const sha = sh(f.dir, "rev-parse", "HEAD").trim();
+  sh(f.dir, "tag", "v1.0.0", sha);
+  const base = pin === "tag" ? "v1.0.0" : pin === "commit" ? sha : sha.slice(0, 8);
+  await runWith(f.h, mutate(f.dir, p => Effect.succeed([{ ...p, lanes: p.lanes.map(lane => ({ ...lane, base })) }, undefined] as const)));
+  f.commit(f.row.cwd, "work.txt", "work");
+  if (kind === "landed") {
+    // Landed as a picked commit with later work on top, so neither HEAD nor its tree is on main.
+    sh(origin, "fetch", "-q", f.row.cwd, "HEAD"); sh(origin, "cherry-pick", "FETCH_HEAD");
+    f.commit(origin, "work.txt", "later");
+  }
+  const { cloneError } = await f.close();
+  if (kind === "landed") expect(cloneError).toBeNull();
+  else expect(cloneError).toContain("unreachable");
+  expect(existsSync(f.row.cwd)).toBe(kind !== "landed");
+});
+
 // rats-nest, 2026-10-26: the close's origin refresh used an explicit refspec, so rat-king's negative fetch refspec
 // (^refs/heads/alchemy-nest-dist/*) was ignored and the excluded branch came back on every close.
 it("refreshes origin with the repo's configured fetch refspecs, negative entries included", async () => {
