@@ -2577,6 +2577,12 @@ const withWorkerTools = (lane: Lane, tools: readonly string[] | null | undefined
   return tools === null || tools.length === 0 ? rest : { ...rest, workerTools: [...tools] };
 };
 
+/** Path lists a caller may amend on any lane; an omitted one keeps what the lane has. */
+const lanePaths = (params: LaneOpenInput, latest: Lane) => ({
+  generated: params.generated ? [...params.generated] : latest.generated,
+  writeScope: params.writeScope ? [...params.writeScope] : latest.writeScope,
+});
+
 const guardLaneRepo = (project: Project, slug: string, repo: string | undefined) => {
   const lane = project.lanes.find(lane => lane.slug === slug);
   if (repo === undefined || repo === (lane?.repo ?? project.dir)) return Effect.void;
@@ -2587,6 +2593,8 @@ const guardLaneRepo = (project: Project, slug: string, repo: string | undefined)
 
 const laneFieldChanges = (latest: Lane, next: Lane) => {
   const changes: string[] = [];
+  if (next.generated.join("\n") !== latest.generated.join("\n")) changes.push(`generated ${next.generated.join(",") || "cleared"}`);
+  if (next.writeScope.join("\n") !== latest.writeScope.join("\n")) changes.push(`writeScope ${next.writeScope.join(",") || "cleared"}`);
   if (next.repo !== latest.repo) changes.push("repo updated");
   if (next.base !== latest.base) changes.push("base updated");
   if (next.deployLevel !== latest.deployLevel) changes.push("deployLevel updated");
@@ -2656,14 +2664,18 @@ export const laneOpen = (dir: string, params: LaneOpenInput & { readonly rank?: 
       if (live && live.pane_id === existing.root.paneId && live.tab_id === existing.tabId) {
         const requestedBase = params.base;
         // An open lane is never archived; this also repairs a lane reopened before reopening cleared the flag.
-        const { lane, note } = requestedBase === undefined && params.repo === undefined && params.deployLevel === undefined && params.workerTools === undefined && !existing.archived
+        const asked = [requestedBase, params.repo, params.deployLevel, params.workerTools, params.generated, params.writeScope, params.goal, rank];
+        const kept = params.label !== undefined && params.label !== existing.label ? `label kept as ${JSON.stringify(existing.label)}: an open lane's tab isn't renamed` : null;
+        const { lane, note } = asked.every(value => value === undefined) && !existing.archived
           ? { lane: existing, note: null } : yield* mutate(dir, current => Effect.gen(function* () {
             yield* guardLaneRepo(current, slug, params.repo);
             const latest = current.lanes.find((candidate) => candidate.slug === slug) ?? existing;
-            const next = withWorkerTools({ ...latest, ...deployPatch, repo: params.repo ?? latest.repo, base: requestedBase ?? latest.base, archived: false, updatedAt: iso(env) }, params.workerTools);
-            return [withLane(current, next), { lane: next, note: `changed: ${laneFieldChanges(latest, next).join(", ") || "none"}` }] as const;
+            const next = withWorkerTools({ ...latest, ...deployPatch, ...lanePaths(params, latest), goal: params.goal || latest.goal, ...(rank !== undefined ? { rank } : {}),
+              repo: params.repo ?? latest.repo, base: requestedBase ?? latest.base, archived: false, updatedAt: iso(env) }, params.workerTools);
+            const changes = [...laneFieldChanges(latest, next), ...(next.goal !== latest.goal ? ["goal updated"] : []), ...(next.rank !== latest.rank ? [`rank ${latest.rank ?? "unset"}→${next.rank}`] : [])];
+            return [withLane(current, next), { lane: next, note: `changed: ${changes.join(", ") || "none"}` }] as const;
           }));
-        return { lane, created: false, note, outcome: project.outcome };
+        return { lane, created: false, note: [note, kept].filter(Boolean).join("; ") || null, outcome: project.outcome };
       }
     }
     if (wantOpen && !project.spaceId) return yield* input("the project has no space; run project_open with space or createSpace first");
@@ -2697,6 +2709,7 @@ export const laneOpen = (dir: string, params: LaneOpenInput & { readonly rank?: 
         const next = withWorkerTools({
           ...latest,
           ...deployPatch,
+          ...lanePaths(params, latest),
           ...(rank !== undefined ? { rank } : {}),
           repo: params.repo ?? latest.repo,
           base: params.base ?? latest.base,
@@ -2760,8 +2773,7 @@ export const laneOpen = (dir: string, params: LaneOpenInput & { readonly rank?: 
           ...latest,
           label: params.label || latest.label,
           goal: params.goal || latest.goal,
-          writeScope: params.writeScope ? [...params.writeScope] : latest.writeScope,
-          generated: params.generated ? [...params.generated] : latest.generated,
+          ...lanePaths(params, latest),
           repo: params.repo ?? latest.repo,
           base: params.base ?? latest.base,
           tabId,
@@ -4363,6 +4375,34 @@ const earlyLaunchFailure = (job: LaunchJob, exit: string) => Effect.gen(function
   return yield* input(`launch ${job.name} (${job.id}) died during startup (${exit}) without an outcome. ${fix}\nLog: ${job.log}\nLog tail (UNTRUSTED):\n${tail}`);
 });
 
+/**
+ * Why a new agent under this name could never send or get mail, or null. 2026-12-24: one worker's name was
+ * retired in October with its key on another host, so the worker ran mute and its report never reached the owner.
+ * Rat King not answering is no answer: the launch goes ahead.
+ */
+const muteNameRefusal = (project: Project, name: string, machine: string, retry: boolean): Effect.Effect<string | null, never, MusterEnv | Proc> => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const local = yield* Proc;
+  const bin = join(env.home, ".local/bin/ratking");
+  if (!existsSync(bin)) return null;
+  const said = (result: { readonly code: number | null; readonly stdout: string }) => result.code === 0 ? result.stdout : "";
+  const mailName = rowRatkingName(project, { name });
+  const next = `Nothing was launched. Pick a name ${project.slug} hasn't used, e.g. ${name.slice(0, 28)}-b.`;
+  const status = standingStatus(yield* local.run(bin, ["standing", "--json", mailName], { cwd: env.home, timeoutMs: 15_000 }).pipe(Effect.map(said), Effect.orElseSucceed(() => "")), mailName);
+  if (status === null || status === "notFound") return null;
+  if (status === "retired") return `Rat King name ${mailName} was retired with an earlier agent, so a new one couldn't send or get mail. ${next}`;
+  // The name exists. Only a host that holds its key can use it.
+  const argv = ["whoami", "--as", mailName, "--json"];
+  const held = yield* Effect.gen(function* () {
+    if (machine === "local") return yield* local.run(bin, argv, { cwd: env.home, timeoutMs: 15_000 });
+    return yield* sshProc(machine, yield* machineConfig(machine), local, env.home).run("sh", ["-c", 'exec "$HOME/.local/bin/ratking" "$@"', "ratking", ...argv], { cwd: "/", timeoutMs: 20_000 });
+  }).pipe(Effect.map(result => keyHeld(said(result), mailName)), Effect.orElseSucceed(() => null));
+  if (held === false) return `Rat King name ${mailName} belongs to an earlier agent and its key isn't on ${machine === "local" ? "this host" : machine}, so a new one couldn't send or get mail. ${next}`;
+  // Owl, 2026-12-24: on the host that holds the key, a retired name can still stand as unknown, and no client command says
+  // more. A row here means our own launch failed after minting the name; without one, it was an earlier agent's.
+  return held && status === "unknown" && !retry ? `Rat King name ${mailName} belongs to an earlier agent and may be retired: Rat King can't say, and mail to a retired name fails. ${next}` : null;
+});
+
 /** Admit and check helper startup only. Model and pane work stays in the background. */
 export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowMs = 3_000 } = {}) => Effect.gen(function* () {
   const params = yield* decodeWith(decodeAgentLaunchRequest, raw);
@@ -4398,6 +4438,20 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
       if (leaseResult.kind === "conflict") return yield* input(leaseResult.message);
       if (leaseResult.kind === "acquired") acquiredScopeLease = leaseResult.lease;
       if (leaseResult.kind === "unavailable") modelNotes.push(leaseResult.note);
+    }
+  }
+  // Asked before the catalog lock: it can take a network round trip. The reservation below still decides everything else.
+  if (params.action !== "restore") {
+    const project = yield* load(dir);
+    const existing = project.agents.find(row => row.name === params.name);
+    if (!existing || ["planned", "failed", "interrupted"].includes(existing.state)) {
+      const previous = params.action === "fork" ? project.agents.find(row => row.name === params.from) ?? existing : existing;
+      const placed = placeAgent(project.slug, project.policy, params.action, params.machine, previous?.machine, params.clone && params.action === "launch" ? yield* defaultCloneMachine : undefined);
+      const refusal = "refusal" in placed ? null : yield* muteNameRefusal(project, params.name, placed.machine, existing !== undefined);
+      if (refusal) {
+        yield* releaseWorkScope(acquiredScopeLease);
+        return yield* input(refusal);
+      }
     }
   }
   const reserved = yield* mutate(dir, project => Effect.gen(function* () {
@@ -5429,6 +5483,16 @@ export const standingStatus = (stdout: string, name: string) => {
     if (typeof value !== "object" || value === null) return null;
     const record = value as Record<string, unknown>;
     return record.name === name && typeof record.status === "string" ? record.status : null;
+  } catch { return null; }
+};
+
+/** Whether `ratking whoami --json` says this host holds the key for exactly this name; null when it doesn't say. */
+export const keyHeld = (stdout: string, name: string): boolean | null => {
+  const line = stdout.trim().split(/\r?\n/).reverse().find(text => text.trim().startsWith("{"));
+  if (!line) return null;
+  try {
+    const value = JSON.parse(line) as { readonly name?: unknown; readonly key?: { readonly held?: unknown } | null } | null;
+    return value?.name === name && typeof value.key?.held === "boolean" ? value.key.held : null;
   } catch { return null; }
 };
 

@@ -35,6 +35,28 @@ it("persists an explicit repo on an open live-root lane with a changed-fields re
   expect(result.note).toBe("changed: repo updated");
 });
 
+// flowing-pi, 2026-12-24: lane_open with generated on an open lane said nothing and changed nothing.
+it.each([true, false])("applies generated, writeScope, goal and rank to an open lane, and says so (open: %s)", async open => {
+  const { h, dir } = await fixture();
+  await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "ship", generated: ["dist"], writeScope: ["src"] }));
+  const result = await runWith(h, laneOpen(dir, { slug: "work", open, generated: ["node_modules"], writeScope: ["src", "docs"], rank: 3 }));
+  const stored = async () => (await runWith(h, load(dir))).lanes[0]!;
+  expect(await stored()).toMatchObject({ generated: ["node_modules"], writeScope: ["src", "docs"], rank: 3, state: "open", goal: "ship" });
+  if (open) expect(result.note).toBe("changed: generated node_modules, writeScope src,docs, rank unset→3");
+  await runWith(h, laneOpen(dir, { slug: "work", open, base: "main" }));
+  expect(await stored()).toMatchObject({ generated: ["node_modules"], writeScope: ["src", "docs"], base: "main" });
+  await runWith(h, laneOpen(dir, { slug: "work", open, generated: [] }));
+  expect((await stored()).generated).toEqual([]);
+});
+
+it("takes a new goal on an open lane and says when it keeps the label", async () => {
+  const { h, dir } = await fixture();
+  await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "ship" }));
+  const result = await runWith(h, laneOpen(dir, { slug: "work", label: "other", goal: "ship twice" }));
+  expect(result.lane).toMatchObject({ goal: "ship twice", label: "work" });
+  expect(result.note).toBe('changed: goal updated; label kept as "work": an open lane\'s tab isn\'t renamed');
+});
+
 it.each(["new", "proposed", "live", "missing"] as const)("%s: explicit and omitted repo feed completed detached clones, with cwd omitted or explicit", async state => {
   for (const explicitRepo of [false, true]) for (const explicitCwd of [false, true]) {
     const { h, dir, repo } = await fixture();
