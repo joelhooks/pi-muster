@@ -5,7 +5,13 @@
 //
 // The owner is the named session; its pane-ownership rules apply as usual.
 // Used for dogfood receipts and for operators without an owner Pi session.
+import { fileURLToPath } from "node:url";
 import muster from "../extensions/pi-muster.ts";
+
+// `npx tsx` puts this checkout's node_modules/.bin first on PATH, and its dev-dependency `pi` lists different models
+// from the installed one, so agent_launch refused a model that works (fleet issue 202).
+const ownBin = fileURLToPath(new URL("../node_modules/.bin", import.meta.url));
+process.env.PATH = process.env.PATH?.split(":").filter((dir) => dir !== ownBin).join(":");
 
 type Tool = { name: string; execute: (id: string, params: unknown, signal: undefined, onUpdate: undefined, ctx: unknown) => Promise<{ content: Array<{ text: string }>; details: unknown; isError?: boolean }> };
 
