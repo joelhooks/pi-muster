@@ -46,6 +46,9 @@ export interface HeavyOptions {
 }
 export const jobsPath = (home: string) => join(home, ".local/state/muster/jobs");
 const jobPath = (home: string, id: string) => join(jobsPath(home), `${id}.json`);
+/** Ended jobs, in a folder per UTC start day. Status and sampling run every few seconds and must never read them (fleet #779). */
+const finishedPath = (home: string) => join(jobsPath(home), "finished");
+const finishedJobPath = (home: string, job: HeavyJob) => join(finishedPath(home), job.startedAt.slice(0, 10), `${job.id}.json`);
 
 function atomicJSON(path: string, value: unknown) {
   mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
@@ -53,12 +56,41 @@ function atomicJSON(path: string, value: unknown) {
   try { writeFileSync(temp, `${JSON.stringify(value)}\n`, { mode: 0o600 }); renameSync(temp, path); }
   finally { rmSync(temp, { force: true }); }
 }
-export function readJobs(home: string): HeavyJob[] {
-  let names: string[];
-  try { names = readdirSync(jobsPath(home)); }
-  catch (error) { if (isCode(error, "ENOENT")) return []; throw error; }
-  return names.filter(name => /^[a-f0-9-]{36}\.json$/.test(name)).map(name =>
-    decodeHeavyJob(JSON.parse(readFileSync(join(jobsPath(home), name), "utf8"))));
+const list = (dir: string) => {
+  try { return readdirSync(dir); } catch (error) { if (isCode(error, "ENOENT")) return []; throw error; }
+};
+/** Undefined when another process has just moved the record. */
+function readRecord(path: string): HeavyJob | undefined {
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch (error) { if (isCode(error, "ENOENT")) return undefined; throw error; }
+  return decodeHeavyJob(JSON.parse(text));
+}
+const readFolder = (dir: string) => list(dir).filter(name => /^[a-f0-9-]{36}\.json$/.test(name)).flatMap(name => readRecord(join(dir, name)) ?? []);
+function fileAway(home: string, job: HeavyJob) {
+  const to = finishedJobPath(home, job);
+  mkdirSync(join(to, ".."), { recursive: true, mode: 0o700 });
+  try { renameSync(jobPath(home, job.id), to); } catch (error) { if (!isCode(error, "ENOENT")) throw error; }
+}
+/** Running jobs only. Ended records left here by older code, or by a crash while finishing, are filed away. */
+function runningJobs(home: string): HeavyJob[] {
+  return readFolder(jobsPath(home)).filter(job => {
+    if (job.state === "running") return true;
+    fileAway(home, job);
+    return false;
+  });
+}
+/** Every record, or only ended jobs that started on or after the day of `since`. */
+export function readJobs(home: string, since = 0): HeavyJob[] {
+  const firstDay = new Date(Math.max(0, since)).toISOString().slice(0, 10);
+  // Running first: a job that ends meanwhile then shows up in its finished folder, never in neither.
+  const open = readFolder(jobsPath(home));
+  const ended = list(finishedPath(home)).filter(day => day >= firstDay).flatMap(day => readFolder(join(finishedPath(home), day)));
+  return [...new Map([...open, ...ended].map(job => [job.id, job])).values()];
+}
+function currentRecord(home: string, job: HeavyJob): HeavyJob {
+  const current = readRecord(jobPath(home, job.id)) ?? readRecord(finishedJobPath(home, job));
+  if (!current) throw new Error(`job record ${job.id} is missing`);
+  return current;
 }
 function isCode(error: unknown, code: string) { return error instanceof Error && "code" in error && error.code === code; }
 function alive(pid: number) {
@@ -139,7 +171,7 @@ export function sampleJobs(options: HeavyOptions, now = (options.now ?? Date.now
       if (now - cache.sampledAt >= 5000) {
         const rows = parseProcessSamples(ps());
         const jobs: Record<string, { cpuPercent: number; rssKB: number; peakRssKB: number; cpuSeconds: number }> = {};
-        for (const job of readJobs(options.home).filter(job => job.state === "running" && job.host === hostname())) {
+        for (const job of runningJobs(options.home).filter(job => job.host === hostname())) {
           const sample = treeSample(job.pid, rows);
           const prior = cache.jobs[job.id];
           jobs[job.id] = { ...sample, peakRssKB: Math.max(job.peakRssKB, prior?.peakRssKB ?? 0, sample.rssKB),
@@ -155,7 +187,7 @@ export function sampleJobs(options: HeavyOptions, now = (options.now ?? Date.now
 }
 export function refreshJob(options: HeavyOptions, job: HeavyJob, now = (options.now ?? Date.now)()): void {
   const cache = sampleJobs(options, now);
-  const current = decodeHeavyJob(JSON.parse(readFileSync(jobPath(options.home, job.id), "utf8")));
+  const current = currentRecord(options.home, job);
   if (current.state === "running") atomicJSON(jobPath(options.home, job.id), withSample(current, cache));
 }
 function withSample(job: HeavyJob, cache: ReturnType<typeof sampleJobs>): HeavyJob {
@@ -163,7 +195,7 @@ function withSample(job: HeavyJob, cache: ReturnType<typeof sampleJobs>): HeavyJ
   return sample ? { ...job, ...sample, sampledAt: cache.sampledAt } : job;
 }
 export function finishJob(options: HeavyOptions, job: HeavyJob, exit: number | null, now = (options.now ?? Date.now)(), cpuSeconds?: number): HeavyJob {
-  const current = decodeHeavyJob(JSON.parse(readFileSync(jobPath(options.home, job.id), "utf8")));
+  const current = currentRecord(options.home, job);
   if (current.state !== "running") return current;
   const snapshot = heavyJobMachine.resolveState({ value: current.state });
   const [next] = transition(heavyJobMachine, snapshot, { type: exit === null ? "LOSE" : "FINISH" });
@@ -172,12 +204,12 @@ export function finishJob(options: HeavyOptions, job: HeavyJob, exit: number | n
     wallMs: Math.max(0, now - Date.parse(current.startedAt)), finishedAt: new Date(now).toISOString() };
   const finished = decodeHeavyJob(next.matches("lost") ? { ...facts, state: "lost", exit: null, lost: true } : { ...facts, state: "finished", exit });
   atomicJSON(jobPath(options.home, job.id), finished);
+  fileAway(options.home, finished);
   return finished;
 }
 export function liveJobs(options: HeavyOptions, now = (options.now ?? Date.now)()): HeavyJob[] {
   const cache = sampleJobs(options, now);
-  return readJobs(options.home).flatMap(job => {
-    if (job.state !== "running") return [];
+  return runningJobs(options.home).flatMap(job => {
     if (job.host === hostname() && !alive(job.pid)) { finishJob(options, job, null, now); return []; }
     return [withSample(job, cache)];
   });
@@ -224,7 +256,7 @@ export function parseSince(value: string): number {
 export function heavyReport(options: HeavyOptions, since = "24h", now = (options.now ?? Date.now)()) {
   const cutoff = now - parseSince(since);
   liveJobs(options, now); // Status/report are the recovery pass for vanished wrappers.
-  const jobs = readJobs(options.home).filter(job => job.state !== "running").filter(job => Date.parse(job.startedAt) >= cutoff);
+  const jobs = readJobs(options.home, cutoff).filter(job => job.state !== "running").filter(job => Date.parse(job.startedAt) >= cutoff);
   type ReportCpuSource = NonNullable<(typeof jobs)[number]["cpuSource"]> | "unknown";
   const group = (key: "repo" | "command") => {
     const groups = new Map<string, { count: number; wallMs: number; cpuSeconds: number; cpuSources: Set<ReportCpuSource>; peakRssKB: number; lost: number }>();

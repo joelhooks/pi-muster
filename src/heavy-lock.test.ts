@@ -47,6 +47,34 @@ describe("job registry", () => {
     finishJob(options, job, 0, 11000, accounted);
     expect(readJobs(options.home)[0]).toMatchObject({ state: "finished", cpuSeconds, cpuSource });
   });
+  it("files an ended job under its start day, where status and sampling never read it (fleet #779)", () => {
+    const options = { ...setup(), now: () => 10000 };
+    const live = registerJob(options, "live");
+    const ended = registerJob(options, "ended");
+    finishJob(options, ended, 0, 11000);
+    const day = join(jobsPath(options.home), "finished/1970-01-01");
+    expect(readdirSync(day)).toEqual([`${ended.id}.json`]);
+    expect(readdirSync(jobsPath(options.home))).not.toContain(`${ended.id}.json`);
+    // A record nobody can decode proves these never open the folder.
+    writeFileSync(join(day, `${ended.id}.json`), "{");
+    expect(heavySnapshot(options, 20000).jobs.map(row => row.id)).toEqual([live.id]);
+    expect(Object.keys(sampleJobs(options, 30000, () => "").jobs)).toEqual([live.id]);
+    // The report reads only the days it was asked about.
+    const later = 3 * 86400000;
+    expect(heavyReport(options, "1d", later).jobs).toEqual([]);
+    expect(() => heavyReport(options, "3d", later)).toThrow();
+  });
+  it("files away ended records older code left beside the running ones, and still reports them", () => {
+    const options = setup();
+    const old = registerJob(options, "old");
+    writeFileSync(join(jobsPath(options.home), `${old.id}.json`), JSON.stringify({ ...old, state: "finished", exit: 0, wallMs: 5, finishedAt: old.startedAt }));
+    expect(readJobs(options.home).map(row => row.id)).toEqual([old.id]);
+    expect(heavySnapshot(options).jobs).toEqual([]);
+    expect(readdirSync(join(jobsPath(options.home), "finished", old.startedAt.slice(0, 10)))).toEqual([`${old.id}.json`]);
+    expect(readJobs(options.home).map(row => row.id)).toEqual([old.id]);
+    expect(heavyReport(options).jobs.map(row => row.id)).toEqual([old.id]);
+    expect(finishJob(options, old, 7)).toMatchObject({ exit: 0 });
+  });
   it("decodes a legacy finished record without assuming a CPU source", () => {
     const { home } = setup();
     const job = registerJob({ home }, "old");
