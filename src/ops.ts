@@ -6045,7 +6045,7 @@ export const packetIntake = (dir: string, raw: unknown) => Effect.gen(function* 
 });
 
 /** Resolve evidence where the repository lives, including remote workers and retired clones. */
-const packetEvidenceSource = (project: Project, lane: Lane | undefined, row: AgentRow) => Effect.gen(function* () {
+const packetEvidenceSource = (project: Project, lane: Lane | undefined, row: AgentRow, packet: Packet) => Effect.gen(function* () {
   const proc = yield* Proc;
   const env = yield* MusterEnv;
   const localSource = sourceOf(project, lane, row);
@@ -6053,16 +6053,18 @@ const packetEvidenceSource = (project: Project, lane: Lane | undefined, row: Age
   const machine = row.machine === "local" || ownBranch ? undefined : yield* machineConfig(row.machine);
   const source = machine ? mapPath(localSource, machine) : localSource;
   const run = machine ? sshProc(row.machine, machine, proc, env.home) : proc;
-  return { source, run };
+  // The lane's base names a branch of the lane's repo; a worker in another repo is compared with that repo's own default.
+  if (row.machine === "local" && !row.clone && (yield* workedElsewhere(row.cwd, source, packet.id))) return { source: row.cwd, run: proc, laneBase: undefined };
+  return { source, run, laneBase: lane?.base };
 });
 
-const packetEvidenceRepo = (project: Project, lane: Lane | undefined, row: AgentRow) => Effect.gen(function* () {
-  const { source, run } = yield* packetEvidenceSource(project, lane, row);
+const packetEvidenceRepo = (project: Project, lane: Lane | undefined, row: AgentRow, packet: Packet) => Effect.gen(function* () {
+  const { source, run, laneBase } = yield* packetEvidenceSource(project, lane, row, packet);
   const git = (...args: string[]) => must("git", args, { cwd: source }).pipe(Effect.provideService(Proc, run));
-  const laneBranch = branchBase(lane?.base);
+  const laneBranch = branchBase(laneBase);
   let baseRef: string;
-  if (laneBranch === null && lane?.base) {
-    baseRef = lane.base; // A pinned SHA has no changing remote tip.
+  if (laneBranch === null && laneBase) {
+    baseRef = laneBase; // A pinned SHA has no changing remote tip.
   } else {
     const landing = yield* landingBase(source, laneBranch).pipe(Effect.provideService(Proc, run));
     baseRef = landing.hasRemote ? `refs/remotes/${landing.remote}/${landing.branch}` : `refs/heads/${landing.branch}`;
@@ -6073,7 +6075,7 @@ const packetEvidenceRepo = (project: Project, lane: Lane | undefined, row: Agent
 });
 
 const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: AgentRow, packet: Packet) => Effect.gen(function* () {
-  const repo = yield* packetEvidenceRepo(project, lane, row);
+  const repo = yield* packetEvidenceRepo(project, lane, row, packet);
   // The source may not contain the packet yet. Read its patch from the worker checkout instead.
   const inSource = (yield* repo.run.run("git", ["cat-file", "-e", `${packet.id}^{commit}`], { cwd: repo.source })).code === 0;
   const proc = yield* Proc;
@@ -6128,7 +6130,7 @@ const nearestBase = (run: ProcShape, cwd: string, mergeBase: string, cloneBase: 
 
 /** Landing alarms never reopen a worker clone, including owner-attested landings. */
 const packetEvidenceLines = (project: Project, lane: Lane | undefined, row: AgentRow, packet: Packet) => Effect.gen(function* () {
-  const { source, run } = yield* packetEvidenceSource(project, lane, row);
+  const { source, run } = yield* packetEvidenceSource(project, lane, row, packet);
   const git = (...args: string[]) => must("git", args, { cwd: source }).pipe(Effect.provideService(Proc, run));
   // Count the diff the judge saw. A new merge-base after landing may be the packet itself.
   const base = packet.verification?.baseSha ?? row.clone?.base?.sha ?? `${packet.id}^`;
@@ -6890,7 +6892,7 @@ export const packetLand = (dir: string, params: PacketLandInput) =>
       // Alarms must not undo a successful landing if old refs or a retired clone are unavailable.
       const staleAtLand = !gateRan && packet.verification?.baseSha && packet.verification.paths
         ? yield* Effect.gen(function* () {
-          const repo = yield* packetEvidenceRepo(project, lane, row);
+          const repo = yield* packetEvidenceRepo(project, lane, row, packet);
           const git = (...args: string[]) => must("git", args, { cwd: repo.source }).pipe(Effect.provideService(Proc, repo.run));
           const landing = landedAs ? (yield* git("rev-parse", "--verify", "--end-of-options", `${landedAs}^{commit}`)).trim() : null;
           const log = yield* git("log", "--no-merges", "--no-renames", "--name-only", "-z", "--format=%H%x00", `${packet.verification!.baseSha!}..${repo.baseSha}`, `^${packet.id}`, "--");

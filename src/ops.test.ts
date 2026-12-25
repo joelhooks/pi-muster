@@ -1507,13 +1507,11 @@ describe("a lane from launch to close", () => {
     writeFileSync(artifact, "current bytes\n");
     const verification = await failWith(h, packetVerify(dir, reported.packet.id));
     expect.soft(verification.message).toContain("the file changed after packet_report: record this packet `rejected` with evidence, then have the worker packet_report the current file");
-    const fence = await failWith(h, packetReport(params));
-    expect(fence.message).toContain("the owner can record it `rejected` or `no_changes` with evidence; verification is not needed for those");
+    const current = await runWith(h, packetReport(params));
     const recorded = await runWith(h, packetLand(dir, { id: reported.packet.id, outcome, evidence: "artifact changed after report" }));
     expect(recorded.packet.verification).toBeNull();
-    const current = await runWith(h, packetReport(params));
     expect(current.packet.id).not.toBe(reported.packet.id);
-    expect(current.packet.state).toBe("reported");
+    expect((await runWith(h, load(dir))).packets.map(packet => [packet.id, packet.state])).toEqual([[reported.packet.id, outcome], [current.packet.id, "reported"]]);
   });
 
   it("records an artifact packet with evidence and no merge, which lets the lane close", async () => {

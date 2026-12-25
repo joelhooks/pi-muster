@@ -201,7 +201,9 @@ describe("owner-attested landing", () => {
     expect((await failWith(s.h, land(id))).message).toContain("not on base origin/main");
     sh(other, "fetch", "-q", cwd, id); sh(other, "merge", "-q", "--squash", id); sh(other, "commit", "-qm", "squash");
     const landedAs = sh(other, "rev-parse", "HEAD").trim();
-    expect((await runWith(s.h, land(landedAs))).packet).toMatchObject({ state: "committed", landedAs, attested: true });
+    const landed = await runWith(s.h, land(landedAs));
+    expect(landed.packet).toMatchObject({ state: "committed", landedAs, attested: true });
+    expect(landed.note).not.toContain("alarm unavailable");
     // A clone's packet is still proven only in the lane's repo.
     expect((await failWith(s.h, packetLand(s.dir, { id: s.id, outcome: "committed", landedAs, attested: true, evidence }))).message).toContain("unknown landedAs commit");
   });
