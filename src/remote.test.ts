@@ -1694,6 +1694,28 @@ describe("remote owner operations", () => {
     expect(after.agents[0]?.state).toBe("failed");
   });
 
+  // Fleet #804, #806: a separate change used to be skipped until the first report had an outcome.
+  it("ingests a separate remote change beside an open packet, and links one that builds on it", async () => {
+    const { s, launched } = await launchedFork(); const cwd = launched.row.cwd;
+    const report = async (file: string) => {
+      writeFileSync(join(cwd, file), "packet\n"); sh(cwd, "add", file); sh(cwd, "commit", "-qm", file);
+      const commit = sh(cwd, "rev-parse", "HEAD").trim();
+      vi.stubEnv("MUSTER_MACHINE", "remote"); vi.stubEnv("MUSTER_REMOTE_ROW", JSON.stringify(launched.row)); vi.stubEnv("MUSTER_PROJECT_SLUG", "probe");
+      await s.run(packetReport({ dir: "/not-on-remote", agent: launched.row.name, owner: launched.row.owner, cwd, commit, summary: file, checks: [] }).pipe(Effect.provideService(MusterEnv, { ...s.env, sessionId: launched.row.sessionId, home: join(s.h.root, "remote-home") })));
+      vi.unstubAllEnvs();
+      return { commit, notes: (await s.run(ingestRemotePackets(s.dir))).notes.join("\n") };
+    };
+    const base = sh(cwd, "rev-parse", "HEAD").trim();
+    const first = await report("first.txt");
+    const follow = await report("follow.txt");
+    sh(cwd, "checkout", "-qb", "worker/hotfix", base);
+    const hotfix = await report("hotfix.txt");
+    expect(hotfix.notes).toContain("Still open from the same row, as separate reports:");
+    expect(hotfix.notes).not.toContain("ingest skipped");
+    expect(Object.fromEntries((await s.run(load(s.dir))).packets.map(packet => [packet.id, packet.supersedes])))
+      .toEqual({ [first.commit]: null, [follow.commit]: first.commit, [hotfix.commit]: null });
+  });
+
   it("ingests sidecars idempotently, verifies and lands a remote branch into the local source", async () => {
     const { s, launched } = await launchedFork(); const cwd = launched.row.cwd;
     writeFileSync(join(cwd, "work.txt"), "packet\n"); sh(cwd, "add", "work.txt"); sh(cwd, "commit", "-qm", "work");

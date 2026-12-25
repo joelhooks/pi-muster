@@ -1171,16 +1171,43 @@ describe("follow-up packets", () => {
     expect(project.packets.map(packet => [packet.agent, packet.state])).toEqual([["probe_w", "verified"]]);
   });
 
-  it("refuses a non-ancestor without changing the earlier packet or row", async () => {
-    const { h, dir, clone, first } = await verifiedWorker();
-    sh(clone, "checkout", "-q", "-b", "unrelated", `${first}^`);
+  // Fleet #804: an urgent hotfix on main couldn't be filed while the row's first packet waited for a date.
+  it("reports a separate change beside an open packet, and landing one leaves the other open", async () => {
+    const { h, dir, clone, first, report } = await verifiedWorker();
+    const branch = sh(clone, "branch", "--show-current").trim();
+    sh(clone, "checkout", "-q", "-b", "hotfix", `${first}^`);
     const second = commitInClone(clone, "different.txt");
-    const error = await failWith(h, packetReport({ dir, agent: "probe_w", owner: "o", cwd: clone, commit: second, summary: "s", checks: [] }));
-    expect(error.message).toContain("needs an outcome first; land or reject it");
-    const project = await runWith(h, load(dir));
-    expect(project.packets.map((packet) => packet.state)).toEqual(["verified"]);
-    expect(project.agents[0]?.state).toBe("verified");
-    expect(h.sent).toHaveLength(1);
+    sh(clone, "checkout", "-q", branch);
+    sh(clone, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-edit", "hotfix");
+    expect((await report(second)).packet.supersedes).toBeNull();
+    expect(h.sent.at(-1)?.message).toContain(`Still open from the same row, as separate reports: ${first.slice(0, 12)}.`);
+    await runWith(h, packetVerify(dir, second));
+    await runWith(h, packetLand(dir, { id: second, outcome: "committed" }));
+    const states = async () => Object.fromEntries((await runWith(h, load(dir))).packets.map(packet => [packet.id, packet.state]));
+    expect(await states()).toEqual({ [first]: "verified", [second]: "committed" });
+    await runWith(h, packetLand(dir, { id: first, outcome: "committed" }));
+    expect(await states()).toEqual({ [first]: "committed", [second]: "committed" });
+  });
+
+  it("links a follow-up to the open packet it builds on, past a newer separate one", async () => {
+    const { clone, first, report } = await verifiedWorker();
+    const branch = sh(clone, "branch", "--show-current").trim();
+    sh(clone, "checkout", "-q", "-b", "aside", `${first}^`);
+    await report(commitInClone(clone, "different.txt"));
+    sh(clone, "checkout", "-q", branch);
+    expect((await report(commitInClone(clone, "safety.txt"))).packet.supersedes).toBe(first);
+  });
+
+  // Fleet #806: a judge's second verdict was refused because nobody had recorded an outcome for the first.
+  it("reports a second verdict file while the first is still open", async () => {
+    const { h, dir, clone } = await verifiedWorker();
+    for (const round of [1, 2]) {
+      const artifact = join(h.root, `verdict-${round}.md`);
+      writeFileSync(artifact, `round ${round}\n`);
+      const { packet } = await runWith(h, packetReport({ dir, agent: "probe_w", owner: "o", cwd: clone, artifact, summary: `round ${round}`, checks: [] }));
+      expect(packet).toMatchObject({ kind: "artifact", state: "reported", supersedes: null });
+    }
+    expect((await runWith(h, load(dir))).packets.map(packet => packet.state)).toEqual(["verified", "reported", "reported"]);
   });
 
   it.each(["rejected", "no_changes"] as const)("leaves the earlier verified packet landable after %s", async (outcome) => {

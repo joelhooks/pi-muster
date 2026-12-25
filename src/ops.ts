@@ -1272,6 +1272,19 @@ const reportCommit = (cwd: string, commit: string) =>
     Effect.map(found => found.trim()),
     Effect.catch(() => input(`packet_report could not find commit ${commit} in ${cwd}. Report from the checkout that holds it: commit the work in your own lane clone, or fetch it there first (git -C ${cwd} fetch <other checkout> ${commit}), then call packet_report again.`)));
 
+const openPacketsOf = (project: Project, agent: string) => [...project.packets].reverse()
+  .filter(packet => !packet.peon && packet.agent === agent && !TERMINAL_PACKET_STATES.includes(packet.state));
+
+/** The newest open packet a new commit builds on lands with it. A separate change or another verdict file stands on its own (fleet #804, #806). */
+const packetBuiltOn = <E, R>(open: readonly Packet[], next: { readonly id: string; readonly kind: Packet["kind"] },
+  isAncestor: (earlier: string) => Effect.Effect<boolean, E, R>) => Effect.gen(function* () {
+  if (next.kind === "commit") for (const packet of open) if (packet.kind === "commit" && (yield* isAncestor(packet.id))) return packet;
+  return undefined;
+});
+
+const separateNote = (separate: readonly Packet[]) => separate.length
+  ? `Still open from the same row, as separate reports: ${separate.map(packet => packet.id.slice(0, 12)).join(", ")}. Record each one's own outcome; if this report replaces it, that is \`rejected\`.` : null;
+
 const remoteReport = (params: PacketReportInput) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const comms = yield* Comms;
@@ -1347,13 +1360,13 @@ export const ingestRemotePackets = (dir: string, owner?: string, timeoutMs = 30_
         yield* mutate(dir, current => Effect.gen(function* () {
           if (current.packets.some(prior => prior.id === packet.id)) return [current, false] as const;
           const latest = yield* findRow(current, row.name);
-          const earlier = [...current.packets].reverse().find(prior => !prior.peon && prior.agent === latest.name && !TERMINAL_PACKET_STATES.includes(prior.state));
-          if (earlier) {
-            if (packet.kind !== "commit" || earlier.kind !== "commit") return yield* input(`machine ${row.machine}: earlier packet needs an outcome first`);
-            const runner = yield* Proc;
-            const ancestry = yield* sshProc(row.machine, machine, runner, env.home).run("git", ["merge-base", "--is-ancestor", earlier.id, packet.id], { cwd: row.cwd, timeoutMs: 15_000 });
-            if (ancestry.code !== 0) return yield* input(`machine ${row.machine}: non-ancestor follow-up requires an outcome first`);
-          }
+          const open = openPacketsOf(current, latest.name);
+          const runner = yield* Proc;
+          const earlier = yield* packetBuiltOn(open, packet, id => sshProc(row.machine, machine, runner, env.home)
+            .run("git", ["merge-base", "--is-ancestor", id, packet.id], { cwd: row.cwd, timeoutMs: 15_000 }).pipe(Effect.flatMap(ancestry => ancestry.code === 0 ? Effect.succeed(true)
+              : ancestry.code === 1 ? Effect.succeed(false) : input(`machine ${row.machine}: could not compare ${id.slice(0, 12)} with ${packet.id.slice(0, 12)} (exit ${ancestry.code}); the next pass tries again`))));
+          const separate = separateNote(earlier ? [] : open);
+          if (separate) notes.push(`packet ${packet.id.slice(0, 12)} from ${row.name}: ${separate}`);
           const reportingAgain = ["reported", "verified", "landed"].includes(latest.state);
           const live = reportingAgain && latest.pane ? yield* onRemote(row.machine, machine, locatePane(latest.pane)) : null;
           // rubicon-fitness, 2026-10-26: a worker whose row was marked failed still reported, and "REPORT is not allowed
@@ -5903,13 +5916,12 @@ export const packetReport = (params: PacketReportInput) =>
       if (!existsSync(artifact)) return yield* input(`artifact ${artifact} does not exist`);
       id = sha256File(artifact);
     }
-    const earlier = [...project.packets].reverse().find((candidate) =>
-      !candidate.peon && candidate.agent === row.name && !TERMINAL_PACKET_STATES.includes(candidate.state));
-    if (!project.packets.some((packet) => packet.id === id) && earlier) {
-      const ancestor = !!params.commit && earlier.kind === "commit" &&
-        (yield* proc.run("git", ["merge-base", "--is-ancestor", earlier.id, id], { cwd: params.cwd })).code === 0;
-      if (!ancestor) return yield* input(`earlier packet ${earlier.id.slice(0, 12)} needs an outcome first; land or reject it before reporting a non-ancestor follow-up; the owner can record it \`rejected\` or \`no_changes\` with evidence; verification is not needed for those`);
-    }
+    const known = project.packets.some((packet) => packet.id === id);
+    const open = known ? [] : openPacketsOf(project, row.name);
+    const earlier = yield* packetBuiltOn(open, { id, kind: params.commit ? "commit" : "artifact" }, earlierId =>
+      proc.run("git", ["merge-base", "--is-ancestor", earlierId, id], { cwd: params.cwd }).pipe(Effect.map(result => result.code === 0)));
+    // A chain below the packet this one builds on lands with it, so only a report that builds on none names separate ones.
+    const separate = separateNote(earlier ? [] : open);
     const report = join(reportsDir(params.dir), row.lane, `${row.name}-${id.slice(0, 12)}.svx`);
     const commitPlace = params.commit ? yield* reportedCommitPlace(row, params.cwd, id) : undefined;
     const now = iso(env);
@@ -5928,10 +5940,9 @@ export const packetReport = (params: PacketReportInput) =>
         }
         let supersedes = prior?.supersedes ?? null;
         if (!prior) {
-          const pending = [...current.packets].reverse().find((candidate) =>
-            !candidate.peon && candidate.agent === latest.name && !TERMINAL_PACKET_STATES.includes(candidate.state));
-          if (pending?.id !== earlier?.id) return yield* input("earlier packet changed during reporting; retry packet_report");
-          supersedes = pending?.id ?? null;
+          const pending = openPacketsOf(current, latest.name).map(packet => packet.id).join(" ");
+          if (pending !== open.map(packet => packet.id).join(" ")) return yield* input("earlier packet changed during reporting; retry packet_report");
+          supersedes = earlier?.id ?? null;
         }
         const packet: Packet = {
           ...draft,
@@ -5961,7 +5972,7 @@ export const packetReport = (params: PacketReportInput) =>
         return [withPacket(withRow(current, next), packet), { packet, owner: latest.owner }] as const;
       }),
     );
-    const message = `🐑 packet ${id.slice(0, 12)} from ${row.name} (${row.lane}): ${(params.summary.trim().split("\n")[0] ?? "").slice(0, 200).replace(/[.\s]+$/, "")}. Report: ${report}`;
+    const message = `🐑 packet ${id.slice(0, 12)} from ${row.name} (${row.lane}): ${(params.summary.trim().split("\n")[0] ?? "").slice(0, 200).replace(/[.\s]+$/, "")}. Report: ${report}${separate ? `\n${separate}` : ""}`;
 
     const notice = yield* deliverOwnerItem({ owner: saved.owner, home: env.home, session: env.sessionId, project: project.slug,
       item: { author: env.sessionId, lane: row.lane, kind: "action", title: `Packet ${id.slice(0, 12)} from ${row.name}: ${params.summary.trim().split("\n")[0] ?? ""}`, refs: [report], body: message },
