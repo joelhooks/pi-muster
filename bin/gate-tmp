@@ -19,6 +19,8 @@ root=/Volumes/$volume_name
 sectors=${GATE_TMP_SECTORS:-33554432}
 lock=${GATE_TMP_LOCK:-/tmp/muster-gate-tmp.lock}
 log=${GATE_TMP_LOG:-${HOME:-/tmp}/.local/state/muster/gate-tmp.log}
+stuck=${GATE_TMP_STUCK:-/tmp/muster-gate-tmp.stuck}
+probe_seconds=${GATE_TMP_PROBE_SECONDS:-5}
 
 ms() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000' 2>/dev/null || echo 0; }
 
@@ -57,6 +59,39 @@ mounted_device() {
 # The file system type of the mount at root: apfs, hfs, ...
 mounted_fs() {
   mount | awk -v r="$root" '$2 == "on" && $3 == r { fs = $4; sub(/^\(/, "", fs); sub(/[,)].*$/, "", fs); print fs }'
+}
+
+process_start() { ps -p "$1" -o lstart= 2>/dev/null; }
+
+# Fleet desk, 2026-12-25: the disk took writes but closing a file never returned, so every job put on it hung for good.
+# Write one small file with a time limit before using the disk. A probe that hangs can't be killed, so it stays on
+# record, and later calls stop there instead of leaving another one behind. Once it ends, the disk is tried again.
+disk_answers() {
+  if [ -f "$stuck" ]; then
+    probe=$(sed -n 1p "$stuck")
+    since=$(sed -n 2p "$stuck")
+    if [ -n "$since" ] && [ "$(process_start "$probe")" = "$since" ]; then
+      fail "$root is hung: a test write (pid $probe) has not finished"
+      return 1
+    fi
+    rm -f "$stuck"
+  fi
+  [ -n "$(mounted_device)" ] || return 0
+  # No inherited output: a hung probe would keep the caller's pipe open.
+  (echo probe > "$root/.muster-probe" && rm -f "$root/.muster-probe") </dev/null >/dev/null 2>&1 &
+  probe=$!
+  waited=0
+  while kill -0 "$probe" 2>/dev/null; do
+    if [ "$waited" -ge $((probe_seconds * 10)) ]; then
+      printf '%s\n%s\n' "$probe" "$(process_start "$probe")" > "$stuck"
+      note "hung: a test write (pid $probe) did not finish in ${probe_seconds}s"
+      fail "$root is hung: a test write (pid $probe) did not finish in ${probe_seconds}s"
+      return 1
+    fi
+    waited=$((waited + 1))
+    sleep 0.1
+  done
+  return 0
 }
 
 listed_ram() {
@@ -117,6 +152,7 @@ sweep_dead_runs() {
 ensure() {
   [ "$(uname -s)" = Darwin ] && [ "$(hostname -s | tr '[:upper:]' '[:lower:]')" = flagg ] || { fail "not Flagg macOS"; return 1; }
   [ ! -L "$root" ] || { fail "refusing symlink root"; return 1; }
+  disk_answers || return 1
   dev=$(mounted_device)
   if [ -z "$dev" ]; then
     started=$(ms)
@@ -204,6 +240,12 @@ release() {
     *) fail "refusing release outside $root: $dir"; return 2 ;;
   esac
   take_lock || return 1
+  # Success on purpose: a caller told that this failed deletes the run itself, and would hang on the disk too.
+  if ! disk_answers; then
+    note "left ${dir##*/} on a hung disk"
+    drop_lock
+    return 0
+  fi
   if ram_root && [ -d "$dir" ] && [ ! -L "$dir" ]; then stop_run_holders "$dir"; rm -rf -- "$dir"; fi
   detach_if_idle
   drop_lock

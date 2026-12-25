@@ -31,7 +31,7 @@ describe("gate-tmp sweep", () => {
     for (const [name, body] of Object.entries({ uname: "echo Darwin", hostname: "echo Flagg", mount: `echo '/dev/disk99 on ${volume} (hfs)'`, hdiutil: `printf 'image-path : ${ram ? "ram://123" : "/data/disk.dmg"}\\n/dev/disk99\\n'`, mdutil: "echo 'Indexing disabled'" })) writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
     const script = join(root, "gate-tmp");
     writeFileSync(script, readFileSync("bin/gate-tmp", "utf8").replace('root=/Volumes/$volume_name', `root='${volume}'`));
-    const result = spawnSync("sh", [script, "ensure"], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GATE_TMP_LOCK: join(root, "lock"), GATE_TMP_LOG: join(root, "log") } });
+    const result = spawnSync("sh", [script, "ensure"], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GATE_TMP_LOCK: join(root, "lock"), GATE_TMP_STUCK: join(root, "stuck"), GATE_TMP_PROBE_SECONDS: "1", GATE_TMP_LOG: join(root, "log") } });
     return { result, volume, dead };
   }
   it("sweeps only dead, matching, non-symlink direct children of a RAM mount", () => {
@@ -82,7 +82,7 @@ describe("gate-tmp claim and release", () => {
     for (const [name, body] of Object.entries(tools)) writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
     const script = join(root, "gate-tmp");
     writeFileSync(script, readFileSync("bin/gate-tmp", "utf8").replace('root=/Volumes/$volume_name', `root='${volume}'`));
-    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GATE_TMP_LOCK: join(root, "lock"), GATE_TMP_LOG: join(root, "log"), GATE_TMP_KILL: join(bin, "fakekill") };
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GATE_TMP_LOCK: join(root, "lock"), GATE_TMP_STUCK: join(root, "stuck"), GATE_TMP_PROBE_SECONDS: "1", GATE_TMP_LOG: join(root, "log"), GATE_TMP_KILL: join(bin, "fakekill") };
     const gate = (...args: string[]) => spawnSync("sh", [script, ...args], { encoding: "utf8", env });
     const called = () => existsSync(calls) ? readFileSync(calls, "utf8") : "";
     const logged = () => existsSync(join(root, "log")) ? readFileSync(join(root, "log"), "utf8") : "";
@@ -190,6 +190,37 @@ describe("gate-tmp claim and release", () => {
     const dir = d.gate("claim", String(process.pid)).stdout.trim();
     expect(d.gate("release", dir).status).toBe(0);
     expect(d.called()).not.toContain("kill ");
+  });
+  // Fleet desk, 2026-12-25: closing a file on the disk never returned. A pipe nobody reads hangs a write the same way.
+  it("turns a hung disk down fast, leaves one probe behind at most, and uses the disk again once it answers", () => {
+    const d = disk();
+    const dir = d.gate("claim", String(process.pid)).stdout.trim();
+    const pipe = join(d.volume, ".muster-probe");
+    spawnSync("mkfifo", [pipe]);
+    const hung = d.gate("claim", String(process.pid));
+    expect(hung.status).toBe(1);
+    expect(hung.stderr).toContain("did not finish in 1s");
+    const pid = readFileSync(join(d.root, "stuck"), "utf8").split("\n")[0]!;
+    const before = d.called();
+    const again = d.gate("claim", String(process.pid));
+    expect(again.stderr).toContain(`a test write (pid ${pid}) has not finished`);
+    // Told it worked, so the caller doesn't delete the run itself and hang too.
+    expect(d.gate("release", dir).status).toBe(0);
+    expect(existsSync(dir)).toBe(true);
+    expect(d.called()).toBe(before);
+    expect(d.logged()).toContain("left run-");
+    expect(existsSync(join(d.root, "lock"))).toBe(false);
+    spawnSync("cat", [pipe]);
+    const back = d.gate("claim", String(process.pid));
+    expect(back.status, back.stderr).toBe(0);
+    expect(existsSync(join(d.root, "stuck"))).toBe(false);
+    expect(d.logged().match(/hung: a test write/g)).toHaveLength(1);
+  });
+  it("forgets a hung probe whose pid now belongs to another process", () => {
+    const d = disk();
+    writeFileSync(join(d.root, "stuck"), `${process.pid}\nMon Jan  1 00:00:00 2001\n`);
+    expect(d.gate("claim", String(process.pid)).status).toBe(0);
+    expect(existsSync(join(d.root, "stuck"))).toBe(false);
   });
   it("takes over a lock whose holder died, and refuses a release outside the volume", () => {
     const d = disk();
