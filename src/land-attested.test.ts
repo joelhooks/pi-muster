@@ -185,6 +185,27 @@ describe("owner-attested landing", () => {
     expect(landed.note).not.toContain("left ");
   });
 
+  // egghead, 2026-12-25: one lane had workers in three repos, and only the lane's own could sign a packet off.
+  it("proves a landing in the repo of a clone-less worker's own checkout, on that repo's default branch", async () => {
+    const s = await fixture();
+    const other = makeRepo(join(s.h.root, "other-origin"));
+    const cwd = join(s.h.root, "other"); sh(s.h.root, "clone", "-q", other, cwd);
+    await runWith(s.h, laneOpen(s.dir, { slug: "probe", base: sh(s.origin, "rev-parse", "HEAD").trim() }));
+    const { row } = await runWith(s.h, agentLaunch(s.dir, { action: "launch", name: "elsewhere", role: "worker", lane: "probe", label: "elsewhere", cwd, prompt: "test" }));
+    expect(row.clone).toBeFalsy();
+    sh(cwd, "checkout", "-q", "-b", "work");
+    writeFileSync(join(cwd, "elsewhere"), "one\n"); sh(cwd, "add", "elsewhere"); sh(cwd, "commit", "-qm", "elsewhere");
+    const id = sh(cwd, "rev-parse", "HEAD").trim();
+    await runWith(s.h, packetReport({ dir: s.dir, agent: row.name, owner: row.owner, cwd, commit: id, summary: "work", checks: [] }));
+    const land = (landedAs: string) => packetLand(s.dir, { id, outcome: "committed", landedAs, attested: true, evidence });
+    expect((await failWith(s.h, land(id))).message).toContain("not on base origin/main");
+    sh(other, "fetch", "-q", cwd, id); sh(other, "merge", "-q", "--squash", id); sh(other, "commit", "-qm", "squash");
+    const landedAs = sh(other, "rev-parse", "HEAD").trim();
+    expect((await runWith(s.h, land(landedAs))).packet).toMatchObject({ state: "committed", landedAs, attested: true });
+    // A clone's packet is still proven only in the lane's repo.
+    expect((await failWith(s.h, packetLand(s.dir, { id: s.id, outcome: "committed", landedAs, attested: true, evidence }))).message).toContain("unknown landedAs commit");
+  });
+
   it("proves a landing on the default branch when the lane base is a sha", async () => {
     const s = await fixture(); const landedAs = squash(s);
     await runWith(s.h, laneOpen(s.dir, { slug: "probe", base: sh(s.origin, "rev-parse", "HEAD~1").trim() }));

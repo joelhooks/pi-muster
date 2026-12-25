@@ -6538,6 +6538,18 @@ const recordPacketOutcome = (project: Project, packet: Packet, outcome: LandOutc
  * repo lands somewhere other than origin (walgit-only code, KITT 2026-10-12); otherwise origin and the base branch.
  * A lane base of `refs/heads/<branch>` names the source checkout's own branch, for a repo that never pushes (imp). */
 interface LandingBase { readonly remote: string; readonly branch: string; readonly hasRemote: boolean; readonly remoteNamed: boolean }
+/**
+ * egghead, 2026-12-25: a worker launched with a cwd in another repo landed there, and the lane's repo could never resolve
+ * the commit. True only when the packet's commit is missing from the lane's repo and present in the worker's checkout.
+ */
+const workedElsewhere = (cwd: string, laneSource: string, commit: string) => Effect.gen(function* () {
+  const proc = yield* Proc;
+  const holds = (dir: string) => existsSync(dir)
+    ? proc.run("git", ["cat-file", "-e", "--end-of-options", `${commit}^{commit}`], { cwd: dir }).pipe(Effect.map(result => result.code === 0))
+    : Effect.succeed(false);
+  return !(yield* holds(laneSource)) && (yield* holds(cwd));
+});
+
 const landingBase = (source: string, laneBase: string | null | undefined) => Effect.gen(function* () {
   const proc = yield* Proc;
   if (laneBase?.startsWith("refs/heads/")) return { remote: "origin", branch: laneBase.slice("refs/heads/".length), hasRemote: false, remoteNamed: false };
@@ -6746,9 +6758,12 @@ export const packetLand = (dir: string, params: PacketLandInput) =>
       // when that exists here; the remote machine's copy of the repo can sit far behind it.
       const ownBranch = lane?.base?.startsWith("refs/heads/") === true && (yield* proc.run("git", ["rev-parse", "--git-dir"], { cwd: sourceOf(project, lane, row) }).pipe(Effect.map(result => result.code === 0), Effect.orElseSucceed(() => false)));
       const machine = row.machine === "local" || ownBranch ? undefined : yield* machineConfig(row.machine);
-      const source = machine ? mapPath(sourceOf(project, lane, row), machine) : sourceOf(project, lane, row);
+      const laneSource = machine ? mapPath(sourceOf(project, lane, row), machine) : sourceOf(project, lane, row);
       const git = machine ? sshProc(row.machine, machine, proc, env.home) : proc;
-      const laneBase = branchBase(lane?.base);
+      const ownRepo = packet.kind === "commit" && row.machine === "local" && !row.clone && (yield* workedElsewhere(row.cwd, laneSource, packet.id));
+      const source = ownRepo ? row.cwd : laneSource;
+      // The lane's base names a branch of the lane's repo; another repo lands on its own default branch.
+      const laneBase = ownRepo ? undefined : branchBase(lane?.base);
       const tag = yield* tagBase(git.run, source, laneBase);
       if (tag) return yield* new GuardFailed({ guard: "landed-as", message: tagRefusal(lane, tag, source, params.landedAs ?? "<landedAs>") });
       const landing = yield* landingBase(source, laneBase).pipe(Effect.provideService(Proc, git));
