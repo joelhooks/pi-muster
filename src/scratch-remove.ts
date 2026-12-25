@@ -225,6 +225,14 @@ function askRemote(url: string) {
 /** A repo here can be deleted next, so nothing it holds is safe yet. */
 const cleanedOut = (at: string, root: string) => [root, ...request.temporary.flatMap((dir) => [resolve(dir), real(dir) ?? dir])].some((dir) => inside(at, dir));
 
+/** The remotes a repo's own config names, and where they point. */
+const remotesOf = (gitDir: string) => (git([`--git-dir=${gitDir}`, "config", "-z", "--get-regexp", "^remote\\..*\\.url$"]) ?? "").split("\0").filter(Boolean).map((entry) => {
+  const cut = entry.indexOf("\n");
+  return { name: entry.slice("remote.".length, cut - ".url".length), url: entry.slice(cut + 1) };
+});
+const localPath = (url: string) => url.startsWith("file://") ? fileURLToPath(url) : isAbsolute(url) ? url : undefined;
+const overNetwork = (url: string) => localPath(url) === undefined && /^[a-z+]+:\/\/|^[^/]+:/i.test(url);
+
 /** Every commit named here must be in the source repo or on a remote. */
 function requireElsewhere(gitDir: string, tips: ReadonlyMap<string, string>, root: string) {
   const left = new Map(tips);
@@ -242,30 +250,32 @@ function requireElsewhere(gitDir: string, tips: ReadonlyMap<string, string>, roo
   }
   const unread: string[] = [];
   if (left.size > 0) {
-    const config = git([`--git-dir=${gitDir}`, "config", "-z", "--get-regexp", "^remote\\..*\\.url$"]) ?? "";
-    for (const entry of config.split("\0").filter(Boolean)) {
+    const askLive = (name: string, url: string) => {
+      // A relative path depends on where git ran; it is not worth guessing.
+      const remote = overNetwork(url) ? askRemote(url) : null;
+      if (!remote) { unread.push(`${name} could not be read`); return; }
+      prove(remote.advertised);
+      if (left.size === 0) return;
+      const history = remote.history();
+      if (history) prove(reachable(history, shas(), ANY_REF));
+      else unread.push(`${name} could not be read`);
+    };
+    for (const { name, url } of remotesOf(gitDir)) {
       if (left.size === 0) break;
-      const cut = entry.indexOf("\n");
-      const name = entry.slice("remote.".length, cut - ".url".length);
-      const url = entry.slice(cut + 1);
-      const path = url.startsWith("file://") ? fileURLToPath(url) : isAbsolute(url) ? url : undefined;
+      const path = localPath(url);
       if (path !== undefined) {
         const repo = localRepo(path);
         if (repo !== undefined && repo === source) continue;
         const at = repo ?? real(path) ?? normalize(path);
         if (cleanedOut(at, root)) unread.push(`${name} is in a temporary folder`);
-        else if (repo) prove(reachable(repo, shas(), OWN_REFS));
-        else unread.push(`${name} could not be read`);
+        else if (repo) {
+          prove(reachable(repo, shas(), OWN_REFS));
+          // That repo only remembers what its own remotes held, so ask them now (fleet #767).
+          for (const via of remotesOf(repo)) if (left.size > 0 && overNetwork(via.url)) askLive(`${name}/${via.name}`, via.url);
+        } else unread.push(`${name} could not be read`);
         continue;
       }
-      // A relative path depends on where git ran; it is not worth guessing.
-      const remote = /^[a-z+]+:\/\/|^[^/]+:/i.test(url) ? askRemote(url) : null;
-      if (!remote) { unread.push(`${name} could not be read`); continue; }
-      prove(remote.advertised);
-      if (left.size === 0) break;
-      const history = remote.history();
-      if (history) prove(reachable(history, shas(), ANY_REF));
-      else unread.push(`${name} could not be read`);
+      askLive(name, url);
     }
   }
   if (left.size === 0) return;

@@ -226,6 +226,39 @@ describe("a closed row's scratch folder", () => {
 
   const upstreamEnv = (upstream: string, url: string) => ({ GIT_CONFIG_COUNT: "4", GIT_CONFIG_KEY_3: `url.file://${upstream}.insteadOf`, GIT_CONFIG_VALUE_3: url });
 
+  /** A checkout of another project that fetched `upstream`, and a scratch clone of the commit it fetched. */
+  const throughCheckout = () => {
+    const s = setup();
+    const upstream = makeRepo(join(s.home, "upstream"));
+    const url = "https://git.example.test/up.git";
+    const env = upstreamEnv(upstream, url);
+    const as = (...args: string[]) => execFileSync("git", args, { env: { ...process.env, ...env }, stdio: "pipe" });
+    const checkout = join(s.home, "checkout");
+    as("clone", "-q", url, checkout);
+    s.commit(upstream, "merged later");
+    as("-C", checkout, "fetch", "-q");
+    const repo = join(s.path, "repo");
+    as("clone", "-q", "--shared", "--no-checkout", checkout, repo);
+    as("-C", repo, "fetch", "-q", "origin", "refs/remotes/origin/main");
+    as("-C", repo, "checkout", "-q", "-B", "main", "FETCH_HEAD");
+    return { s, upstream, checkout, repo, env };
+  };
+
+  it("accepts a commit another local checkout only fetched, when that checkout's remote still has it (fleet #767)", () => {
+    const { s, env } = throughCheckout();
+    s.removed({}, env);
+  });
+
+  it("does not accept what another checkout remembers once its remote no longer has it, or can't be asked", () => {
+    const gone = throughCheckout();
+    sh(gone.upstream, "reset", "-q", "--hard", "HEAD~1");
+    gone.s.kept(/repo: refs\/heads\/main.*not in the source repo/, {}, gone.env);
+
+    const { s, upstream, env } = throughCheckout();
+    renameSync(upstream, `${upstream}-away`);
+    s.kept(/repo: refs\/heads\/main.*not in the source repo.*remote origin\/origin could not be read/, {}, env);
+  });
+
   it("accepts a commit a live remote holds, also from a shallow clone behind that remote", () => {
     const s = setup();
     const upstream = makeRepo(join(s.home, "upstream"));
