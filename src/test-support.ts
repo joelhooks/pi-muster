@@ -13,6 +13,7 @@ import { registeredCatalogs } from "./comms-ratking.ts";
 import { fakeRatking } from "./ratking-fake.ts";
 import { projectPath } from "./store.ts";
 import { decodeProject } from "./domain.ts";
+import { PI_PROCESS_SCRIPT } from "./pane-crash.ts";
 import { Herdr, Comms, MusterEnv, Proc, liveProc, noEmitPaneClose } from "./runtime.ts";
 import type { EmitPaneClose } from "./runtime.ts";
 
@@ -376,6 +377,8 @@ export function harness(): Harness {
     workerWorktree,
     proc: { run: (command, args, options) => command === "pi"
       ? Effect.succeed({ code: 0, stdout: "", stderr: "" })
+      // Fake panes aren't on this host. A real process scan answers "unverified" whenever any Pi is mid-start here.
+      : command === "node" && args[1] === PI_PROCESS_SCRIPT ? Effect.succeed({ code: 0, stdout: '"absent"', stderr: "" })
       : liveProc.run(command, args, options) },
     now: new Date("2026-09-29T06:00:00Z"),
     startupLoad: { load: 0, cpus: 8 },

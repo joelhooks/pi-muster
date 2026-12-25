@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { Effect } from "effect";
+import { Clock, Duration, Effect } from "effect";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeMachines, decodeProject, type MachineConfig } from "./domain.ts";
 import { defaultCloneMachine, localWorkerWrap, savedMachines, muxFailure, remotePullReceipt, remoteBindingPath, stderrClass, sidecarRoots, sidecarRootsScript, mapPath, mapWorkerPath, machinesPath, machineConfig, sshProc, remoteClient, prerequisites, withMachineLaunchLock, readyForRemoteLaunch, syncRemoteBrief, cleanupRemoteBrief, transferredBriefSource, herdrSocketFor } from "./remote.ts";
@@ -103,6 +103,7 @@ async function launchedFork() {
   return { s, launched: { row: (await s.run(load(dir))).agents.find(row => row.name === "remote-w")! } };
 }
 
+const HELD_DEADLINE = 3_600_000;
 async function wakeFixture() {
   const { s, launched: { row } } = await launchedFork();
   const registry = registryPath(s.h.home);
@@ -138,10 +139,16 @@ async function wakeFixture() {
     }
     return original(command, args, opts);
   });
+  // HELD_DEADLINE expires when the test calls expire(), not after real time a busy host can use up first.
+  let expire!: () => void;
+  const expired = new Promise<void>(resolve => { expire = resolve; });
+  const real = Effect.runSync(Clock.clockWith(Effect.succeed));
+  const held: Clock.Clock = Object.create(real, { sleep: { value: (wait: Duration.Duration) =>
+    Duration.toMillis(wait) > HELD_DEADLINE / 2 ? Effect.promise(() => expired) : real.sleep(wait) } });
   const runWake = (messageId: string | null = "wake-one", patch: Partial<Parameters<typeof wakeRestore>[0]> = {}, deadlineMs?: number, onInput?: Parameters<typeof wakeRestore>[2], graceMs?: number) =>
     s.run(wakeRestore({ name: "probe/remote-w", reason: null, minutes: 15, dryRun: false, messageId, ...patch }, deadlineMs, onInput, graceMs)
-      .pipe(Effect.provideService(MusterEnv, { ...s.env, sessionId: "headless-restore" })));
-  return { s, row, runWake, configure, identity, commands, setIdentity: (value?: unknown) => { reportedIdentity = value; }, setProbeFails: (value: boolean) => { probeFails = value; }, healthCalls: () => healthCalls, probeCalls: () => probeCalls };
+      .pipe(Effect.provideService(Clock.Clock, deadlineMs === HELD_DEADLINE ? held : real), Effect.provideService(MusterEnv, { ...s.env, sessionId: "headless-restore" })));
+  return { s, row, runWake, expire, configure, identity, commands, setIdentity: (value?: unknown) => { reportedIdentity = value; }, setProbeFails: (value: boolean) => { probeFails = value; }, healthCalls: () => healthCalls, probeCalls: () => probeCalls };
 }
 
 // Execute the cleanup probe through the SSH fake, with private proc/cgroup and command fixtures.
@@ -1141,16 +1148,17 @@ describe("remote owner operations", () => {
     expect([...s.remote.panes.keys()]).toEqual([latest.pane!.paneId]);
   });
   it("settles an interrupted pre-input wake and can retry it with the same ID", async () => {
-    const { s, row, runWake } = await wakeFixture();
+    const { s, row, runWake, expire } = await wakeFixture();
     s.remote.panes.delete(row.pane!.paneId);
     let held = false;
     s.setBefore((command, args) => {
       if (command !== "ssh" || !args.at(-1)?.includes("launch-remote-w-XXXXXXXX")) return;
       held = true;
+      expire();
       return new Promise<void>(() => {});
     });
     const count = s.remote.launcherScripts.length;
-    expect(await runWake("before-input", {}, 2000)).toMatchObject({ result: "failed", reason: "deadline", receiptSaved: false });
+    expect(await runWake("before-input", {}, HELD_DEADLINE)).toMatchObject({ result: "failed", reason: "deadline", receiptSaved: false });
     expect(held).toBe(true);
     expect(s.remote.launcherScripts).toHaveLength(count);
     const latest = (await s.run(load(s.dir))).agents[0]!;
@@ -1161,12 +1169,12 @@ describe("remote owner operations", () => {
     expect(await runWake("before-input")).toMatchObject({ result: "restored", ready: true });
   });
   it("reports restored without readiness when the deadline expires after sending launch input", async () => {
-    const { s, row, runWake } = await wakeFixture();
+    const { s, row, runWake, expire } = await wakeFixture();
     s.remote.panes.delete(row.pane!.paneId);
     s.remote.startSessions = false;
     let issued = false;
     Object.assign(s.env, { sleep: () => issued ? Effect.never : Effect.void });
-    const receipt = await runWake("after-input", {}, 2000, () => { issued = true; }, 50);
+    const receipt = await runWake("after-input", {}, HELD_DEADLINE, () => { issued = true; expire(); }, 50);
     expect(issued).toBe(true);
     expect(receipt).toMatchObject({ result: "restored", ready: false, receiptSaved: true });
     expect(exitCode(receipt)).toBe(0);
