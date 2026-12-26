@@ -889,7 +889,7 @@ export default function muster(host: ExtensionAPI) {
   const RolePolicyParam = Type.Optional(
     Type.Object({
       model: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "an alias (opus, sol) or provider/model; null clears the project pin (workers then use a fresh fleet steer if following it, otherwise the roster)" })),
-      thinking: Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const)),
+      thinking: Type.Optional(Type.Union([StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const), Type.Null()], { description: "null clears the project's thinking override so the role falls back to the roster" })),
       compactAt: Type.Optional(Type.Union([Type.Integer(), Type.Null()], { description: "null turns compaction off" })),
       noSkills: Type.Optional(Type.Boolean()),
       skills: Type.Optional(Type.Array(Type.String({ description: "Skill name or absolute path" }))),

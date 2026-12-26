@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TSchema } from "typebox";
+import { Value } from "typebox/value";
 import * as versionSkew from "./version-skew.ts";
 import { Cause, Effect, Schema } from "effect";
 import * as ops from "./ops.ts";
@@ -98,6 +100,16 @@ describe("extension modes", () => {
     expect(fake.tools).toEqual(["owner_inbox", "owner_reply", "comms_doctor", "skill_find", ...OWNER_TOOLS]);
     expect(fake.tools).toEqual(musterToolNames(process.env));
     expect(fake.defs.get("project_status")).toMatchObject({ parameters: { properties: { takeover: { type: "boolean" } } } });
+    const { parameters } = fake.defs.get("project_update") as unknown as { parameters: TSchema };
+    for (const role of ["desk", "hawk", "boss", "worker", "judge"]) {
+      for (const thinking of [null, "off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+        expect(Value.Check(parameters, { policy: { roles: { [role]: { model: null, thinking } } } })).toBe(true);
+      }
+      expect(Value.Check(parameters, { policy: { roles: { [role]: { thinking: "invalid" } } } })).toBe(false);
+    }
+    expect(fake.defs.get("project_update")).toMatchObject({ parameters: { properties: { policy: { properties: { roles: { properties: { worker: { properties: {
+      thinking: { description: expect.stringContaining("null clears") },
+    } } } } } } } } });
     expect(fake.flags).toEqual(["compact-at", "switchboard"]);
     expect(fake.commands).toEqual(["compact-at", "muster-rewind", "switchboard"]);
     expect(fake.shortcuts).toEqual(["alt+s"]);
