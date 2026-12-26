@@ -6379,11 +6379,23 @@ const riftMerge = (project: Project, packet: Packet, params: PacketLandInput, ta
     const laneBase = branchBase(target.lane?.base);
     const tag = yield* tagBase(proc.run, source, laneBase);
     if (tag) return yield* new GuardFailed({ guard: "landing-branch", message: tagRefusal(target.lane, tag, source, packetHead) });
-    const { branch: landingBranch } = yield* landingBase(source, laneBase);
+    const landing = yield* landingBase(source, laneBase);
+    const landingBranch = landing.branch;
     const checkedOut = yield* proc.run("git", ["symbolic-ref", "--quiet", "HEAD"], { cwd: source });
     if (checkedOut.code !== 0 || checkedOut.stdout.trim() !== `refs/heads/${landingBranch}`) {
+      // peons, 2026-12-25: a box packet its PR had already merged was refused because the source works on another branch.
+      // Recording it touches no checkout, so the refs the source already holds are enough proof.
+      if (target.kind === "bundle") {
+        const refs = [...(landing.hasRemote ? [`refs/remotes/${landing.remote}/${landingBranch}`] : []), ...(landing.remoteNamed ? [] : [`refs/heads/${landingBranch}`])];
+        for (const ref of refs) {
+          if ((yield* proc.run("git", ["merge-base", "--is-ancestor", packetHead, ref], { cwd: source })).code !== 0) continue;
+          const tip = (yield* git(source, "rev-parse", ref)).trim();
+          yield* proveLandingContent(source, target.base, packetHead, tip);
+          return { landedAs: tip, note: `already on ${ref.replace(/^refs\/(?:remotes|heads)\//, "")}; content proven; nothing merged`, gate: null, gateRan: false };
+        }
+      }
       const actual = checkedOut.code === 1 ? "HEAD is detached" : checkedOut.code === 0 ? `HEAD is on ${checkedOut.stdout.trim()}` : "cannot read the branch at HEAD";
-      return yield* new GuardFailed({ guard: "landing-branch", message: `source ${source}: ${actual}; check out the lane's landing branch ${landingBranch} and retry packet_land` });
+      return yield* new GuardFailed({ guard: "landing-branch", message: `source ${source}: ${actual}; check out the lane's landing branch ${landingBranch} and retry packet_land${target.kind === "bundle" && landing.hasRemote ? `. If a PR already merged it, git fetch ${landing.remote} first and retry` : ""}` });
     }
     const dirtyOutput = yield* git(source, "status", "--porcelain=v1", "-z", "--untracked-files=no");
     // Both ends of a rename are dirty: a merge must not overwrite either.

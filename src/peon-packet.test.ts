@@ -314,6 +314,25 @@ describe("peon packet intake", () => {
     expect((await runWith(f.h, f.land(packet.id))).packet.state).toBe("committed");
   });
 
+  it.each(["merged by a PR and fetched", "not fetched yet"])("records a packet from another branch only once origin/main holds it: %s", async state => {
+    const f = await fixture("origin/main");
+    const { packet } = await f.intake();
+    await runWith(f.h, packetVerify(f.dir, packet.id));
+    sh(f.dir, "checkout", "-q", "-b", "desk/main");
+    sh(f.box, "commit", "-q", "--allow-empty", "-m", "later work on main");
+    sh(join(f.h.root, "offline-origin"), "fetch", "-q", f.box, "HEAD:refs/heads/merged");
+    sh(join(f.h.root, "offline-origin"), "update-ref", "refs/heads/main", "refs/heads/merged");
+    if (state === "not fetched yet") {
+      expect(await failWith(f.h, f.land(packet.id))).toMatchObject({ guard: "landing-branch", message: expect.stringMatching(/desk\/main.*git fetch origin/) });
+      return;
+    }
+    sh(f.dir, "fetch", "-q", "origin");
+    const landed = await runWith(f.h, f.land(packet.id));
+    expect(landed).toMatchObject({ packet: { state: "committed", landedAs: sh(f.dir, "rev-parse", "origin/main").trim() }, note: expect.stringContaining("already on origin/main") });
+    expect(sh(f.dir, "rev-parse", "HEAD").trim()).toBe(f.base);
+    expect(sh(f.dir, "symbolic-ref", "HEAD").trim()).toBe("refs/heads/desk/main");
+  });
+
   it("serializes a clone and peon landing before MERGE_HEAD exists", async () => {
     const f = await fixture();
     const { h, dir } = f;
