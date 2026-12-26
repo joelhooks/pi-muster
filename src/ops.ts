@@ -8125,17 +8125,24 @@ export interface UpdateInput {
   readonly policy?: unknown;
 }
 
-/** Roles whose `model` is explicitly null, and the policy without those keys. */
-export function splitClearedModels(policy: unknown): { policy: unknown; cleared: string[] } {
+type ClearedRoleSetting = { role: string; field: "model" | "thinking" };
+
+/** Role settings explicitly set to null, and the policy without those keys. */
+export function splitClearedRoleSettings(policy: unknown): { policy: unknown; cleared: ClearedRoleSetting[] } {
   if (typeof policy !== "object" || policy === null || Array.isArray(policy)) return { policy, cleared: [] };
   const roles = (policy as { roles?: unknown }).roles;
   if (typeof roles !== "object" || roles === null || Array.isArray(roles)) return { policy, cleared: [] };
-  const cleared: string[] = [];
+  const cleared: ClearedRoleSetting[] = [];
   const kept: Record<string, unknown> = {};
   for (const [role, value] of Object.entries(roles)) {
-    if (typeof value === "object" && value !== null && "model" in value && (value as { model?: unknown }).model === null) {
-      cleared.push(role);
-      const { model: _model, ...rest } = value as Record<string, unknown>;
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      const rest = { ...value } as Record<string, unknown>;
+      for (const field of ["model", "thinking"] as const) {
+        if (rest[field] === null) {
+          cleared.push({ role, field });
+          delete rest[field];
+        }
+      }
       kept[role] = rest;
     } else kept[role] = value;
   }
@@ -8144,11 +8151,13 @@ export function splitClearedModels(policy: unknown): { policy: unknown; cleared:
   return { policy: empty && cleared.length ? undefined : next, cleared };
 }
 
-const clearModels = <P extends { roles?: Record<string, import("./domain.ts").RolePolicy> | undefined }>(policy: P, cleared: readonly string[]): P => {
+const clearRoleSettings = <P extends { roles?: Record<string, import("./domain.ts").RolePolicy> | undefined }>(policy: P, cleared: readonly ClearedRoleSetting[]): P => {
   if (!cleared.length || !policy.roles) return policy;
   const roles = Object.fromEntries(Object.entries(policy.roles).map(([role, value]) => {
-    if (!cleared.includes(role)) return [role, value];
-    const { model: _model, ...rest } = value;
+    const fields = cleared.filter(setting => setting.role === role);
+    if (!fields.length) return [role, value];
+    const rest = { ...value };
+    for (const { field } of fields) delete rest[field];
     return [role, rest];
   }));
   return { ...policy, roles };
@@ -8156,14 +8165,14 @@ const clearModels = <P extends { roles?: Record<string, import("./domain.ts").Ro
 
 export const projectUpdate = (dir: string, params: UpdateInput) =>
   Effect.gen(function* () {
-    // `model: null` on a role clears the project's pin; it is not a policy value, so it is split off before decoding.
-    const { policy: requested, cleared } = splitClearedModels(params.policy);
+    // Null model/thinking settings clear project overrides; split them off before decoding policy values.
+    const { policy: requested, cleared } = splitClearedRoleSettings(params.policy);
     const decoded = requested === undefined ? null : yield* decodeWith(decodePolicy, requested);
     const patch = decoded === null && cleared.length ? {} : decoded;
     const { roster, path } = yield* loadRoster;
     const before = yield* load(dir);
     yield* Effect.try({
-      try: () => effectivePolicy(roster, patch ? clearModels(mergePolicy(before.policy, patch), cleared) : before.policy, before.slug),
+      try: () => effectivePolicy(roster, patch ? clearRoleSettings(mergePolicy(before.policy, patch), cleared) : before.policy, before.slug),
       catch: (error) => input(String(error instanceof Error ? error.message : error)),
     });
     for (const role of ["desk", "hawk", "boss"] as const) {
@@ -8188,7 +8197,7 @@ export const projectUpdate = (dir: string, params: UpdateInput) =>
           ...(params.boardType !== undefined ? { boardType: params.boardType } : {}),
           ...(params.nextAction?.trim() ? { nextAction: params.nextAction.trim() } : {}),
           ...(headline !== undefined ? { headline } : {}),
-          ...(patch ? { policy: clearModels(mergePolicy(current.policy, patch), cleared) } : {}),
+          ...(patch ? { policy: clearRoleSettings(mergePolicy(current.policy, patch), cleared) } : {}),
         };
         return [next, next] as const;
       }),
