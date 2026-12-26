@@ -25,7 +25,7 @@ vi.mock("node:child_process", async importOriginal => ({
     return child;
   },
 }));
-import { agentClose, agentLaunch as launch, agentLaunchForeground, laneOpen, launchResultText, projectOpen, projectStatus, readLaunchJob, runLaunchJob } from "./ops.ts";
+import { agentClose, agentLaunch as launch, agentLaunchForeground, failedOnModel, laneOpen, launchResultText, projectOpen, projectStatus, readLaunchJob, runLaunchJob } from "./ops.ts";
 import { guardCatalogWriter, load, mutate, projectPath } from "./store.ts";
 import { MusterEnv } from "./runtime.ts";
 const agentLaunch = (dir: string, request: Parameters<typeof launch>[1], startupWindowMs = 10) => launch(dir, request, { startupWindowMs }).pipe(Effect.map(result => { if (!("jobId" in result)) throw new Error("expected asynchronous admission"); return result; }));
@@ -151,6 +151,36 @@ describe("asynchronous launch admission", () => {
     expect((await runWith(h, load(dir))).agents[0]?.state).toBe("failed");
     expect(result.body).toContain("slow path diagnostic");
     expect(readLaunchJob(h.home, receipt.jobId)).toMatchObject({ outcome: "blocked", undelivered: expect.any(String) });
+  });
+
+  it("a background launch whose model fails still counts as a model failure", async () => {
+    const { h, dir, request } = await setup();
+    const receipt = await runWith(h, agentLaunch(dir, request));
+    h.herdr.startSessions = false;
+    const handle = h.herdr.handle.bind(h.herdr);
+    vi.spyOn(h.herdr, "handle").mockImplementation((method, params) => method === "pane.read"
+      ? { type: "pane_read", read: { text: "Error: Unknown model bad" } } : handle(method, params));
+    expect((await runWith(h, runLaunchJob(dir, receipt.jobId!))).kind).toBe("blocked");
+    const row = (await runWith(h, load(dir))).agents[0]!;
+    expect(row.state).toBe("failed");
+    expect(failedOnModel(row)).toBe(true);
+  });
+
+  it("a background relaunch that fails for another reason is not an old model failure, and records one LAUNCH_FAILED", async () => {
+    const { h, dir, request } = await setup();
+    const at = "2020-01-01T00:00:00.000Z";
+    const first = (await runWith(h, agentLaunchForeground(dir, request))).row;
+    rmSync(first.sessionFile!);
+    await runWith(h, mutate(dir, p => Effect.succeed([{ ...p, agents: p.agents.map(row => ({ ...row, state: "failed" as const, pane: null, sessionFile: null, delivery: "unproven" as const,
+      events: [...(row.events ?? []), { type: "MODEL_ERROR", at, detail: "Error: Unknown model bad" }] })) }, undefined] as const)));
+    const receipt = await runWith(h, agentLaunch(dir, request));
+    h.herdr.autoLaunch = false;
+    const result = await runWith(h, runLaunchJob(dir, receipt.jobId!));
+    expect(result.kind).toBe("blocked");
+    const row = (await runWith(h, load(dir))).agents[0]!;
+    expect(row.state).toBe("failed");
+    expect(failedOnModel(row)).toBe(false);
+    expect(row.events?.filter(event => event.at !== at && event.type === "LAUNCH_FAILED")).toHaveLength(1);
   });
 
   it("fails the row, never crediting a Pi, when the fresh pane already hosts a foreign agent", async () => {

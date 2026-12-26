@@ -1719,6 +1719,13 @@ const findReadoption = (project: Project, row: AgentRow) => Effect.gen(function*
   return matches.length === 1 ? matches[0] : undefined;
 });
 
+/** A relaunch keeps old events but resets delivery to none, and every MODEL_ERROR write sets it unproven, so an earlier
+ * attempt's model error does not decide this one. LAUNCH_FAILED is left out: a job and the status pass add one after it. */
+const FAILURE_EVENTS = ["MODEL_ERROR", "TOOLS_MISSING", "CLONE_SETUP_FAILED", "CRASH"];
+export const failedOnModel = (row: Pick<AgentRow, "state" | "delivery" | "events">) => row.state === "failed" && row.delivery === "unproven" &&
+  row.events?.filter(event => FAILURE_EVENTS.includes(event.type)).at(-1)?.type === "MODEL_ERROR";
+const failureDetail = (error: unknown) => (error instanceof Error ? error.message : typeof error === "object" && error && "message" in error ? String(error.message) : String(error ?? "launch failed")).slice(-1500);
+
 const restoreCrashed = (dir: string, row: AgentRow) => `agent_launch ${JSON.stringify({ project: dir, action: "restore", name: row.name })}`;
 const crashAction = (dir: string, row: AgentRow) => row.state === "crashed"
   ? `${row.events?.filter(event => event.type === "CRASH").at(-1)?.detail ?? "crashed"}; restore: ${restoreCrashed(dir, row)}` : null;
@@ -1842,7 +1849,7 @@ const remoteStatusRow = (dir: string, project: Project, row: AgentRow, act: bool
     } else if (pane && row.pane && row.state !== "interrupted" && row.state !== "crashed") {
       const file = pane.agent_session?.kind === "path" ? pane.agent_session.value : null;
       const matches = file !== null && (file === row.sessionFile || file.endsWith(`_${row.sessionId}.jsonl`));
-      const failedModel = row.state === "failed" && row.events?.some(event => event.type === "MODEL_ERROR");
+      const failedModel = failedOnModel(row);
       const adopt = !failedModel && matches && ["launching", "failed"].includes(row.state);
       if (adopt && act && mine) current = yield* patchRow(dir, row.name, row.state, [{ type: "ADOPT" }], { sessionFile: file });
       if (act && mine && (pane.pane_id !== row.pane.paneId || (file && file !== current.sessionFile && !["launching", "failed"].includes(current.state)))) {
@@ -5060,6 +5067,8 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
         delivery: "none",
         restarts: 0,
         restore: null,
+        // A relaunch keeps what happened to the row before, as the remote path does.
+        ...(existing?.events ? { events: existing.events } : {}),
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
@@ -5133,7 +5142,9 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       const state = yield* stepAgent(name, latest.state, { type: "DRAINED" });
       return [withRow(current, { ...wakeSnapshot, state }), undefined] as const;
     })).pipe(Effect.catch(() => Effect.void)) : Effect.void;
-    const failLaunch = () => wake ? rollbackWake() : patchRow(dir, row.name, row.state, [{ type: "LAUNCH_FAILED" }]).pipe(Effect.catch(() => Effect.void));
+    // A job records its own LAUNCH_FAILED with the full report; only a direct launch records the reason here.
+    const failLaunch = (error?: unknown) => wake ? rollbackWake() : patchRow(dir, row.name, row.state, [{ type: "LAUNCH_FAILED" }],
+      jobId ? {} : { events: [...(row.events ?? []), { type: "LAUNCH_FAILED", at: iso(env), detail: failureDetail(error) }] }).pipe(Effect.catch(() => Effect.void));
     const launchLocal = Effect.gen(function* () {
     // The row already records the path, so a folder made here always has an owner.
     if (scratch) yield* Effect.try({ try: () => { mkdirSync(scratch, { recursive: true, mode: 0o700 }); }, catch: String }).pipe(
@@ -5207,7 +5218,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       }
       yield* paneRename(binding.paneId, row.profile.label).pipe(Effect.catch(() => Effect.void));
       return { binding, agent, sessionFile, pending: wait.state === "pending", script, log };
-    }).pipe(Effect.tapError(() => failLaunch()), Effect.mapError(error => typed ? error : markBeforeTyping(jobId)(error)));
+    }).pipe(Effect.tapError(error => failLaunch(error)), Effect.mapError(error => typed ? error : markBeforeTyping(jobId)(error)));
 
     const actualId = launched.sessionFile ? sessionIdFromFile(launched.sessionFile) : null;
     const liveRestore = yield* sessionRestore(launchProfile, launched.sessionFile, project, row.role, roster, params.action === "restore" ? params : {});
@@ -7668,7 +7679,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
       const issue = idleLive && pane ? modelOutputIssue(yield* paneRead(pane.pane_id, 20).pipe(Effect.orElseSucceed(() => ""))) : null;
       const modelError = issue?.severity === "error" ? issue.line : undefined;
       // A failed model launch requires an explicit restore, not automatic adoption.
-      const failedModel = row.state === "failed" && row.events?.some((event) => event.type === "MODEL_ERROR");
+      const failedModel = failedOnModel(row);
       const rebinding = yield* findRebinding(project, row, pane);
       const reAdoption = rebinding.kind === "none" && act && row.owner === env.sessionId && READOPT_STATES.includes(row.state) ? yield* findReadoption(project, row) : undefined;
       const adoptionCandidate = rebinding.kind !== "none" || reAdoption !== undefined || row.state === "interrupted" || (!failedModel && (row.state === "failed" || row.state === "launching"));
