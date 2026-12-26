@@ -1,9 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { Effect } from "effect";
-import { decodeProject } from "./domain.ts";
+import type { Project } from "./domain.ts";
 import { ratkingSend, RATKING_SEND_KIND } from "./comms-ratking.ts";
-import { projectPath } from "./store.ts";
 import { TurnLog, turnUnsupported } from "./turn-wake.ts";
 
 export type PiPromptResult =
@@ -15,6 +13,7 @@ type Events = Parameters<typeof ratkingSend>[0];
 /** Claim synchronously, but only for this session's live catalog row. Never type into a Pi pane. */
 export function registerPiPrompt(events: Events, options: {
   project: string | undefined;
+  catalogs: () => readonly Project[];
   session: string;
   turns: TurnLog;
 }) {
@@ -23,12 +22,13 @@ export function registerPiPrompt(events: Events, options: {
     const event = payload as { paneId?: unknown; terminalId?: unknown; target?: unknown; text?: unknown; claim?: unknown };
     if (typeof event.paneId !== "string" || typeof event.target !== "string" || typeof event.text !== "string" ||
       typeof event.claim !== "function" || (event.terminalId !== undefined && typeof event.terminalId !== "string") || !options.project) return;
-    let project;
-    try { project = decodeProject(JSON.parse(readFileSync(projectPath(options.project), "utf8"))); } catch { return; }
-    const row = project.agents.find(row => row.state !== "closed" && row.owner === options.session &&
+    const match = options.catalogs().map(project => ({ project, row: project.agents.find(row =>
+      row.state !== "closed" && row.owner === options.session &&
       row.pane !== null && row.pane.paneId === event.paneId &&
-      (event.terminalId === undefined || row.pane.terminalId === undefined || row.pane.terminalId === event.terminalId));
-    if (!row) return;
+      (event.terminalId === undefined || row.pane.terminalId === undefined || row.pane.terminalId === event.terminalId))
+    })).find(match => match.row);
+    if (!match?.row) return;
+    const { project, row } = match;
     const body = event.text;
     const deliver = async (): Promise<PiPromptResult> => {
       const unsupported = turnUnsupported(row);

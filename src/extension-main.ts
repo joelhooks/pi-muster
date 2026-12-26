@@ -323,7 +323,10 @@ export default function muster(host: ExtensionAPI) {
     offRatking?.(); offRatking = undefined;
     offRecord?.(); offRecord = undefined;
     offPrompt?.();
-    offPrompt = registerPiPrompt(pi.events, { project: env.MUSTER_PROJECT, session: ctx.sessionManager.getSessionId(), turns }) || undefined;
+    offPrompt = registerPiPrompt(pi.events, {
+      project: env.MUSTER_PROJECT, session: ctx.sessionManager.getSessionId(), turns,
+      catalogs: () => registeredCatalogs(homedir(), env.MUSTER_PROJECT ?? ctx.cwd),
+    }) || undefined;
     try {
       const missing = inactiveOwnTools(pi.getAllTools(), pi.getActiveTools());
       if (missing.length > 0) pi.setActiveTools([...pi.getActiveTools(), ...missing]);
