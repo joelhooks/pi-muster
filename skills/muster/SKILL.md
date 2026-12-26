@@ -71,7 +71,7 @@ Warm-fork related work only after the source context is ready, with a fresh brie
 
 ## Names and the sidebar
 
-Callsigns are display names, not routing ids. Each project picks one obscure pop-culture theme; callsigns are one word and unique across the fleet. Keep row names, agent names, session ids, lane slugs and tab labels stable.
+Callsigns are display names, not routing ids. In mail, write the agent's Rat King name (`<project>/<row>`) and add the callsign only beside it: nothing maps a callsign back to a name. Each project picks one obscure pop-culture theme; callsigns are one word and unique across the fleet. Keep row names, agent names, session ids, lane slugs and tab labels stable.
 
 The space label is the project's name, not its status. The headline says what the space is doing now, not what happened on every pass. Title a desk item as Joel's action: “merge #1152”, not “PR question”.
 
