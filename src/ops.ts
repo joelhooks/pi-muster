@@ -1009,6 +1009,8 @@ const clonePresent = (row: AgentRow) => cloneOnMachine(row, () => Effect.gen(fun
   return (yield* proc.run("test", ["-d", row.cwd], { cwd: "/", timeoutMs: 10_000 })).code === 0;
 }));
 
+/** What a removal that worked said beyond its usual lines: a folder it couldn't look in, a repo it had to repoint. */
+const removalWarnings = (said: string) => said.split("\n").map(line => line.trim()).filter(line => line && !/^(trashed|removed|transcripts rescued):/.test(line)).map(line => `worker-worktree.sh: ${line.slice(0, 500)}`);
 /** Removal attempts, a second apart, while a just-closed session still has its cwd in the clone. */
 const CLONE_HOLDER_TRIES = 6;
 /** cliproxy desk, 2026-12-23: three rows launched with cwd in a clone made outside Muster closed without a word, and the
@@ -1048,7 +1050,10 @@ const retireClone = (dir: string, row: AgentRow, force: boolean, takeover = fals
     yield* must("node", ["-e", transcriptRescueScript(), "verify", ...rescueArgs], { cwd: source, timeoutMs: 120_000, input: JSON.stringify(receipt) });
     // worker-worktree.sh refuses while any process has its cwd inside the clone (dark-wizard 22c7f59). A Pi this close
     // just ended can take seconds to exit (Rat King waits up to 2 s for its lease release), so retry briefly.
-    const remove = () => must(script, ["remove", ...(force || assessment.force ? ["--force"] : []), row.cwd], { cwd: source, timeoutMs: 120_000 }).pipe(Effect.result);
+    // The script warns on stderr and still exits 0, so keep both streams (#967).
+    let said = "";
+    const removing: typeof proc = { ...proc, run: (command, args, options) => proc.run(command, args, options).pipe(Effect.tap(result => Effect.sync(() => { said = `${result.stdout}\n${result.stderr}`; }))) };
+    const remove = () => must(script, ["remove", ...(force || assessment.force ? ["--force"] : []), row.cwd], { cwd: source, timeoutMs: 120_000 }).pipe(Effect.provideService(Proc, removing), Effect.result);
     let removal = yield* remove();
     for (let attempt = 1; attempt < CLONE_HOLDER_TRIES && removal._tag === "Failure" && removal.failure.message.includes("still runs inside"); attempt++) {
       yield* env.sleep(1000);
@@ -1059,6 +1064,7 @@ const retireClone = (dir: string, row: AgentRow, force: boolean, takeover = fals
     }
     if (removal._tag === "Failure") return { removed: false, detail: `${detail}; removal failed: ${removal.failure.message}` };
     if (yield* present()) return { removed: false, detail: `${detail}; removal left clone on disk` };
+    notes.push(...removalWarnings(said));
     return { removed: true, detail: `clone removed: ${row.cwd}; ${detail}` };
   }), reapBase(project, row)).pipe(Effect.catch(error => Effect.succeed({ removed: false, detail: `clone kept: ${row.cwd}; ${error.message}` })));
   yield* mutate(dir, current => Effect.gen(function* () {

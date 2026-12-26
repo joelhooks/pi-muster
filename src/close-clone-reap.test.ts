@@ -48,6 +48,19 @@ it.each(["source-HEAD", "default branch"])("retires a harvested clone whose reco
   expect(existsSync(f.row.cwd)).toBe(false);
 });
 
+it("passes on what a removal that worked warned about, and not its usual lines", async () => {
+  const f = await fixture();
+  const head = f.commit(f.row.cwd, "work.txt", "landed");
+  sh(f.dir, "pull", "-q", "--ff-only", f.row.cwd, head);
+  const run = f.h.proc.run;
+  Object.assign(f.h.proc, { run: ((command, args, options) => run(command, args, options).pipe(Effect.map(result =>
+    args[0] === "remove" ? { ...result, stderr: "borrowers: did not look in /srv/locked; and 3 more like it\n" } : result))) as typeof run });
+  const closed = await f.close();
+  expect(closed.cloneError).toBeNull();
+  expect(closed.notes).toContain("worker-worktree.sh: borrowers: did not look in /srv/locked; and 3 more like it");
+  expect(closed.notes.filter(note => note.startsWith("worker-worktree.sh:"))).toHaveLength(1);
+});
+
 it("checks scratch before it removes the clone that scratch borrows from", async () => {
   const f = await fixture();
   const path = ownedScratch(f.row)!;
