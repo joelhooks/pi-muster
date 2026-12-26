@@ -66,7 +66,7 @@ export const pushRemoteBinding = (project: Project, row: AgentRow) => Effect.gen
   const env = yield* MusterEnv;
   const script = `${sidecarRootsScript}
 import fs from 'node:fs';
-const row=JSON.parse(fs.readFileSync(0,'utf8'));
+const row=JSON.parse(fs.readFileSync(0).toString('utf8'));
 const root=join(sidecarRoots(row.cwd)[0],'bindings'); fs.mkdirSync(root,{recursive:true,mode:0o700});
 const path=join(root,row.name+'.json'),temp=path+'.'+process.pid+'.tmp';
 fs.writeFileSync(temp,JSON.stringify(row),{mode:0o600}); fs.renameSync(temp,path);
@@ -88,7 +88,7 @@ export const syncRemoteBindings = (project: Project, rows: readonly AgentRow[]) 
   const script = `${sidecarRootsScript}
 import fs from 'node:fs';
 let written=0;
-for (const row of JSON.parse(fs.readFileSync(0,'utf8'))) {
+for (const row of JSON.parse(fs.readFileSync(0).toString('utf8'))) {
   const root=join(sidecarRoots(row.cwd)[0],'bindings'); const path=join(root,row.name+'.json'); const next=JSON.stringify(row);
   try { if (fs.readFileSync(path,'utf8')===next) continue; } catch {}
   fs.mkdirSync(root,{recursive:true,mode:0o700}); const temp=path+'.'+process.pid+'.tmp';
@@ -472,7 +472,7 @@ export const syncRemoteBrief = (name: string, machine: MachineConfig, brief: str
     });
   }, catch: error => new InputError({ message: `machine ${name}: brief sync: ${String(error)}` }) });
   const script = `const fs=require('node:fs'),p=require('node:path'),crypto=require('node:crypto');
-const dir=process.argv[1], files=JSON.parse(fs.readFileSync(0,'utf8')); fs.mkdirSync(dir,{recursive:true,mode:0o700});
+const dir=process.argv[1], files=JSON.parse(fs.readFileSync(0).toString('utf8')); fs.mkdirSync(dir,{recursive:true,mode:0o700});
 if(fs.lstatSync(dir).isSymbolicLink())throw Error('private transfer directory is a symlink');
 const manifest=p.join(dir,'transfers.json');
 if(fs.existsSync(manifest) && !fs.lstatSync(manifest).isFile())throw Error('private transfer manifest is not a regular file');

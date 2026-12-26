@@ -84,7 +84,7 @@ if(mode==='rescue') {
   }
   receipt={dir,files,bytes:files.reduce((sum,file)=>sum+file.bytes,0)};
 } else {
-  receipt=JSON.parse(fs.readFileSync(0,'utf8'));
+  receipt=JSON.parse(fs.readFileSync(0).toString('utf8'));
   if(JSON.stringify(files)!==JSON.stringify(receipt.files))throw new Error('transcripts changed during preservation');
   for(const file of files) {
     const dest=p.join(receipt.dir,file.path);

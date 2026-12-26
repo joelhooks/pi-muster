@@ -10,7 +10,7 @@ export const WORKER_SCOPE_SCRIPT = `
 import fs from 'node:fs';
 import {join,basename} from 'node:path';
 import {execFileSync} from 'node:child_process';
-const request=JSON.parse(fs.readFileSync(0,'utf8'));
+const request=JSON.parse(fs.readFileSync(0).toString('utf8'));
 const {row,project}=request;
 const {action}=request;
 const run=(cmd,args)=>execFileSync(cmd,args,{encoding:'utf8',timeout:5000,stdio:['ignore','pipe','pipe']}).trim();

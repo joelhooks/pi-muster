@@ -731,7 +731,7 @@ const cloneRetirementNotes = (row: AgentRow) => Effect.gen(function* () {
         catch: error => new InputError({ message: `cannot resolve clone root ${row.cwd}: ${String(error)}` }),
       })
     : yield* decodeJsonWith(Schema.decodeUnknownSync(Schema.Struct({ root: Schema.String, paths: Schema.Array(Schema.NullOr(Schema.String)) })),
-        yield* must("node", ["-e", "const {realpathSync}=require('node:fs'); const root=realpathSync(process.argv[1]); const paths=JSON.parse(require('node:fs').readFileSync(0,'utf8')).map(path=>{try{return path?realpathSync(path):null}catch{return null}}); process.stdout.write(JSON.stringify({root,paths}));", row.cwd], { cwd: "/", timeoutMs: 10_000, input: JSON.stringify(panes.map(pane => pane.cwd ?? null)) }));
+        yield* must("node", ["-e", "const {realpathSync}=require('node:fs'); const root=realpathSync(process.argv[1]); const paths=JSON.parse(require('node:fs').readFileSync(0).toString('utf8')).map(path=>{try{return path?realpathSync(path):null}catch{return null}}); process.stdout.write(JSON.stringify({root,paths}));", row.cwd], { cwd: "/", timeoutMs: 10_000, input: JSON.stringify(panes.map(pane => pane.cwd ?? null)) }));
   if (resolved.paths.length !== panes.length) return yield* input("pane resolution count differs from pane list");
   const within = (cwd: string, root: string) => cwd === root || cwd.startsWith(`${root.replace(/\/$/, "")}/`);
   const notes: string[] = [];
@@ -786,7 +786,7 @@ const cloneReapAssessment = (project: Project, row: AgentRow, source: string, re
   if (row.machine !== "local") {
     const paths = dirty.filter(path => /^\.pi\/muster\/(?:packets\/[a-f0-9]{40,64}\/(?:packet\.json|report\.svx)|notes\/[a-f0-9]{64}\.json)$/.test(path));
     const contents = paths.length ? yield* decodeJsonWith(Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ path: Schema.String, text: Schema.String }))),
-      yield* must("node", ["-e", `const fs=require('node:fs'),p=require('node:path');const root=process.argv[1];process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(0,'utf8')).flatMap(path=>{try{const file=p.join(root,path);return fs.lstatSync(file).isFile()?[{path,text:fs.readFileSync(file,'utf8')}]:[]}catch{return []}})));`, row.cwd], { cwd: source, timeoutMs: 10_000, input: JSON.stringify(paths) })) : [];
+      yield* must("node", ["-e", `const fs=require('node:fs'),p=require('node:path');const root=process.argv[1];process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(0).toString('utf8')).flatMap(path=>{try{const file=p.join(root,path);return fs.lstatSync(file).isFile()?[{path,text:fs.readFileSync(file,'utf8')}]:[]}catch{return []}})));`, row.cwd], { cwd: source, timeoutMs: 10_000, input: JSON.stringify(paths) })) : [];
     for (const file of contents) {
       try {
         if (file.path.startsWith(".pi/muster/notes/")) {
@@ -822,7 +822,7 @@ const cloneReapAssessment = (project: Project, row: AgentRow, source: string, re
   // directories, symlinks and read failures do not establish byte equality.
   const identical = comparable.length ? yield* decodeJsonWith(Schema.decodeUnknownSync(Schema.Array(Schema.String)),
     yield* must("node", ["-e", `const fs=require('node:fs'), {join}=require('node:path');
-const [clone,source]=process.argv.slice(1), {paths,hashes:templates}=JSON.parse(fs.readFileSync(0,'utf8')), crypto=require('node:crypto');
+const [clone,source]=process.argv.slice(1), {paths,hashes:templates}=JSON.parse(fs.readFileSync(0).toString('utf8')), crypto=require('node:crypto');
 const same=paths.filter(path=>{try{
   const a=join(clone,path), b=join(source,path);
   if(!fs.lstatSync(a).isFile())return false;
@@ -1916,7 +1916,7 @@ const verifyRemotePacket = (project: Project, lane: Lane | undefined, row: Agent
   const paths = parsePorcelainZ(dirty.stdout).filter(path => !isGenerated(path, generated));
   // Compare hashes, not file contents; private files never cross the transport. Paths go on stdin: a clone holding an
   // untracked store or cache tree has more paths than ssh argv can carry (cliproxy, 2026-12-11: E2BIG at 790 KB).
-  const hashes = paths.length ? yield* remoteNode(row.machine, machine, `import {readFileSync} from 'node:fs';import {createHash} from 'node:crypto';const paths=JSON.parse(readFileSync(0,'utf8'));console.log(JSON.stringify(paths.map(p=>{try{return createHash('sha256').update(readFileSync(process.argv[1]+'/'+p)).digest('hex')}catch{return null}})));`, [row.cwd], 120_000, false, JSON.stringify(paths)) : "[]";
+  const hashes = paths.length ? yield* remoteNode(row.machine, machine, `import {readFileSync} from 'node:fs';import {createHash} from 'node:crypto';const paths=JSON.parse(readFileSync(0).toString('utf8'));console.log(JSON.stringify(paths.map(p=>{try{return createHash('sha256').update(readFileSync(process.argv[1]+'/'+p)).digest('hex')}catch{return null}})));`, [row.cwd], 120_000, false, JSON.stringify(paths)) : "[]";
   const remoteHashes = yield* decodeJsonWith(Schema.decodeUnknownSync(Schema.Array(Schema.NullOr(Schema.String))), hashes);
   const differing = paths.filter((path, i) => {
     const local = join(sourceOf(project, lane, row), path);

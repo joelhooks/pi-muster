@@ -37,7 +37,7 @@ const HEADER_BYTES = 65_536;
 const STALE_PROOF_MS = 3_600_000;
 const deadline = Date.now() + PROOF_MS;
 
-const request = JSON.parse(readFileSync(0, "utf8")) as Request;
+const request = JSON.parse(readFileSync(0).toString("utf8")) as Request;
 const inside = (path: string, dir: string) => path === dir || path.startsWith(dir + sep);
 const lstat = (path: string): Stats | undefined => lstatSync(path, { throwIfNoEntry: false });
 const real = (path: string) => { try { return realpathSync(path); } catch { return undefined; } };
