@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { Effect } from "effect";
-import { HerdrApiError } from "@joelhooks/pi-bellwether/herdr-client";
+import { HerdrApiError, HerdrTransportError } from "@joelhooks/pi-bellwether/herdr-client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentClose, agentLaunchForeground as agentLaunch, laneOpen, projectOpen, packetReport, packetVerify } from "./ops.ts";
 import { load, mutate } from "./store.ts";
@@ -80,11 +80,42 @@ describe("close live clone guard", () => {
     expect(result.notes.join("\n")).toContain(`clone kept: ${live.pane_id}`);
   });
 
-  it("keeps the clone and closes a stale-bound row when pane listing fails", async () => {
+  it("closes nothing when Herdr can't say whether the pane is open, and closes once it answers", async () => {
+    const { h, dir, row } = await setup();
+    const client = h.herdr.client(); const request = client.request;
+    let broken = Infinity, asked = 0;
+    vi.spyOn(h.herdr, "client").mockReturnValue({ ...client, request: req => req.method === "pane.get" && asked++ < broken
+      ? Effect.fail(new HerdrTransportError({ operation: "pane.get", message: "write EPIPE" }))
+      : request(req) });
+    await expect(runWith(h, agentClose(dir, { name: row.name }))).rejects.toThrow(/could not say whether pane .* is still open \(.*write EPIPE.*Nothing was closed/);
+    expect((await runWith(h, load(dir))).agents[0]).toMatchObject({ state: row.state, pane: { paneId: row.pane!.paneId } });
+    expect(h.herdr.panes.has(row.pane!.paneId)).toBe(true);
+    expect(existsSync(row.cwd)).toBe(true);
+    // One dropped request is only a hiccup.
+    asked = 0; broken = 1;
+    const closed = await runWith(h, agentClose(dir, { name: row.name }));
+    expect(closed.row.state).toBe("closed");
+    expect(closed.notes.join("\n")).not.toContain("already gone");
+    expect(h.herdr.panes.has(row.pane!.paneId)).toBe(false);
+  });
+
+  it("closes nothing when the pane id is gone and the listing that would find a moved pane fails", async () => {
     const { h, dir, row } = await setup();
     h.herdr.panes.delete(row.pane!.paneId);
     const client = h.herdr.client(); const request = client.request;
     vi.spyOn(h.herdr, "client").mockReturnValue({ ...client, request: req => req.method === "pane.list"
+      ? Effect.fail(new HerdrTransportError({ operation: "pane.list", message: "write EPIPE" }))
+      : request(req) });
+    await expect(runWith(h, agentClose(dir, { name: row.name }))).rejects.toThrow(/Nothing was closed/);
+    expect((await runWith(h, load(dir))).agents[0]?.state).toBe(row.state);
+  });
+
+  it("keeps the clone of a closed row when the pane listing fails after the pane was found gone", async () => {
+    const { h, dir, row } = await setup();
+    h.herdr.panes.delete(row.pane!.paneId);
+    const client = h.herdr.client(); const request = client.request;
+    let listed = 0;
+    vi.spyOn(h.herdr, "client").mockReturnValue({ ...client, request: req => req.method === "pane.list" && listed++ > 0
       ? Effect.fail(new HerdrApiError({ operation: "pane.list", code: "unavailable", message: "listing unavailable" }))
       : request(req) });
     const result = await runWith(h, agentClose(dir, { name: row.name }));

@@ -1229,10 +1229,7 @@ const remoteClose = (dir: string, project: Project, row: AgentRow, params: Agent
       yield* stepAgent(row.name, row.state, { type: "CLOSE" });
       const holder = project.agents.find(other => other.machine === row.machine && other.name !== row.name && other.state !== "closed" && row.pane && sharesPane(row.pane, other.pane));
       if (row.pane && !holder) {
-        const pane = yield* locatePane(row.pane).pipe(Effect.catch(error => {
-          notes.push(`pane lookup failed: ${error.message}`);
-          return Effect.succeed(null);
-        }));
+        const pane = yield* locatePaneToClose(row.name, row.pane);
         if (pane) {
           const tail = yield* paneRead(pane.pane_id, CLOSE_READ_LINES);
           const saved = join(closedDir(dir), `${row.name}-${env.now().getTime()}.txt`);
@@ -2885,6 +2882,16 @@ const locatePane = (binding: PaneBinding) =>
     const all = yield* paneList();
     return all.find((pane) => pane.terminal_id === binding.terminalId) ?? null;
   });
+
+/** Whiskers, 2026-12-27: one EPIPE from Herdr read as "already gone", so the row closed over a Pi that was still running. */
+const locatePaneToClose = (name: string, binding: PaneBinding) => Effect.gen(function* () {
+  for (let tries = 1; ; tries++) {
+    const looked = yield* locatePane(binding).pipe(Effect.result);
+    if (looked._tag === "Success") return looked.success;
+    if (tries === 3) return yield* input(`agent_close refused: Herdr could not say whether pane ${binding.paneId} is still open (${looked.failure.message}), so ${name} may still be running. Nothing was closed. Call agent_close again once Herdr answers`);
+    yield* Effect.sleep("300 millis");
+  }
+});
 
 export const laneClose = (dir: string, slug: string, params: { discard?: boolean } = {}) =>
   Effect.gen(function* () {
@@ -5782,10 +5789,7 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
       if (row.pane) {
         const binding = row.pane;
         const holder = project.agents.find((other) => other.machine === row.machine && other.name !== row.name && other.state !== "closed" && sharesPane(binding, other.pane));
-        const located = holder ? null : yield* locatePane(row.pane).pipe(Effect.catch(error => {
-          notes.push(`pane lookup failed: ${error.message}`);
-          return Effect.succeed(null);
-        }));
+        const located = holder ? null : yield* locatePaneToClose(row.name, row.pane);
         if (holder) {
           notes.push(`pane ${row.pane.paneId} kept: ${holder.name} is bound to it`);
         } else if (located) {
