@@ -102,9 +102,26 @@ describe("held folders nobody may look at", () => {
     s.removed();
   });
 
+  it("reads an entry written as an object, and keeps what a held folder borrows git data from", () => {
+    const s = setup();
+    const elsewhere = join(s.home, "evidence");
+    shut(join(s.path, "work/omit"));
+    hold(s.home, { neverLook: [{ path: join(s.path, "work/omit"), borrowsFrom: [], said: "why" }] });
+    s.kept(/^work\/omit is held/);
+
+    const lender = setup();
+    for (const from of [lender.path, join(lender.path, "repo"), dirname(lender.path)]) {
+      hold(lender.home, { neverLook: [{ path: elsewhere, borrowsFrom: [join(lender.home, "unrelated"), from] }] });
+      lender.kept(/^a held folder needs the git data in/);
+    }
+    hold(lender.home, { neverLook: [{ path: elsewhere, borrowsFrom: [join(lender.home, "unrelated"), `${lender.path}-other`] }] });
+    lender.removed();
+  });
+
   it("keeps everything when the list cannot be read, and removes as before without one", () => {
     const s = setup();
-    for (const broken of ["{", { neverLook: "private-lists" }, { neverLook: [""] }, { neverLook: ["some/relative"] }, { neverLook: [7] }]) {
+    for (const broken of ["{", { neverLook: "private-lists" }, { neverLook: [""] }, { neverLook: ["some/relative"] }, { neverLook: [7] },
+      { neverLook: [null] }, { neverLook: [{ said: "x" }] }, { neverLook: [{ path: "/x", also: "/y" }] }, { neverLook: [{ path: "/x", borrowsFrom: "/y" }] }, { neverLook: [{ path: "/x", borrowsFrom: ["y"] }] }]) {
       hold(s.home, broken);
       s.kept(/held folder/);
     }

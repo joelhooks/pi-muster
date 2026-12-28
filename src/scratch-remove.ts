@@ -46,8 +46,9 @@ const short = (paths: readonly string[]) => paths.slice(0, REASONS_SHOWN).join("
 // ---- what nobody may look at ----
 
 /** Held evidence and private lists, by name or absolute path. They are not opened, listed or deleted, and nothing above them
- * goes whole. The janitor's config owns the list, so there is only one (fleet desk, 2026-12-27). */
-let holds: { names: ReadonlySet<string>; paths: readonly string[] } | undefined;
+ * goes whole. The janitor's config owns the list, so there is only one (fleet desk, 2026-12-27). An entry is that text, or
+ * an object: `path`, `borrowsFrom` (folders a held git copy needs objects from, so they stay too) and `said`. */
+let holds: { names: ReadonlySet<string>; paths: readonly string[]; lenders: readonly string[] } | undefined;
 function heldList() {
   if (holds) return holds;
   const home = dirname(dirname(request.root));
@@ -56,17 +57,30 @@ function heldList() {
   try { entries = (JSON.parse(readFileSync(file, "utf8")) as { neverLook?: unknown } | null)?.neverLook ?? []; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Keep(`cannot read the list of held folders in ${file}`); }
   const paths: string[] = [];
+  const lenders: string[] = [];
   const names = new Set<string>();
+  const unreadable = () => new Keep(`${file} has a held folder this check cannot read`);
+  const textOf = (value: unknown) => typeof value === "string" ? value.replace(/^~(?=\/)/, home).replace(/\/+$/, "") : "";
   for (const entry of Array.isArray(entries) ? entries as unknown[] : [undefined]) {
-    const text = typeof entry === "string" ? entry.replace(/^~(?=\/)/, home).replace(/\/+$/, "") : "";
+    const record = typeof entry === "object" && entry !== null ? entry as Record<string, unknown> : { path: entry };
+    // A key added later may widen what is held, so an unknown one keeps everything.
+    if (Object.keys(record).some((key) => !["path", "borrowsFrom", "said"].includes(key))) throw unreadable();
+    const text = textOf(record.path);
     if (text !== "" && !text.includes(sep)) names.add(text);
     else if (isAbsolute(text)) paths.push(normalize(text));
-    else throw new Keep(`${file} has a held folder this check cannot read`);
+    else throw unreadable();
+    const from = record.borrowsFrom ?? [];
+    if (!Array.isArray(from)) throw unreadable();
+    for (const lender of (from as unknown[]).map(textOf)) {
+      if (!isAbsolute(lender)) throw unreadable();
+      lenders.push(normalize(lender));
+    }
   }
-  return holds = { names, paths };
+  return holds = { names, paths, lenders };
 }
 /** `root` may be reached through a link, and the list may name either way in. */
-const heldPaths = () => heldList().paths.flatMap((path) => inside(path, request.root) ? [path, join(real(request.root) ?? request.root, relative(request.root, path))] : [path]);
+const bothWays = (paths: readonly string[]) => paths.flatMap((path) => inside(path, request.root) ? [path, join(real(request.root) ?? request.root, relative(request.root, path))] : [path]);
+const heldPaths = () => bothWays(heldList().paths);
 const isHeld = (path: string) => heldList().names.has(basename(path)) || heldPaths().some((held) => inside(path, held));
 
 // ---- git ----
@@ -496,6 +510,8 @@ function decide(): Verdict {
   // Before anything reads the folder.
   const held = heldPaths().find((other) => inside(other, path) || inside(path, other)) ?? [slug, leaf].find((part) => heldList().names.has(part));
   if (held !== undefined) throw new Keep(`${inside(held, path) ? relative(path, held) || "it" : held} is held: nobody may look in it or delete it`);
+  const lender = bothWays(heldList().lenders).find((other) => inside(other, path) || inside(path, other));
+  if (lender !== undefined) throw new Keep(`a held folder needs the git data in ${inside(lender, path) ? relative(path, lender) || "it" : lender}`);
   const target = action === "remove" ? removingPath(path) : path;
   for (const dir of [root, project, target]) {
     const stat = lstat(dir);
