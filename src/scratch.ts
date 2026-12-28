@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { join } from "node:path";
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { AgentRow, ScratchVerdict } from "./domain.ts";
@@ -19,7 +20,50 @@ export const SCRATCH_REMOVE_FILE = fileURLToPath(new URL("./scratch-remove.ts", 
 export const scratchRoot = (home: string) => join(home, ".cache/muster-scratch");
 
 /** The random tail means a new row never claims a folder an earlier row of the same name left behind. */
-export const newScratchPath = (home: string, slug: string, name: string) => join(scratchRoot(home), slug, `${name}-${randomBytes(4).toString("hex")}`);
+export const newScratchPath = (home: string, slug: string, name: string, root = scratchRoot(home)) => join(root, slug, `${name}-${randomBytes(4).toString("hex")}`);
+
+/** This host's own place for new folders: `{ "root": "/abs/path" }` in ~/.config/muster/scratch.json. Installs share files only with a
+ * pnpm store on the same disk, and scratch on another one held 790 GB of full copies (2026-12-27). A file of its own: older code
+ * refuses a local.json with a key it does not know. Null without the file. */
+export const configuredScratchRoot = (home: string): string | null => {
+  const file = join(home, ".config/muster/scratch.json");
+  if (!existsSync(file)) return null;
+  const root = (JSON.parse(readFileSync(file, "utf8")) as { root?: unknown } | null)?.root;
+  if (typeof root !== "string" || !isAbsolute(root) || normalize(root) !== root || root.endsWith("/")) throw new Error(`${file} needs "root", an absolute path`);
+  return root;
+};
+
+/** Every place outside home that ever held a row's folder here, one a line. The setting may be changed, broken or removed while
+ * folders are still there, and they must still be removed, and searched for checkouts that borrow git objects (fleet desk, 2026-12-27). */
+const usedRootsFile = (home: string) => join(home, ".local/state/muster/scratch-roots");
+const usedRoots = (home: string) => {
+  const file = usedRootsFile(home);
+  const lines = existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+  if (lines.some((line) => !isAbsolute(line))) throw new Error(`${file} has a line that is not an absolute path`);
+  return lines;
+};
+
+/** All places with rows' folders on this host. Throws when the list cannot be read: then nothing may be removed. */
+export const scratchRoots = (home: string): string[] => [...new Set([scratchRoot(home), ...usedRoots(home)])];
+
+/** A new row's folder: in this host's own place, or in the home folder with a note when that cannot be used. */
+export const placeScratch = (home: string, slug: string, name: string): { path: string; note?: string } => {
+  try {
+    const root = configuredScratchRoot(home);
+    if (root === null) return { path: newScratchPath(home, slug, name) };
+    mkdirSync(join(root, slug), { recursive: true, mode: 0o700 });
+    accessSync(join(root, slug), constants.W_OK | constants.X_OK);
+    // Before the first folder: a place nobody knows about is never cleaned up.
+    if (!scratchRoots(home).includes(root)) {
+      mkdirSync(dirname(usedRootsFile(home)), { recursive: true });
+      // The leading newline ends a line that a killed write left open.
+      appendFileSync(usedRootsFile(home), `\n${root}\n`);
+    }
+    return { path: newScratchPath(home, slug, name, root) };
+  } catch (error) {
+    return { path: newScratchPath(home, slug, name), note: `scratch goes in ${scratchRoot(home)}: ${error instanceof Error ? error.message : String(error)}` };
+  }
+};
 
 /** Where a proven folder waits for deletion. Whatever is there was proved before the rename, so a retry just deletes it. */
 export const removingPath = (path: string) => `${path}.removing`;

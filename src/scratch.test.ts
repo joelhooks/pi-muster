@@ -277,6 +277,75 @@ it("keeps the folder when a packet names it while the proof runs", async () => {
   expect(existsSync(path)).toBe(true);
 });
 
+it("puts new folders in this host's own place, removes them there, and leaves a row's earlier folder where it is", async () => {
+  const { h, dir, launch, close } = await setup();
+  const before = ownedScratch((await launch("before")).row)!;
+  const root = join(h.root, "disk/scratch/muster");
+  const config = join(h.root, "home/.config/muster/scratch.json");
+  mkdirSync(dirname(config), { recursive: true });
+  writeFileSync(config, JSON.stringify({ root }));
+
+  const launched = await launch();
+  const path = ownedScratch(launched.row)!;
+  expect(dirname(path)).toBe(join(root, "local"));
+  expect(path).toMatch(/\/worker-[0-9a-f]{8}$/);
+  expect(launched.row.restore?.env.MUSTER_SCRATCH).toBe(path);
+  expect(existsSync(path)).toBe(true);
+  sh(dir, "clone", "-q", dir, join(path, "repo"));
+  expect((await close()).notes.join("\n")).toContain(`owned scratch removed: ${path}`);
+  expect(existsSync(path)).toBe(false);
+
+  expect((await close("before")).notes.join("\n")).toContain(`owned scratch removed: ${before}`);
+  expect(ownedScratch((await runWith(h, agentLaunch(dir, { action: "restore", name: "before" }))).row)).toBe(before);
+
+}, 30_000);
+
+it.each([["broken", (config: string) => writeFileSync(config, "{")], ["gone", (config: string) => rmSync(config)]])("still searches and clears the host's own place once its setting is %s", async (_, lose) => {
+  const { h, dir, launch, close } = await setup();
+  const lender = ownedScratch((await launch("lender")).row)!;
+  const root = join(h.root, "disk/scratch/muster");
+  const config = join(h.root, "home/.config/muster/scratch.json");
+  mkdirSync(dirname(config), { recursive: true });
+  writeFileSync(config, JSON.stringify({ root }));
+  const away = ownedScratch((await launch("away")).row)!;
+  expect(dirname(dirname(away))).toBe(root);
+  await launch("second");
+  expect(readFileSync(join(h.root, "home/.local/state/muster/scratch-roots"), "utf8").split("\n").filter(Boolean)).toEqual([root]);
+  sh(dir, "clone", "-q", dir, join(lender, "repo"));
+  sh(dir, "clone", "-q", "--shared", join(lender, "repo"), join(away, "review"));
+  lose(config);
+
+  expect((await close("lender")).notes.join("\n")).toContain("borrows git objects from it");
+  expect(existsSync(lender)).toBe(true);
+  expect((await close("away")).notes.join("\n")).toContain(`owned scratch removed: ${away}`);
+  expect((await close("lender")).notes.join("\n")).toContain(`owned scratch removed: ${lender}`);
+}, 30_000);
+
+it("removes nothing while the list of places cannot be read", async () => {
+  const { h, launch, close, row } = await setup();
+  const path = ownedScratch((await launch()).row)!;
+  const list = join(h.root, "home/.local/state/muster/scratch-roots");
+  mkdirSync(dirname(list), { recursive: true });
+  writeFileSync(list, "/data/scra\nrelative\n");
+  expect((await close()).notes.join("\n")).toContain("the places with scratch folders are unknown");
+  expect(existsSync(path)).toBe(true);
+  expect(ownedScratch(await row())).toBe(path);
+  rmSync(list);
+  expect((await close()).notes.join("\n")).toContain(`owned scratch removed: ${path}`);
+}, 30_000);
+
+it.each([["cannot be made", (h: { root: string }) => { writeFileSync(join(h.root, "file"), ""); return JSON.stringify({ root: join(h.root, "file/muster") }); }],
+  ["is not absolute", () => JSON.stringify({ root: "scratch" })], ["cannot be read", () => "{"]] as const)("launches with a folder in home and a note when the host's own place %s", async (_, text) => {
+  const { h, launch } = await setup();
+  const config = join(h.root, "home/.config/muster/scratch.json");
+  mkdirSync(dirname(config), { recursive: true });
+  writeFileSync(config, text(h));
+  const launched = await launch();
+  expect(dirname(ownedScratch(launched.row)!)).toBe(join(h.root, "home/.cache/muster-scratch/local"));
+  expect(existsSync(ownedScratch(launched.row)!)).toBe(true);
+  expect(launched.notes.join("\n")).toContain("scratch goes in");
+});
+
 it("reads the recorded path from events only", () => {
   const at = "2026-12-21T00:00:00.000Z";
   const path = newScratchPath("/home/x", "p", "w");

@@ -111,7 +111,7 @@ import { traceProjectTasks, type TaskTrace } from "./task-status.ts";
 import type { LiveCounts } from "./tokens.ts";
 import type { DeployLevel, ScopeLease } from "./domain.ts";
 import { TEMP_ROOTS, decodeScratchVerdict } from "./domain.ts";
-import { SCRATCH_OWNED, SCRATCH_REMOVED, SCRATCH_REMOVE_FILE, SCRATCH_ROW_CHANGED, newScratchPath, ownedScratch, recordedScratch, removingPath, scratchLaunchNote, scratchOutcome, scratchRoot } from "./scratch.ts";
+import { SCRATCH_OWNED, SCRATCH_REMOVED, SCRATCH_REMOVE_FILE, SCRATCH_ROW_CHANGED, ownedScratch, placeScratch, recordedScratch, removingPath, scratchLaunchNote, scratchOutcome, scratchRoot, scratchRoots } from "./scratch.ts";
 import { PR_DISPOSITION_EVENT, closeSupersededPull, dispositionDetail, githubRepo, prCloseoutPlan, type CloseoutPlan, type PrCloseoutInput } from "./pr-disposition.ts";
 import { acquireWorkScope, mirrorPrDisposition, releaseWorkScope, workHostConfig } from "./work-host.ts";
 
@@ -1107,8 +1107,12 @@ const settleScratch = (dir: string, name: string, { takeover = false, dryRun = f
   if (minAgeMs > 0 && !(env.now().getTime() - Date.parse(row.updatedAt) >= minAgeMs)) return null;
   const copied: string[] = [];
   const kept = (why: string) => ({ result: "kept" as const, why });
-  const request = { path, root: scratchRoot(env.home), slug: project.slug, name: row.name, source: sourceOf(project, project.lanes.find(lane => lane.slug === row.lane), row),
-    temporary: [...TEMP_ROOTS, "/var/tmp", "/dev/shm", tmpdir(), join(env.home, ".cache"), ...(row.clone ? [row.cwd] : [])],
+  // Unreadable: the empty list matches no place, so the check refuses the path and says why below.
+  const known = yield* Effect.result(Effect.try({ try: () => scratchRoots(env.home), catch: error => error instanceof Error ? error.message : String(error) }));
+  const roots = known._tag === "Success" ? known.success : [];
+  const root = roots.find(at => dirname(dirname(path)) === at) ?? scratchRoot(env.home);
+  const request = { path, root, home: env.home, slug: project.slug, name: row.name, source: sourceOf(project, project.lanes.find(lane => lane.slug === row.lane), row),
+    temporary: [...TEMP_ROOTS, "/var/tmp", "/dev/shm", tmpdir(), join(env.home, ".cache"), ...roots.filter(at => at !== scratchRoot(env.home)).map(at => dirname(at)), ...(row.clone ? [row.cwd] : [])],
     clones: project.agents.filter(other => other.name !== name && other.machine === "local" && other.clone).map(other => other.cwd) };
   const script = (action: "prove" | "remove") => Effect.gen(function* () {
     const run = yield* proc.run(process.execPath, ["--import", import.meta.resolve("tsx"), SCRATCH_REMOVE_FILE], { cwd: "/", timeoutMs: SCRATCH_REMOVE_TIMEOUT_MS, input: JSON.stringify({ action, ...request }) });
@@ -1124,6 +1128,7 @@ const settleScratch = (dir: string, name: string, { takeover = false, dryRun = f
     return yield* Effect.try({ try: () => act(current), catch: error => input(error instanceof Error ? error.message : String(error)) });
   }));
   const verdict = yield* Effect.gen(function* () {
+    if (known._tag === "Failure") return kept(`the places with scratch folders are unknown: ${known.failure}`);
     // Close leaves a Pi running in a pane Muster did not open; it may still use the folder.
     const holder = restoreSessionHolder(row, yield* paneList());
     if (holder) return kept(`its Pi still runs in pane ${holder.pane_id}`);
@@ -5101,7 +5106,9 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     // A wake adds nothing: its rollback proves the row by its last event.
     if (!wake && !ownedScratch(row)) {
       // Relaunch and restore keep the folder this row already had.
-      const path = (existing && recordedScratch(existing)) ?? newScratchPath(env.home, project.slug, row.name);
+      const recorded = existing && recordedScratch(existing);
+      const { path, note } = recorded ? { path: recorded, note: undefined } : placeScratch(env.home, project.slug, row.name);
+      if (note) skillNotes.push(note);
       row = { ...row, events: [...(row.events ?? []), { type: SCRATCH_OWNED, at: iso(env), detail: path }] };
     }
     const scratch = ownedScratch(row);

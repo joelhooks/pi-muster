@@ -52,6 +52,12 @@ function setup() {
   return { home, root, path, source, request, clone, commit, ask, run, kept, removed };
 }
 
+/** What a launch leaves behind for each place outside home. */
+function remember(home: string, ...roots: string[]) {
+  mkdirSync(join(home, ".local/state/muster"), { recursive: true });
+  writeFileSync(join(home, ".local/state/muster/scratch-roots"), roots.map((root) => `\n${root}\n`).join(""));
+}
+
 /** The janitor's own list, which this check shares. */
 function hold(home: string, config: unknown) {
   mkdirSync(join(home, ".config/fleet-janitor"), { recursive: true });
@@ -510,6 +516,49 @@ describe("a closed row's scratch folder", () => {
       rmSync(borrower, { recursive: true });
       s.removed();
     });
+
+  it("works in a root away from home: finds the held list in home, and borrowers in both roots", () => {
+    const s = setup();
+    const root = join(s.home, "disk/scratch/muster");
+    const path = join(root, "proj/worker-1a2b3c4d");
+    const away = { path, root, home: s.home };
+    remember(s.home, root);
+    mkdirSync(path, { recursive: true });
+    const repo = join(path, "repo");
+    sh(s.home, "clone", "-q", s.source, repo);
+    const borrower = join(s.root, "other/judge-00000000/review");
+    mkdirSync(dirname(borrower), { recursive: true });
+    sh(s.home, "clone", "-q", "--shared", repo, borrower);
+    expect(s.ask("prove", away)).toMatchObject({ result: "kept", why: expect.stringMatching(/borrows git objects from it/) });
+    // And the other way round: a folder in the home root that one in the other root borrows from.
+    const lender = s.clone("lender");
+    rmSync(borrower, { recursive: true });
+    const far = join(root, "proj/judge-00000000/review");
+    mkdirSync(dirname(far), { recursive: true });
+    sh(s.home, "clone", "-q", "--shared", lender, far);
+    s.kept(/borrows git objects from it/, { home: s.home });
+    // A desk on older code names neither its home nor another place.
+    s.kept(/borrows git objects from it/);
+
+    hold(s.home, { neverLook: ["repo"] });
+    expect(s.ask("prove", away)).toMatchObject({ result: "kept", why: expect.stringMatching(/^repo is held/) });
+    hold(s.home, {});
+    expect(s.ask("prove", away)).toMatchObject({ result: "proved" });
+    renameSync(path, removingPath(path));
+    expect(s.ask("remove", away)).toMatchObject({ result: "removed" });
+    expect(existsSync(root)).toBe(true);
+  });
+
+  it("keeps the folder when a remembered place is not there, or the list of places cannot be read, also for an older Pi", () => {
+    const s = setup();
+    remember(s.home, join(s.home, "disk/unmounted"));
+    s.kept(/disk\/unmounted is not there, and a checkout in it may borrow/);
+    remember(s.home, "relative");
+    s.kept(/^the places with scratch folders are unknown/);
+    mkdirSync(join(s.home, "disk/empty"), { recursive: true });
+    remember(s.home, join(s.home, "disk/empty"));
+    s.removed();
+  });
 
   it("answers a Pi on older code, which names no clones", () => {
     const s = setup();

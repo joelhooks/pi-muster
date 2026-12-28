@@ -8,7 +8,7 @@ import { chmodSync, closeSync, existsSync, lstatSync, mkdtempSync, openSync, rea
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { removingPath } from "./scratch.ts";
+import { removingPath, scratchRoot, scratchRoots } from "./scratch.ts";
 import { isScratchTranscript } from "./transcript-path.ts";
 
 interface Request {
@@ -20,6 +20,8 @@ interface Request {
   /** Other rows' clones, which may borrow git objects from a checkout in here. Missing when the caller is a Pi that
    * loaded older code: it runs this file from disk, so new fields must be optional. */
   readonly clones?: readonly string[];
+  /** Missing from an older Pi, whose rows all have their folder under the home folder. */
+  readonly home?: string;
 }
 type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result: "proved"; files: number; bytes: number } | { result: "removed"; files: number; bytes: number };
 
@@ -45,13 +47,26 @@ const short = (paths: readonly string[]) => paths.slice(0, REASONS_SHOWN).join("
 
 // ---- what nobody may look at ----
 
+const homeOf = () => request.home ?? dirname(dirname(request.root));
+
+/** The other places on this host with rows' folders, which may borrow git objects from this one. Read here, not taken from the request:
+ * a desk's Pi can run code from days ago, and it does not know them (fleet desk, 2026-12-27). */
+let others: readonly string[] | undefined;
+function otherRoots() {
+  if (others) return others;
+  let known: string[];
+  try { known = scratchRoots(homeOf()); }
+  catch (error) { throw new Keep(`the places with scratch folders are unknown: ${error instanceof Error ? error.message : String(error)}`); }
+  return others = known.filter((at) => at !== request.root);
+}
+
 /** Held evidence and private lists, by name or absolute path. They are not opened, listed or deleted, and nothing above them
  * goes whole. The janitor's config owns the list, so there is only one (fleet desk, 2026-12-27). An entry is that text, or
  * an object: `path`, `borrowsFrom` (folders a held git copy needs objects from, so they stay too) and `said`. */
 let holds: { names: ReadonlySet<string>; paths: readonly string[]; lenders: readonly string[] } | undefined;
 function heldList() {
   if (holds) return holds;
-  const home = dirname(dirname(request.root));
+  const home = homeOf();
   const file = join(home, ".config/fleet-janitor/config.json");
   let entries: unknown = [];
   try { entries = (JSON.parse(readFileSync(file, "utf8")) as { neverLook?: unknown } | null)?.neverLook ?? []; }
@@ -78,8 +93,11 @@ function heldList() {
   }
   return holds = { names, paths, lenders };
 }
-/** `root` may be reached through a link, and the list may name either way in. */
-const bothWays = (paths: readonly string[]) => paths.flatMap((path) => inside(path, request.root) ? [path, join(real(request.root) ?? request.root, relative(request.root, path))] : [path]);
+/** A root may be reached through a link, and the list may name either way in. */
+const bothWays = (paths: readonly string[]) => paths.flatMap((path) => {
+  const root = [request.root, ...otherRoots()].find((at) => inside(path, at));
+  return root === undefined ? [path] : [path, join(real(root) ?? root, relative(root, path))];
+});
 const heldPaths = () => bothWays(heldList().paths);
 const isHeld = (path: string) => heldList().names.has(basename(path)) || heldPaths().some((held) => inside(path, held));
 
@@ -485,7 +503,13 @@ function requireNotLent(top: string, root: string) {
     try { return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name !== "node_modules").map((entry) => join(dir, entry.name)).filter((path) => !isHeld(path)); }
     catch { return []; }
   };
-  let level = subfolders(root).filter((dir) => !basename(dir).startsWith(".")).flatMap(subfolders).filter((dir) => dir !== top);
+  const places = otherRoots().map((other) => {
+    const at = real(other);
+    // Home's place is made at the first launch without a setting. A remembered one was there, so its disk may be missing now.
+    if (at === undefined && other !== scratchRoot(homeOf())) throw new Keep(`${other} is not there, and a checkout in it may borrow git objects from this folder`);
+    return at;
+  }).filter((at) => at !== undefined);
+  let level = [root, ...places].flatMap(subfolders).filter((dir) => !basename(dir).startsWith(".")).flatMap(subfolders).filter((dir) => dir !== top);
   for (let depth = 0; depth <= BORROWER_DEPTH; depth++) {
     for (const dir of level) check(dir);
     level = depth === BORROWER_DEPTH ? [] : level.filter((dir) => !existsSync(join(dir, ".git")) && !looksLikeGitDir(dir)).flatMap(subfolders);

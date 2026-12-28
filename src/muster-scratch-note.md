@@ -8,7 +8,7 @@ git -C "$MUSTER_SCRATCH/dw" sparse-checkout set --no-cone '/*' '!/.brain/data/sh
 git -C "$MUSTER_SCRATCH/dw" checkout -q
 ```
 
-If your work needs that folder, run `git sparse-checkout disable` in that one copy. For pnpm installs keep the machine's shared store: don't set `--store-dir`, `PNPM_HOME` or a fake `HOME` for an install unless the test is about the store itself.
+If your work needs that folder, run `git sparse-checkout disable` in that one copy. For pnpm installs keep the machine's shared store: don't set `--store-dir`, `PNPM_HOME` or a fake `HOME` for an install unless the test is about the store itself. An install shares its files with that store only on the store's own disk; on another disk each one is a full copy, so there reuse one install instead of making one per checkout.
 
 **Reviewing or testing a worker's commits?** Copy the main checkout, then run `git fetch <worker clone> <branch>` inside that copy. Never clone a worker clone itself, even without `--shared`: the copy borrows its Git files, and all of your copies break mid-run when that worker's row closes.
 
