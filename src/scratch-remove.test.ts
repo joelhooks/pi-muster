@@ -3,7 +3,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, realpath
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { decodeScratchVerdict } from "./domain.ts";
 import { removingPath } from "./scratch.ts";
 import { makeRepo, sh } from "./test-support.ts";
@@ -51,6 +51,67 @@ function setup() {
   };
   return { home, root, path, source, request, clone, commit, ask, run, kept, removed };
 }
+
+/** The janitor's own list, which this check shares. */
+function hold(home: string, config: unknown) {
+  mkdirSync(join(home, ".config/fleet-janitor"), { recursive: true });
+  writeFileSync(join(home, ".config/fleet-janitor/config.json"), typeof config === "string" ? config : JSON.stringify(config));
+}
+
+describe("held folders nobody may look at", () => {
+  /** A folder nobody can list or enter: a check that looks inside fails on it, so its reason would name the wrong thing. */
+  const shutDirs: string[] = [];
+  const shut = (dir: string) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "list.jsonl"), '{"type":"session"}\n'); chmodSync(dir, 0o000); shutDirs.push(dir); };
+  afterEach(() => { for (const dir of shutDirs.splice(0)) for (const at of [dir, dir.replace("worker-1a2b3c4d", "worker-1a2b3c4d.removing")]) if (existsSync(at)) chmodSync(at, 0o700); });
+
+  it("keeps a row's folder that holds one by name, without looking inside", () => {
+    const s = setup();
+    hold(s.home, { neverLook: ["private-lists"] });
+    shut(join(s.path, "deep/private-lists"));
+    s.kept(/^deep\/private-lists is held/);
+  });
+
+  it("keeps a row's folder that holds one by path, also when the path starts with ~", () => {
+    for (const prefix of ["home", "~"]) {
+      const s = setup();
+      shut(join(s.path, "work/omit"));
+      hold(s.home, { neverLook: [`${prefix === "~" ? "~" : s.home}/.cache/muster-scratch/proj/worker-1a2b3c4d/work/omit/`] });
+      s.kept(/^work\/omit is held/);
+    }
+  });
+
+  it("does not finish a removal that would take one along", () => {
+    const s = setup();
+    shut(join(s.path, "private-lists"));
+    renameSync(s.path, removingPath(s.path));
+    hold(s.home, { neverLook: ["private-lists"] });
+    expect(s.ask("remove")).toMatchObject({ result: "kept", why: expect.stringMatching(/private-lists is held/) });
+    expect(existsSync(join(removingPath(s.path), "private-lists"))).toBe(true);
+  });
+
+  // Finding out who borrows from this folder means reading the other rows' folders, open ones included.
+  it.each([["name", () => "private-lists"], ["path", (dir: string) => dir]])("does not look into another row's, held by %s", (_, entry) => {
+    const s = setup();
+    const borrowed = s.clone();
+    const other = join(s.root, "proj/open-0000000a/private-lists");
+    mkdirSync(join(other, "copy/.git/objects/info"), { recursive: true });
+    writeFileSync(join(other, "copy/.git/objects/info/alternates"), `${join(borrowed, ".git/objects")}\n`);
+    // Read, this borrower would keep the folder. Held, it is never read.
+    expect(s.run()).toMatchObject({ result: "kept", why: expect.stringMatching(/borrows git objects/) });
+    hold(s.home, { neverLook: [entry(other)] });
+    s.removed();
+  });
+
+  it("keeps everything when the list cannot be read, and removes as before without one", () => {
+    const s = setup();
+    for (const broken of ["{", { neverLook: "private-lists" }, { neverLook: [""] }, { neverLook: ["some/relative"] }, { neverLook: [7] }]) {
+      hold(s.home, broken);
+      s.kept(/held folder/);
+    }
+    hold(s.home, { trashGraceDays: 3 });
+    s.removed();
+  });
+});
 
 describe("a closed row's scratch folder", () => {
   it("removes loose files and says how much it freed", () => {

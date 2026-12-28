@@ -43,6 +43,32 @@ const lstat = (path: string): Stats | undefined => lstatSync(path, { throwIfNoEn
 const real = (path: string) => { try { return realpathSync(path); } catch { return undefined; } };
 const short = (paths: readonly string[]) => paths.slice(0, REASONS_SHOWN).join(", ") + (paths.length > REASONS_SHOWN ? ` and ${paths.length - REASONS_SHOWN} more` : "");
 
+// ---- what nobody may look at ----
+
+/** Held evidence and private lists, by name or absolute path. They are not opened, listed or deleted, and nothing above them
+ * goes whole. The janitor's config owns the list, so there is only one (fleet desk, 2026-12-27). */
+let holds: { names: ReadonlySet<string>; paths: readonly string[] } | undefined;
+function heldList() {
+  if (holds) return holds;
+  const home = dirname(dirname(request.root));
+  const file = join(home, ".config/fleet-janitor/config.json");
+  let entries: unknown = [];
+  try { entries = (JSON.parse(readFileSync(file, "utf8")) as { neverLook?: unknown } | null)?.neverLook ?? []; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Keep(`cannot read the list of held folders in ${file}`); }
+  const paths: string[] = [];
+  const names = new Set<string>();
+  for (const entry of Array.isArray(entries) ? entries as unknown[] : [undefined]) {
+    const text = typeof entry === "string" ? entry.replace(/^~(?=\/)/, home).replace(/\/+$/, "") : "";
+    if (text !== "" && !text.includes(sep)) names.add(text);
+    else if (isAbsolute(text)) paths.push(normalize(text));
+    else throw new Keep(`${file} has a held folder this check cannot read`);
+  }
+  return holds = { names, paths };
+}
+/** `root` may be reached through a link, and the list may name either way in. */
+const heldPaths = () => heldList().paths.flatMap((path) => inside(path, request.root) ? [path, join(real(request.root) ?? request.root, relative(request.root, path))] : [path]);
+const isHeld = (path: string) => heldList().names.has(basename(path)) || heldPaths().some((held) => inside(path, held));
+
 // ---- git ----
 
 // An inherited GIT_DIR or index would answer for a different repo. GIT_CONFIG_* stays: credentials and URL rewrites live there.
@@ -120,6 +146,7 @@ interface Found {
   readonly sessions: string[];
   readonly lockedDirs: Buffer[];
   readonly mounted: string[];
+  readonly held: string[];
   readonly reasons: string[];
   files: number;
   bytes: number;
@@ -140,7 +167,7 @@ function hasSessionHeader(path: Buffer, name: string): boolean {
 const survivesAsText = (path: Buffer) => Buffer.from(path.toString()).equals(path);
 
 function walk(top: string): Found {
-  const found: Found = { gitDirs: [], checkouts: [], sessions: [], lockedDirs: [], mounted: [], reasons: [], files: 0, bytes: 0 };
+  const found: Found = { gitDirs: [], checkouts: [], sessions: [], lockedDirs: [], mounted: [], held: [], reasons: [], files: 0, bytes: 0 };
   const { dev, uid } = lstatSync(top);
   const links = new Map<number, number>();
   const stack = [Buffer.from(top)];
@@ -160,6 +187,7 @@ function walk(top: string): Found {
       const name = bytes.toString();
       const path = Buffer.concat([dir, Buffer.from(sep), bytes]);
       const label = relative(top, path.toString());
+      if (heldList().names.has(name)) { found.held.push(`${label} is held: nobody may look in it or delete it`); continue; }
       const stat = lstatSync(path);
       if (stat.uid !== uid) found.reasons.push(`${label} belongs to another user`);
       if (stat.isSymbolicLink()) {
@@ -342,7 +370,7 @@ function requireRepoElsewhere(gitDir: string, hasCheckout: boolean, top: string,
 
 function prove(top: string, root: string): Found {
   const found = walk(top);
-  const reasons = [...found.mounted, ...found.reasons];
+  const reasons = [...found.held, ...found.mounted, ...found.reasons];
   const attempt = <A>(dir: string, check: () => A): A | undefined => {
     try { return check(); } catch (error) {
       if (!(error instanceof Keep)) throw error;
@@ -438,9 +466,9 @@ function requireNotLent(top: string, root: string) {
   const check = (dir: string) => {
     if (borrows(join(dir, ".git")) || borrows(dir)) throw new Keep(`${dir} borrows git objects from it`);
   };
-  for (const clone of request.clones ?? []) check(clone);
+  for (const clone of request.clones ?? []) if (!isHeld(clone)) check(clone);
   const subfolders = (dir: string) => {
-    try { return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name !== "node_modules").map((entry) => join(dir, entry.name)); }
+    try { return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name !== "node_modules").map((entry) => join(dir, entry.name)).filter((path) => !isHeld(path)); }
     catch { return []; }
   };
   let level = subfolders(root).filter((dir) => !basename(dir).startsWith(".")).flatMap(subfolders).filter((dir) => dir !== top);
@@ -465,6 +493,9 @@ function decide(): Verdict {
   const project = join(root, slug);
   const leaf = basename(path);
   if (normalize(path) !== path || dirname(path) !== project || dirname(project) !== root || !leaf.startsWith(`${name}-`) || !/^[0-9a-f]{8}$/.test(leaf.slice(name.length + 1))) throw new Keep("not this row's scratch path");
+  // Before anything reads the folder.
+  const held = heldPaths().find((other) => inside(other, path) || inside(path, other)) ?? [slug, leaf].find((part) => heldList().names.has(part));
+  if (held !== undefined) throw new Keep(`${inside(held, path) ? relative(path, held) || "it" : held} is held: nobody may look in it or delete it`);
   const target = action === "remove" ? removingPath(path) : path;
   for (const dir of [root, project, target]) {
     const stat = lstat(dir);
@@ -486,7 +517,8 @@ function decide(): Verdict {
   // Command lines still say the old name, which a restored row may be using again.
   requireUnused(top, []);
   const found = walk(top);
-  if (found.mounted.length > 0) throw new Keep(short(found.mounted));
+  const blocked = [...found.held, ...found.mounted];
+  if (blocked.length > 0) throw new Keep(short(blocked));
   try {
     // A read-only directory would stop the removal halfway.
     for (const dir of found.lockedDirs) chmodSync(dir, 0o700);
