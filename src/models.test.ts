@@ -12,7 +12,7 @@ it("resolves roster aliases before selecting alternate settings and thinking suf
   const roster = decodeRoster({ version: 1, aliases: { audit: "openai-codex/gpt-6.1-sol" }, roles: { boss: {
     model: "opus", alternates: [{ model: "audit", thinking: "low", compactAt: 9000, useFor: [] }],
   } } });
-  expect(roleDefaults(roster, { roles: { boss: { model: "sol" } } }, "boss")).toMatchObject({ model: "openai-codex/gpt-6.1-sol", thinking: "low", compactAt: 9000 });
+  expect(roleDefaults(roster, { roles: { boss: { model: "openai-codex/gpt-6.1-sol" } } }, "boss")).toMatchObject({ model: "openai-codex/gpt-6.1-sol", thinking: "low", compactAt: 9000 });
   expect(roleDefaults(roster, undefined, "boss", "audit:high")).toMatchObject({ model: "openai-codex/gpt-6.1-sol", thinking: "high", compactAt: 9000 });
   expect(resolveModel("opus:max")).toEqual({ model: "claude-bridge/claude-opus-5-6", thinking: "max" });
 });
@@ -42,7 +42,7 @@ it("scopes the Sonnet exception to front-desk and its exact route", () => {
   expect(resolveModel("claude-bridge/claude-sonnet-5-5:medium", undefined, "front-desk")).toEqual({ model: "claude-bridge/claude-sonnet-5-5", thinking: "medium" });
   expect(() => resolveModel("claude-bridge/claude-sonnet-5-5")).toThrow("Sonnet is not used");
   // Errors are prompts (rule hunt, 2026-10-17): the refusal names Joel's exceptions and the next call.
-  expect(() => resolveModel("claude-bridge/claude-sonnet-5-5", undefined, "drovr", "boss")).toThrow(/Sonnet is not used for boss rows in drovr: .*"we can offer exploratry use of sonnet 55 for workers".*front-desk may use claude-bridge\/claude-sonnet-5-5.*Next: model: "sol" or "opus"/);
+  expect(() => resolveModel("claude-bridge/claude-sonnet-5-5", undefined, "drovr", "boss")).toThrow(/Sonnet is not used for boss rows in drovr: .*"we can offer exploratry use of sonnet 55 for workers".*front-desk may use claude-bridge\/claude-sonnet-5-5.*Next: model: "opus"/);
   expect(() => resolveModel("claude-bridge/claude-sonnet-5-5", undefined, "drovr")).toThrow("Sonnet is not used");
   expect(() => resolveModel("anthropic/claude-sonnet-5-5", undefined, "front-desk")).toThrow("Sonnet is not used");
 });
@@ -53,7 +53,7 @@ it("allows Sonnet 5.5 for the worker role on its exact route only, and only as a
   expect(() => resolveModel("sonnet", undefined, "drovr", "worker")).toThrow("Sonnet is not used");
   expect(roleDefaults(undefined, undefined, "worker", "claude-bridge/claude-sonnet-5-5").model).toBe("claude-bridge/claude-sonnet-5-5");
   expect(() => roleDefaults(undefined, { roles: { worker: { model: "claude-bridge/claude-sonnet-5-5" } } }, "worker", undefined, "drovr")).toThrow("Sonnet is not used");
-  const roster = decodeRoster({ version: 1, roles: { worker: { model: "sol", alternates: [{ model: "claude-bridge/claude-sonnet-5-5", compactAt: 150000, useFor: ["exploratory comparison runs"] }] } } });
+  const roster = decodeRoster({ version: 1, roles: { worker: { model: "openai-codex/gpt-6.1-sol", alternates: [{ model: "claude-bridge/claude-sonnet-5-5", compactAt: 150000, useFor: ["exploratory comparison runs"] }] } } });
   expect(roleDefaults(roster, undefined, "worker", "claude-bridge/claude-sonnet-5-5")).toMatchObject({ model: "claude-bridge/claude-sonnet-5-5", compactAt: 150000 });
   expect(roleDefaults(roster, undefined, "worker").model).toBe("openai-codex/gpt-6.1-sol");
 });

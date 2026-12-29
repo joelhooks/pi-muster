@@ -22,7 +22,7 @@ async function setup(limit: number | null = 3) {
 async function landed(s: Awaited<ReturnType<typeof setup>>, slug: string) {
   const at = s.h.now.toISOString();
   const row = decodeAgentRow({ name: "worker", role: "worker", lane: slug, cwd: s.dir, clone: null,
-    profile: { label: "worker", model: "sol", thinking: null, appendSystemPrompt: [], noSkills: true, skills: [], extensions: [], env: {}, compactAt: null },
+    profile: { label: "worker", model: "openai-codex/gpt-6.1-sol", thinking: null, appendSystemPrompt: [], noSkills: true, skills: [], extensions: [], env: {}, compactAt: null },
     sessionId: "worker", sessionFile: null, parentSessionFile: null, pane: null, owner: s.h.sessionId, brief: null,
     state: "closed", delivery: "none", restarts: 0, restore: null, createdAt: at, updatedAt: at });
   await runWith(s.h, mutate(s.dir, p => Effect.succeed([{ ...p, agents: [row], packets: [...p.packets, {

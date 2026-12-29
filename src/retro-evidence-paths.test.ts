@@ -17,7 +17,7 @@ async function setup() {
   }
   const at = h.now.toISOString();
   const agent = (name: string, lane: string) => decodeAgentRow({ name, role: "worker", lane, cwd: dir, clone: null,
-    profile: { label: "worker", model: "sol", thinking: null, appendSystemPrompt: [], noSkills: true, skills: [], extensions: [], env: {}, compactAt: null },
+    profile: { label: "worker", model: "openai-codex/gpt-6.1-sol", thinking: null, appendSystemPrompt: [], noSkills: true, skills: [], extensions: [], env: {}, compactAt: null },
     sessionId: name, sessionFile: `/sessions/${name}.jsonl`, parentSessionFile: null, pane: null, owner: h.sessionId, brief: null,
     state: "closed", delivery: "none", restarts: 0, restore: null, createdAt: at, updatedAt: at });
   await runWith(h, mutate(dir, p => Effect.succeed([decodeProject({ ...p,

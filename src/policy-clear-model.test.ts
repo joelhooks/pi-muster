@@ -10,13 +10,13 @@ it("splits null model/thinking settings off a role patch and leaves everything e
   expect(splitClearedRoleSettings({ roles: { worker: { model: null } } })).toEqual({ policy: undefined, cleared: [{ role: "worker", field: "model" }] });
   expect(splitClearedRoleSettings({ roles: { worker: { thinking: null } } })).toEqual({ policy: undefined, cleared: [{ role: "worker", field: "thinking" }] });
   expect(splitClearedRoleSettings({ wipLimit: 2, roles: { worker: { model: null, thinking: "high" } } })).toEqual({ policy: { wipLimit: 2, roles: { worker: { thinking: "high" } } }, cleared: [{ role: "worker", field: "model" }] });
-  expect(splitClearedRoleSettings({ roles: { worker: { model: "sol" } } }).cleared).toEqual([]);
+  expect(splitClearedRoleSettings({ roles: { worker: { model: "openai-codex/gpt-6.1-sol" } } }).cleared).toEqual([]);
 });
 
 it.each([
   { patch: { thinking: null }, expected: { model: "openai-codex/gpt-6.1-sol", compactAt: 120000 } },
   { patch: { model: null, thinking: null }, expected: { compactAt: 120000 } },
-  { patch: { thinking: null, model: "sol" }, expected: { model: "sol", compactAt: 120000 } },
+  { patch: { thinking: null, model: "openai-codex/gpt-6.1-sol" }, expected: { model: "openai-codex/gpt-6.1-sol", compactAt: 120000 } },
 ])("project_update clears role settings with $patch", async ({ patch, expected }) => {
   const h = harness();
   const dir = join(h.home, "alpha"); mkdirSync(dir, { recursive: true });

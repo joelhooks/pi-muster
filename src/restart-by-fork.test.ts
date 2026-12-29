@@ -1019,7 +1019,7 @@ fs.fsyncSync = fd => {
     const s = await setup(remote);
     const old = s.launch.row;
     expect(old.sessionFile).not.toBeNull();
-    appendFileSync(old.sessionFile!, '\n' + JSON.stringify({ type: "model_change", provider: "openai-codex", modelId: "gpt-6.1-sol" }) + '\n' + JSON.stringify({ type: "thinking_level_change", thinkingLevel: "low" }) + '\n');
+    appendFileSync(old.sessionFile!, '\n' + JSON.stringify({ type: "model_change", id: "m1", parentId: null, provider: "openai-codex", modelId: "gpt-6.1-sol" }) + '\n' + JSON.stringify({ type: "thinking_level_change", id: "t1", parentId: "m1", thinkingLevel: "low" }) + '\n');
     const result = await s.run(agentLaunch(s.dir, { action: "restart", name: old.name }));
     expect(result.proof).toMatchObject({ state: "proven", via: "argv" });
     expect(result.row.pane?.tabId).toBe(old.pane?.tabId);

@@ -23,7 +23,7 @@ async function setup() {
   const dir = makeRepo(join(h.root, "repo"));
   await runWith(h, projectOpen({ dir, slug: "probe", outcome: "restore", reviewTrigger: "weekly", nextAction: "test", space: "w1", ephemeral: true }));
   await runWith(h, laneOpen(dir, { slug: "probe", label: "probe", goal: "test" }));
-  const launched = await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "probe", label: "worker", cwd: dir, model: "sol", thinking: "high", prompt: "start" }));
+  const launched = await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "probe", label: "worker", cwd: dir, model: "openai-codex/gpt-6.1-sol", thinking: "high", prompt: "start" }));
   const file = launched.row.sessionFile!;
   const append = (...entries: object[]) => {
     let parentId = SessionManager.open(file).getLeafId();
@@ -61,7 +61,7 @@ it("explicit restore model and thinking beat the session, including stored resto
   const { h, dir, append } = await setup();
   append(switched, { type: "thinking_level_change", thinkingLevel: "medium" });
   await runWith(h, agentClose(dir, { name: "worker" }));
-  const restored = await runWith(h, agentLaunch(dir, { action: "restore", name: "worker", model: "sol:low", thinking: "xhigh" }));
+  const restored = await runWith(h, agentLaunch(dir, { action: "restore", name: "worker", model: "openai-codex/gpt-6.1-sol:low", thinking: "xhigh" }));
   expect(restored.argv).toContain("openai-codex/gpt-6.1-sol:xhigh");
   expect(restored.row.restore?.argv).toContain("openai-codex/gpt-6.1-sol:xhigh");
   expect(restored.notes.join("\n")).toContain("from explicit model");

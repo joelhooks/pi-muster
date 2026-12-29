@@ -363,7 +363,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
     ...(params.appendSystemPrompt !== undefined ? { appendSystemPrompt: params.appendSystemPrompt } : {}),
     ...(params.compactAt !== undefined ? { compactAt: params.compactAt } : {}),
   }, workerChoice.defaults);
-  // Restore resolves too: a row or param may carry an alias (sol, opus) that a remote probe cannot read.
+  // Restore resolves too: a row or param may carry an alias (opus) that a remote probe cannot read.
   const selected = yield* decodeWith(() => resolveModel(profile.model, roster, project.slug, role), null);
   const inheritedSkills = params.skills === undefined && (parent !== null || (params.action === "restore" && existing !== undefined));
   const discovered = inheritedSkills ? { paths: [...profile.skills], notes: [] as string[], hidden: [] as string[] } : yield* Effect.tryPromise({ try: async () => resolveSkills({ skills: profile.skills, index: await skillIndex({ cwd: source }) }), catch: (error) => input(String(error instanceof Error ? error.message : error)) });

@@ -35,7 +35,7 @@ describe("finished lane retros", () => {
     await s.close("one");
     const at = s.h.now.toISOString();
     await runWith(s.h, mutate(s.dir, p => Effect.succeed([{ ...p, agents: [decodeAgentRow({ name: "worker", role: "worker", lane: "one", cwd: s.dir, clone: null,
-      profile: { label: "worker", model: "sol", thinking: null, appendSystemPrompt: [], noSkills: true, skills: [], extensions: [], env: {}, compactAt: null },
+      profile: { label: "worker", model: "openai-codex/gpt-6.1-sol", thinking: null, appendSystemPrompt: [], noSkills: true, skills: [], extensions: [], env: {}, compactAt: null },
       sessionId: "worker", sessionFile: "/sessions/worker.jsonl", parentSessionFile: null, pane: null, owner: s.h.sessionId, brief: null,
       state: "closed", delivery: "none", restarts: 0, restore: null, createdAt: at, updatedAt: at })] }, null] as const)));
     s.h.now = new Date(s.h.now.getTime() + 1000);

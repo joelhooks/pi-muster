@@ -915,7 +915,7 @@ export const ROLE_DEFAULTS: Readonly<Record<Role, RoleDefaults>> = {
   desk: { model: "claude-bridge/claude-opus-5-6", thinking: "high", compactAt: 400_000, noSkills: false },
   hawk: { model: "claude-bridge/claude-opus-5-6", thinking: "high", compactAt: 400_000, noSkills: false },
   boss: { model: "claude-bridge/claude-opus-5-6", thinking: "high", compactAt: 400_000, noSkills: false },
-  worker: { model: "openai-codex/gpt-6.1-sol", thinking: "medium", compactAt: 200_000, noSkills: true },
+  worker: { model: "claude-bridge/claude-opus-5-6", thinking: "high", compactAt: 200_000, noSkills: true },
   judge: { model: "claude-bridge/claude-opus-5-6", thinking: "high", compactAt: 350_000, noSkills: true },
 };
 
@@ -957,7 +957,7 @@ export const decodeRoster = Schema.decodeUnknownSync(Roster);
 /** Writer contract for the launch-time fleet steer. Unknown fields are ignored, and only `pace` is required of a pool:
  * an additive or null optional field must never make the steer undecodable, which would drop routing and the pace hold. */
 const SteerIso = Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/));
-const SteerModel = Schema.String.check(Schema.isPattern(/^(?:sol|opus|[^/\s:]+\/[^/\s:]+)$/));
+const SteerModel = Schema.String.check(Schema.isPattern(/^(?:opus|[^/\s:]+\/[^/\s:]+)$/));
 const SteerPool = Schema.Struct({ pace: Schema.Number, dryDays: Schema.optionalKey(Schema.Unknown), lastHour: Schema.optionalKey(Schema.Unknown),
   shortageLikely: Schema.optionalKey(Schema.Unknown), shortageAt: Schema.optionalKey(Schema.Unknown) });
 export const FleetSteer = Schema.Struct({

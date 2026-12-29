@@ -628,7 +628,7 @@ describe("remote launch hygiene", () => {
       if (command === "ssh" && args.at(-1)?.includes("'fleet-compute' 'ready'")) { readyCalls.push(args.at(-1)!); return Effect.succeed({ code: 69, stdout: JSON.stringify({ machine: "remote", verdict: "not-ready", checks: [{ name: "stop", ok: false, detail: "probe only" }], busy: [] }), stderr: "" }); }
       return original(command, args, options);
     });
-    await expect(s.run(agentLaunch(s.dir, { action: "restore", name: row.name, model: "sol" }))).rejects.toThrow("probe only");
+    await expect(s.run(agentLaunch(s.dir, { action: "restore", name: row.name, model: "openai-codex/gpt-6.1-sol" }))).rejects.toThrow("probe only");
     expect(readyCalls).toHaveLength(1);
     expect(readyCalls[0]).toContain("'cliproxy-codex/gpt-6.1-sol");
     expect(readyCalls[0]).not.toMatch(/'--model' 'sol'/);
@@ -636,7 +636,7 @@ describe("remote launch hygiene", () => {
   it("names the exit code and stderr when fleet-compute ready prints no receipt", async () => {
     const s = setup();
     const proc: ProcShape = { run: () => Effect.succeed({ code: 2, stdout: "", stderr: "usage: fleet-compute ready\n--model must be provider/id\n" }) };
-    await expect(s.run(readyForRemoteLaunch("remote", config({ env: {} }), "/repo", "sol", 1000).pipe(Effect.provideService(Proc, proc))))
+    await expect(s.run(readyForRemoteLaunch("remote", config({ env: {} }), "/repo", "openai-codex/gpt-6.1-sol", 1000).pipe(Effect.provideService(Proc, proc))))
       .rejects.toThrow("fleet-compute ready exited 2 without a receipt (SyntaxError: Unexpected end of JSON input); stderr: --model must be provider/id");
   });
   it("waits for fleet busy and passes the resolved model and source before clone allocation", async () => {
@@ -656,13 +656,13 @@ describe("remote launch hygiene", () => {
       s.h.now = new Date(s.h.now.getTime() + 1500);
       return { code: 75, stdout: JSON.stringify({ machine: "remote", verdict: "busy", checks: [], busy: ["gate held"] }), stderr: "" };
     }) };
-    await expect(s.run(readyForRemoteLaunch("remote", config({ env: {} }), "/repo", "sol", 2000).pipe(Effect.provideService(Proc, proc)))).rejects.toThrow("busy after 2000 ms: gate held");
+    await expect(s.run(readyForRemoteLaunch("remote", config({ env: {} }), "/repo", "openai-codex/gpt-6.1-sol", 2000).pipe(Effect.provideService(Proc, proc)))).rejects.toThrow("busy after 2000 ms: gate held");
     expect(probes).toBe(1);
   });
   it.each(["not-ready", "busy", "mismatched"])("fails closed on a %s fleet capability receipt", async verdict => {
     const s = setup();
     const proc: ProcShape = { run: () => Effect.succeed({ code: verdict === "busy" ? 75 : 69, stdout: JSON.stringify({ machine: verdict === "mismatched" ? "other" : "remote", verdict: verdict === "busy" ? "busy" : "not-ready", checks: [{ name: "auth", ok: false, detail: "log in on target" }], busy: ["gate held"] }), stderr: "" }) };
-    await expect(s.run(readyForRemoteLaunch("remote", config({ env: {} }), "/repo", "sol", 1000).pipe(Effect.provideService(Proc, proc)))).rejects.toThrow(verdict === "mismatched" ? "identity" : verdict === "busy" ? "gate held" : "auth: log in on target");
+    await expect(s.run(readyForRemoteLaunch("remote", config({ env: {} }), "/repo", "openai-codex/gpt-6.1-sol", 1000).pipe(Effect.provideService(Proc, proc)))).rejects.toThrow(verdict === "mismatched" ? "identity" : verdict === "busy" ? "gate held" : "auth: log in on target");
   });
   it("copies brief references privately, verifies hashes and removes only unchanged row-owned inputs", async () => {
     const s = setup(); const inputs = join(s.h.root, "private"); mkdirSync(inputs);

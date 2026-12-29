@@ -24,7 +24,7 @@ it("restore with a prompt survives a brief retired since launch", async () => {
   await runWith(h, laneOpen(dir, { slug: "probe", label: "probe", goal: "test" }));
   const brief = join(dir, "BRIEF.md");
   writeFileSync(brief, "do the work\n");
-  await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "probe", label: "worker", cwd: dir, model: "sol", thinking: "high", brief }));
+  await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "probe", label: "worker", cwd: dir, model: "openai-codex/gpt-6.1-sol", thinking: "high", brief }));
   await runWith(h, agentClose(dir, { name: "worker" }));
   rmSync(brief);
   const restored = await runWith(h, agentLaunch(dir, { action: "restore", name: "worker", prompt: "mail is waiting; read your inbox" }));

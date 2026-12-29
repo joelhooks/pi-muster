@@ -14,7 +14,7 @@ async function launch(effective: string | null) {
   await runWith(h, projectOpen({ dir, slug: "clamp", outcome: "clamp", reviewTrigger: "weekly", nextAction: "test", space: "w1", ephemeral: true }));
   await runWith(h, laneOpen(dir, { slug: "clamp", label: "clamp", goal: "test" }));
   if (effective) h.herdr.turnEntries = [{ type: "thinking_level_change", thinkingLevel: effective }];
-  return runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "clamp", label: "worker", cwd: dir, model: "sol", thinking: "xhigh", prompt: "start" }));
+  return runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "clamp", label: "worker", cwd: dir, model: "openai-codex/gpt-6.1-sol", thinking: "xhigh", prompt: "start" }));
 }
 
 describe("thinking clamp", () => {

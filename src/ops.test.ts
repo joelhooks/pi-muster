@@ -2322,7 +2322,7 @@ describe("bridge capture and the sidebar", () => {
     expect(h.herdr.tokens.get("w1")?.now).toBe("cutover live");
     expect(h.herdr.workspaces.get("w1")?.label).toBe("Probe");
     expect(updated.policy.restartAfterMin).toBeNull();
-    expect(updated.policy.roles.worker).toMatchObject({ model: "openai-codex/gpt-6-luna", thinking: "medium", compactAt: 200000 });
+    expect(updated.policy.roles.worker).toMatchObject({ model: "openai-codex/gpt-6-luna", thinking: "high", compactAt: 200000 });
     await runWith(h, projectUpdate(dir, { policy: { roles: { worker: { compactAt: 250000 } } } }));
     const merged = await runWith(h, projectUpdate(dir, { headline: null }));
     expect(merged.policy.roles.worker).toMatchObject({ model: "openai-codex/gpt-6-luna", compactAt: 250000 });

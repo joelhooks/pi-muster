@@ -143,7 +143,7 @@ it("the real bin exits and emits one line with captured-shaped Rat King and remo
   const stamp = h.now.toISOString();
   const sessionFile = join(dir, "desk-session.jsonl");
   const row = decodeAgentRow({ machine: "remote1", name: "desk", role: "desk", lane: "work", cwd: dir, clone: null,
-    profile: profileFor("desk", { label: "Desk", model: "sol" }), owner: "owner-session", sessionId: "desk-session", sessionFile,
+    profile: profileFor("desk", { label: "Desk", model: "openai-codex/gpt-6.1-sol" }), owner: "owner-session", sessionId: "desk-session", sessionFile,
     parentSessionFile: null, pane: null, brief: null, state: "interrupted", delivery: "none", restarts: 0, restore: null, createdAt: stamp, updatedAt: stamp });
   await runWith(h, mutate(dir, p => Effect.succeed([{ ...p, agents: [row] }, null] as const)));
   const registry = registryPath(h.home), configs = machinesPath(h.home);

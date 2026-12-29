@@ -79,9 +79,9 @@ describe("ratking is the default", { timeout: 30_000 }, () => {
 
   it("an unknown role thinking level decodes and falls back to the role default", async () => {
     const { dir } = await opened();
-    const project = decodeProject({ ...raw(dir), policy: { roles: { worker: { thinking: "ultra", model: "sol" } } } });
+    const project = decodeProject({ ...raw(dir), policy: { roles: { worker: { thinking: "ultra", model: "openai-codex/gpt-6.1-sol" } } } });
     expect(project.policy?.roles?.worker?.thinking).toBe("ultra");
-    expect(roleDefaults(undefined, project.policy, "worker").thinking).toBe("medium");
+    expect(roleDefaults(undefined, project.policy, "worker").thinking).toBe("high");
   });
 });
 

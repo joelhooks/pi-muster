@@ -39,7 +39,7 @@ it("refuses an unauthenticated route before pane or catalog allocation", async (
   expect([...h.herdr.panes.keys()]).toEqual(panes);
   expect((await runWith(h, load(dir))).agents).toEqual([]);
 });
-it.each([ ["opus", "claude-bridge/claude-opus-5-6"], ["sol", "openai-codex/gpt-6.1-sol"] ])("resolves %s in launch and policy", async (alias, model) => {
+it.each([ ["opus", "claude-bridge/claude-opus-5-6"] ])("resolves %s in launch and policy", async (alias, model) => {
   const { h, dir, launch } = await setup();
   const update = await runWith(h, projectUpdate(dir, { policy: { roles: { worker: { model: alias } } } }));
   expect(update.policy).toHaveProperty("aliases.opus", "claude-bridge/claude-opus-5-6");
@@ -49,10 +49,10 @@ it.each([ ["opus", "claude-bridge/claude-opus-5-6"], ["sol", "openai-codex/gpt-6
   const explicit = await runWith(h, agentLaunch(dir, { action: "launch", name: "explicit", role: "worker", lane: "probe", label: "explicit", cwd: dir, model: alias }));
   expect(explicit.row.profile.model).toBe(model);
 });
-it.each(["sonnet", "anthropic/claude-sonnet-5", "anthropic/claude-sonnet-5-5", "fable", "fable:high", "nope"])("rejects forbidden/unknown choice %s", async (model) => {
+it.each(["sonnet", "anthropic/claude-sonnet-5", "anthropic/claude-sonnet-5-5", "fable", "fable:high", "nope", "sol"])("rejects forbidden/unknown choice %s", async (model) => {
   const { h, launch } = await setup();
   const error = await failWith(h, launch(model));
-  expect(error.message).toMatch(model.includes("sonnet") ? /Sonnet is not used/ : model.includes("fable") ? /Fable needs its full route: .*Next: model: "claude-bridge\/claude-fable-5-2"/ : /aliases: opus, sol$/);
+  expect(error.message).toMatch(model.includes("sonnet") ? /Sonnet is not used/ : model.includes("fable") ? /Fable needs its full route: .*Next: model: "claude-bridge\/claude-fable-5-2"/ : /aliases: opus$/);
 });
 // Joel, 2026-11-09: "i think we wipl iltimately want desks on fable and workers on opus". An exact route is asking for it.
 it("launches on an exact Fable route", async () => {
@@ -91,17 +91,17 @@ it.each(["nonzero", "empty", "timeout"])("allows a %s model listing with a skip 
       ? Effect.fail(new ProcError({ command: "pi --list-models", code: null, stderr: "", message: "timed out after 20000ms" }))
       : Effect.succeed({ code: kind === "nonzero" ? 1 : 0, stdout: "", stderr: kind === "nonzero" ? "offline" : "" })
     : run(command, args, options));
-  const result = await runWith(h, launch("sol"));
+  const result = await runWith(h, launch("openai-codex/gpt-6.1-sol"));
   expect(result.notes.join("\n")).toContain(`model check skipped: ${kind === "nonzero" ? "offline" : kind === "empty" ? "empty" : "timed out"}`);
 });
 it("checks exactly once in launch cwd with a 20s timeout", async () => {
   const { h, dir, launch } = await setup();
-  await runWith(h, launch("sol"));
+  await runWith(h, launch("openai-codex/gpt-6.1-sol"));
   expect(vi.mocked(liveProc.run).mock.calls.filter(([command]) => command === "pi")).toEqual([["pi", ["--list-models"], { cwd: dir, timeoutMs: 20_000 }]]);
 });
 it.each(["fork", "restore"] as const)("refuses an unauthenticated %s before creating a pane or changing catalog", async (action) => {
   const { h, dir, launch } = await setup();
-  await runWith(h, launch("sol"));
+  await runWith(h, launch("openai-codex/gpt-6.1-sol"));
   if (action === "restore") await runWith(h, agentClose(dir, { name: "worker" }));
   const before = await runWith(h, load(dir));
   const panes = [...h.herdr.panes.keys()];
@@ -115,7 +115,7 @@ it("keeps clean argv proof proven; explicit re-prompts retain rate-limit warning
   const handle = h.herdr.handle.bind(h.herdr);
   vi.spyOn(h.herdr, "handle").mockImplementation((method, params) => method === "pane.read"
     ? { type: "pane_read", read: { text: "Error: rate limit exceeded" } } : handle(method, params));
-  const result = await runWith(h, launch("sol"));
+  const result = await runWith(h, launch("openai-codex/gpt-6.1-sol"));
   expect(result.row.delivery).toBe("proven");
   expect(result.proof).toMatchObject({ state: "proven", via: "argv" });
   const proof = await runWith(h, promptWithProof(result.row.pane!.paneId, "follow-up"));
@@ -132,7 +132,7 @@ it("rejects a first assistant error after argv submission, preserving the pane",
   const { h, dir, launch } = await setup();
   h.herdr.firstTurn = "error";
   h.herdr.firstTurnError = "Error: No API key found for anthropic";
-  const result = await runWith(h, launch("sol"));
+  const result = await runWith(h, launch("openai-codex/gpt-6.1-sol"));
   expect(result.proof).toMatchObject({ state: "unproven", firstTurn: true, detail: expect.stringContaining("No API key found") });
   const row = (await runWith(h, load(dir))).agents[0];
   expect(row?.state).toBe("running");
@@ -150,13 +150,13 @@ it.each(["idle", "startup"])("records model failures even with %s instead of a m
   if (phase === "idle") {
     h.herdr.firstTurn = "error";
     h.herdr.firstTurnError = "Error: Unknown model bad";
-    const result = await runWith(h, launch("sol"));
+    const result = await runWith(h, launch("openai-codex/gpt-6.1-sol"));
     expect(result.proof).toMatchObject({ state: "unproven", firstTurn: true, detail: expect.stringContaining("Unknown model bad") });
     const row = (await runWith(h, load(dir))).agents[0];
     expect(row?.delivery).toBe("unproven");
     expect(row?.events?.at(-1)).toMatchObject({ type: "FIRST_TURN", detail: expect.stringContaining("Unknown model bad") });
   } else {
-    const error = await failWith(h, launch("sol"));
+    const error = await failWith(h, launch("openai-codex/gpt-6.1-sol"));
     expect(error.message).toContain("delivery: unproven (model error: Error: Unknown model bad)");
     const row = (await runWith(h, load(dir))).agents[0];
     expect(row?.state).toBe("failed");
@@ -165,7 +165,7 @@ it.each(["idle", "startup"])("records model failures even with %s instead of a m
 });
 it.each(["running"] as const)("status flags model errors on %s without adoption or nudging, then fails on act", async (state) => {
   const { h, dir, launch } = await setup();
-  await runWith(h, launch("sol"));
+  await runWith(h, launch("openai-codex/gpt-6.1-sol"));
   const handle = h.herdr.handle.bind(h.herdr);
   vi.spyOn(h.herdr, "handle").mockImplementation((method, params) => method === "pane.read"
     ? { type: "pane_read", read: { text: "Error: No API key found for anthropic" } } : handle(method, params));
@@ -192,7 +192,7 @@ it.each([
   ["old error", "Error: No API key found for anthropic.\nTests passed; continuing work", false],
 ] as const)("does not fail healthy status for %s", async (_case, output, working) => {
   const { h, dir, launch } = await setup();
-  await runWith(h, launch("sol"));
+  await runWith(h, launch("openai-codex/gpt-6.1-sol"));
   const handle = h.herdr.handle.bind(h.herdr);
   vi.spyOn(h.herdr, "handle").mockImplementation((method, params) => {
     if (method === "pane.read") return { type: "pane_read", read: { text: output } };
@@ -208,7 +208,7 @@ it.each([
 });
 it.each(["reported", "verified", "landed", "closed"] as const)("keeps %s work finished even with a Pi error line", async (state) => {
   const { h, dir, launch } = await setup();
-  await runWith(h, launch("sol"));
+  await runWith(h, launch("openai-codex/gpt-6.1-sol"));
   await runWith(h, mutate(dir, (project) => Effect.gen(function* () {
     const row = project.agents[0];
     if (!row) throw new Error("missing row");

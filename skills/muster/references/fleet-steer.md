@@ -13,7 +13,7 @@ By default, Muster reads `~/.local/state/muster/fleet-steer.json` on the owner's
 }
 ```
 
-`at` and `validUntil` are ISO timestamps with a timezone. `workerDefault` is `sol`, `opus`, or a `provider/model` route. `claude`, `codex`, and `source` are optional. A steer under 30 minutes old holds worker launches on a pool, even with a pinned model, in two cases:
+`at` and `validUntil` are ISO timestamps with a timezone. `workerDefault` is `opus` or a `provider/model` route. `claude`, `codex`, and `source` are optional. A steer under 30 minutes old holds worker launches on a pool, even with a pinned model, in two cases:
 
 - **The pool carries a boolean `shortageLikely`:** the hold follows it. True holds; false passes, whatever the pace. cliproxy's reset-aware forecast sets it, along with an optional ISO `shortageAt`. Joel's question is "are we likely to run out?", not "is use heavy?".
 - **It doesn't:** a pace of 1.2 or higher holds, unless `lastHour` is below 1.2.

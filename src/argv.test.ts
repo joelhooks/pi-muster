@@ -27,7 +27,7 @@ describe("buildArgv", () => {
     expect(buildArgv({ kind: "launch", sessionId: "w1-1", sessionFile: null, parentSessionFile: null, profile, musterExtension: "/muster" })).toEqual([
       "--session-id", "w1-1",
       "--name", "🔨 store",
-      "--model", "openai-codex/gpt-6.1-sol:medium",
+      "--model", "claude-bridge/claude-opus-5-6:high",
       "--append-system-prompt", "/b/brief.md",
       "-ns",
       "--skill", "/s/tdd",
@@ -92,7 +92,7 @@ describe("helpers", () => {
     const argv = buildArgv({ kind: "launch", sessionId: "a", sessionFile: null, parentSessionFile: null, profile: off, musterExtension: null });
     expect(argv[argv.indexOf("--compact-at") + 1]).toBe("off");
     const tuned = profileFor("worker", { label: "w" }, roleDefaults(undefined, { roles: { worker: { model: "openai-codex/gpt-6-luna", compactAt: 200_000 } } }, "worker"));
-    expect(tuned).toMatchObject({ model: "openai-codex/gpt-6-luna", thinking: "medium", compactAt: 200_000, noSkills: true });
+    expect(tuned).toMatchObject({ model: "openai-codex/gpt-6-luna", thinking: "high", compactAt: 200_000, noSkills: true });
   });
 
   it("quotes the shell prelude and rejects bad env names", () => {

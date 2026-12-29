@@ -704,7 +704,7 @@ export default function muster(host: ExtensionAPI) {
       at: Type.Optional(Type.String({ description: "fork: context label or entry id in the parent session; omitted forks the full session" })),
       workType: Type.Optional(Type.String({ description: "Worker launch: the kind of work (bugfix, refactor, investigation, scan, gather, ui, feature, security, critical). Use security for sign-in, cookies, permissions, secrets, sandboxing or anything a security review raised: OpenAI's filter can end an Astra turn on that work, so it goes to Opus. For projects following the fleet steer, picks model and thinking from its fresh route; an explicit model or thinking still wins. A fresh steer at 1.2x pace or more holds worker launches on that pool, except Haiku and critical work" })),
       critical: Type.Optional(Type.Boolean({ description: "Worker launch: critical-path work Joel is waiting on. Passes a hot fleet steer's hold without changing model and thinking selection" })),
-      model: Type.Optional(Type.String({ description: "an alias (opus, sol) or provider/model" })),
+      model: Type.Optional(Type.String({ description: "an alias (opus, or one from the fleet roster) or provider/model" })),
       thinking: Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const)),
       appendSystemPrompt: Type.Optional(Type.Array(Type.String())),
       skills: Type.Optional(Type.Array(Type.String())),
@@ -891,7 +891,7 @@ export default function muster(host: ExtensionAPI) {
 
   const RolePolicyParam = Type.Optional(
     Type.Object({
-      model: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "an alias (opus, sol) or provider/model; null clears the project pin (workers then use a fresh fleet steer if following it, otherwise the roster)" })),
+      model: Type.Optional(Type.Union([Type.String(), Type.Null()], { description: "an alias (opus, or one from the fleet roster) or provider/model; null clears the project pin (workers then use a fresh fleet steer if following it, otherwise the roster)" })),
       thinking: Type.Optional(Type.Union([StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const), Type.Null()], { description: "null clears the project's thinking override so the role falls back to the roster" })),
       compactAt: Type.Optional(Type.Union([Type.Integer(), Type.Null()], { description: "null turns compaction off" })),
       noSkills: Type.Optional(Type.Boolean()),

@@ -33,7 +33,7 @@ async function setup() {
   const dir = makeRepo(join(h.root, "repo"));
   await runWith(h, projectOpen({ dir, slug: "probe", outcome: "restore", reviewTrigger: "weekly", nextAction: "test", space: "w1", ephemeral: true }));
   await runWith(h, laneOpen(dir, { slug: "work", label: "work", goal: "test" }));
-  const launched = await runWith(h, agentLaunchForeground(dir, { action: "launch", name: "worker", role: "worker", lane: "work", label: "worker", cwd: dir, model: "sol", prompt: "start" }));
+  const launched = await runWith(h, agentLaunchForeground(dir, { action: "launch", name: "worker", role: "worker", lane: "work", label: "worker", cwd: dir, model: "openai-codex/gpt-6.1-sol", prompt: "start" }));
   return { h, dir, row: launched.row };
 }
 

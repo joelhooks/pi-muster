@@ -6,7 +6,6 @@ import { Proc } from "./runtime.ts";
 
 export const DEFAULT_ALIASES: Readonly<Record<string, string>> = {
   opus: "claude-bridge/claude-opus-5-6",
-  sol: "openai-codex/gpt-6.1-sol",
 };
 export const modelAliases = (roster?: Roster): Readonly<Record<string, string>> => ({ ...DEFAULT_ALIASES, ...roster?.aliases });
 
@@ -26,7 +25,7 @@ const allowed = (model: string, project?: string, role?: Role) =>
 function refuse(model: string, project?: string, role?: Role) {
   // Errors are prompts (rule hunt, 2026-10-17): what failed, why, what is accepted, and the next call.
   if (/fable/i.test(model)) throw new Error(`Fable needs its full route: ${model} is refused. Fable runs only when a role policy or launch names its exact provider/model route, never through an alias, a default or a fallback. Next: model: "claude-bridge/claude-fable-5-2", or "opus".`);
-  if (/sonnet/i.test(model) && !allowed(model, project, role)) throw new Error(`Sonnet is not used for ${role ?? "this"} rows${project ? ` in ${project}` : ""}: ${model} is refused. Joel's exceptions: workers may opt into claude-bridge/claude-sonnet-5-5 ("${ROLE_MODEL_EXCEPTIONS[0]?.ruling}", ${ROLE_MODEL_EXCEPTIONS[0]?.date}), and ${MODEL_EXCEPTIONS.map(e => `${e.project} may use ${e.model}`).join("; ")}. Next: model: "sol" or "opus", or role: "worker" with model: "claude-bridge/claude-sonnet-5-5".`);
+  if (/sonnet/i.test(model) && !allowed(model, project, role)) throw new Error(`Sonnet is not used for ${role ?? "this"} rows${project ? ` in ${project}` : ""}: ${model} is refused. Joel's exceptions: workers may opt into claude-bridge/claude-sonnet-5-5 ("${ROLE_MODEL_EXCEPTIONS[0]?.ruling}", ${ROLE_MODEL_EXCEPTIONS[0]?.date}), and ${MODEL_EXCEPTIONS.map(e => `${e.project} may use ${e.model}`).join("; ")}. Next: model: "opus", or role: "worker" with model: "claude-bridge/claude-sonnet-5-5".`);
 }
 
 /** Joel, 2026-12-06 22:46Z (Switchboard session 01a23c83): desk-class roles never run on GPT; workers and judges may. */

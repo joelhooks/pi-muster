@@ -26,8 +26,8 @@ it("falls back to launch profile without changes and ignores malformed trailing 
 });
 it("explicit model and thinking win, including a model thinking suffix", () => {
   const live = parseSessionModel(session);
-  expect(restoreProfile({ profile, live, model: "sol:low" }).profile).toMatchObject({ model: profile.model, thinking: "low" });
-  expect(restoreProfile({ profile, live, model: "sol:low", thinking: "xhigh" }).profile.thinking).toBe("xhigh");
+  expect(restoreProfile({ profile, live, model: "openai-codex/gpt-6.1-sol:low" }).profile).toMatchObject({ model: profile.model, thinking: "low" });
+  expect(restoreProfile({ profile, live, model: "openai-codex/gpt-6.1-sol:low", thinking: "xhigh" }).profile.thinking).toBe("xhigh");
 });
 it("applies model refusal to a session route", () => {
   expect(() => restoreProfile({ profile, live: parseSessionModel(lines({ type: "model_change", provider: "claude-bridge", modelId: "claude-fable-5-1" })) })).toThrow("Fable needs its full route");

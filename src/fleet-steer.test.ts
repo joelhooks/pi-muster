@@ -18,7 +18,7 @@ async function launch(raw: string | undefined, options: { model?: string; thinki
   const h = harness();
   const dir = makeRepo(join(h.root, "repo"));
   const roster = join(h.home, "roster.json");
-  writeFileSync(roster, JSON.stringify({ version: 1, roles: { worker: { model: options.roster ?? "sol" } } }));
+  writeFileSync(roster, JSON.stringify({ version: 1, roles: { worker: { model: options.roster ?? "openai-codex/gpt-6.1-sol" } } }));
   vi.stubEnv("MUSTER_ROSTER", roster);
   const path = join(h.home, ".local/state/muster/fleet-steer.json");
   mkdirSync(dirname(path), { recursive: true });
@@ -36,7 +36,7 @@ async function launch(raw: string | undefined, options: { model?: string; thinki
 }
 
 describe("fleet steer launch integration", () => {
-  it.each([["opus", opus, "sol"], ["sol", sol, "opus"]])("fresh %s overrides the roster", async (model, route, roster) => {
+  it.each([["opus", opus, "openai-codex/gpt-6.1-sol"], ["openai-codex/gpt-6.1-sol", sol, "opus"]])("fresh %s overrides the roster", async (model, route, roster) => {
     const result = await launch(JSON.stringify({ ...fresh, workerDefault: model }), { roster });
     expect(result.row.profile.model).toBe(route);
     expect(result.notes.join("\n")).toContain(`worker model: ${route} from fleet steer at ${fresh.at}`);
@@ -50,20 +50,20 @@ describe("fleet steer launch integration", () => {
     expect(result.notes.join("\n")).toContain("fleet steer stale");
   });
   it("explicit model beats fresh steer", async () => {
-    const result = await launch(JSON.stringify(fresh), { model: "sol" });
+    const result = await launch(JSON.stringify(fresh), { model: "openai-codex/gpt-6.1-sol" });
     expect(result.row.profile.model).toBe(sol);
     expect(result.notes).toContain(`worker model: ${sol} from explicit model`);
   });
   it("project pin beats fresh steer", async () => {
-    const result = await launch(JSON.stringify(fresh), { pin: "sol" });
+    const result = await launch(JSON.stringify(fresh), { pin: "openai-codex/gpt-6.1-sol" });
     expect(result.row.profile.model).toBe(sol);
     expect(result.notes).toContain(`worker model: ${sol} from project policy`);
   });
   it("desk ignores fresh steer", async () => {
     // Positive control: prove the same steer affects workers, not just that both desks match.
-    const control = await launch(JSON.stringify({ ...fresh, workerDefault: "sol" }), { roster: "opus" });
+    const control = await launch(JSON.stringify({ ...fresh, workerDefault: "openai-codex/gpt-6.1-sol" }), { roster: "opus" });
     expect(control.row.profile.model).toBe(sol);
-    const steered = await launch(JSON.stringify({ ...fresh, workerDefault: "sol" }), { role: "desk" });
+    const steered = await launch(JSON.stringify({ ...fresh, workerDefault: "openai-codex/gpt-6.1-sol" }), { role: "desk" });
     const unsteered = await launch(undefined, { role: "desk" });
     expect(steered.row.profile.model).toBe(unsteered.row.profile.model);
     expect(steered.notes.some(note => note.includes("fleet steer"))).toBe(false);
@@ -91,7 +91,7 @@ describe("fleet steer contract", () => {
   it("does not read steer for restore, fork or non-worker roles", async () => {
     const { launchDefaults } = await import("./fleet-steer.ts");
     for (const action of ["restore", "fork"]) {
-      const result = await Effect.runPromise(launchDefaults({ home: "/missing", now: 0, action, role: "worker", model: "sol" }));
+      const result = await Effect.runPromise(launchDefaults({ home: "/missing", now: 0, action, role: "worker", model: "openai-codex/gpt-6.1-sol" }));
       expect(result.defaults.model).toBe(sol);
       expect(result.notes).toEqual([]);
     }
@@ -104,10 +104,10 @@ describe("fleet steer contract", () => {
 describe("fleet steer work-type routes", () => {
   const sonnet = "claude-bridge/claude-sonnet-5-5";
   const haiku = "claude-bridge/claude-haiku-5-5";
-  const routed = JSON.stringify({ ...fresh, workerDefault: "sol", routes: {
+  const routed = JSON.stringify({ ...fresh, workerDefault: "openai-codex/gpt-6.1-sol", routes: {
     bugfix: { model: sonnet, thinking: "medium", review: true },
     scan: { model: haiku, thinking: "low" },
-    ui: { model: "sol" },
+    ui: { model: "openai-codex/gpt-6.1-sol" },
     broken: { model: "not a model" },
   } });
   it("takes model, thinking and review from the work type's route", async () => {
@@ -125,7 +125,7 @@ describe("fleet steer work-type routes", () => {
       expect(result.row.profile.model).toBe(sol);
       expect(result.notes.join("\n")).toMatch(new RegExp(`(no route for work type ${workType}|route ${workType} undecodable), workerDefault`));
     }
-    expect((await launch(JSON.stringify({ ...fresh, workerDefault: "sol" }), { workType: "bugfix", roster: "opus" })).row.profile.model).toBe(sol);
+    expect((await launch(JSON.stringify({ ...fresh, workerDefault: "openai-codex/gpt-6.1-sol" }), { workType: "bugfix", roster: "opus" })).row.profile.model).toBe(sol);
   });
   it("lets an explicit model or thinking win over the route", async () => {
     expect((await launch(routed, { workType: "bugfix", model: "opus" })).row.profile.model).toBe(opus);
@@ -156,7 +156,7 @@ describe("fleet steer pace hold", () => {
   const sonnet = "claude-bridge/claude-sonnet-5-5";
   const haiku = "claude-bridge/claude-haiku-5-5";
   // 15 minutes old: inside the hold's 30-minute freshness (HOLD_FRESH_MS).
-  const hot = (extra: object = {}) => JSON.stringify({ ...fresh, at: "2026-09-29T05:45:00Z", workerDefault: "sol", claude: { pace: 1.46, dryDays: 3.2 }, codex: { pace: 1.1 },
+  const hot = (extra: object = {}) => JSON.stringify({ ...fresh, at: "2026-09-29T05:45:00Z", workerDefault: "openai-codex/gpt-6.1-sol", claude: { pace: 1.46, dryDays: 3.2 }, codex: { pace: 1.1 },
     routes: { bugfix: { model: sonnet, thinking: "medium" }, scan: { model: haiku, thinking: "low" }, critical: { model: "opus", thinking: "high" } }, ...extra });
   const now = Date.parse("2026-09-29T06:00:00Z");
   beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(now); });
@@ -174,7 +174,7 @@ describe("fleet steer pace hold", () => {
   });
   const atHold = () => hot({
     claude: { pace: PACE_HOLD }, codex: { pace: PACE_HOLD },
-    routes: { bugfix: { model: sonnet, thinking: "high", review: true } },
+    routes: { bugfix: { model: sonnet, thinking: "xhigh", review: true } },
   });
   it.each(["follow", undefined] as const)("still holds routed and pinned workers when fleetSteer is %s", async fleetSteer => {
     await expect(launch(atHold(), { fleetSteer, workType: "bugfix" })).rejects.toThrow(`worker launch on ${sonnet} held`);
@@ -184,13 +184,13 @@ describe("fleet steer pace hold", () => {
     const options = { fleetSteer: "exempt", workType: "bugfix" } as const;
     const result = await launch(atHold(), { ...options, roster: "opus" });
     expect(result.row.profile.model).toBe(opus);
-    expect(result.row.profile.thinking).not.toBe("high");
+    expect(result.row.profile.thinking).toBe("high");
     expect(result.notes.filter(note => /fleet steer|worker model|^review:/.test(note))).toEqual([
       "fleet steer: exempt by project policy",
       `worker model: ${opus} from roster default`,
     ]);
     expect((await launch(atHold(), { ...options, pin: "opus" })).row.profile.model).toBe(opus);
-    expect((await launch(atHold(), { ...options, pin: "opus", model: "sol" })).row.profile.model).toBe(sol);
+    expect((await launch(atHold(), { ...options, pin: "opus", model: "openai-codex/gpt-6.1-sol" })).row.profile.model).toBe(sol);
   });
   it("lets critical: true through on the work type's own route, and names the flag when it holds", async () => {
     expect((await launch(hot(), { workType: "bugfix", critical: true })).row.profile).toMatchObject({ model: sonnet, thinking: "medium" });
