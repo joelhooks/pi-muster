@@ -84,6 +84,14 @@ describe("role launch policy", () => {
     expect(env).toMatchObject({ LEAN_LOADOUT_READONLY: "0", LEAN_LOADOUT_WRITE_ALLOW: "/reports" });
   });
 
+  it("only a judge refuses Claude Code's model switch, and a policy can turn that off", () => {
+    const envOf = (role: string, profile: unknown = base) => agentEnv({ slug: "p", dir: "/p" } as Project, { name: "x", role, lane: "l", owner: "o", profile } as unknown as AgentRow);
+    expect(envOf("judge").CLAUDE_CODE_NO_MODEL_FALLBACK).toBe("1");
+    for (const role of ["worker", "desk", "hawk", "boss"]) expect(envOf(role)).not.toHaveProperty("CLAUDE_CODE_NO_MODEL_FALLBACK");
+    const off = withRoleLaunch(base, decodePolicy({ roles: { judge: { env: { CLAUDE_CODE_NO_MODEL_FALLBACK: "0" } } } }), "judge");
+    expect(envOf("judge", off).CLAUDE_CODE_NO_MODEL_FALLBACK).toBe("0");
+  });
+
   // KITT, 2026-12-23: Security set this believing its sessions stayed out of search; nothing read it.
   it("MUSTER_CAPTURE=off sets the switch the capture hooks obey, from the role policy or the row", () => {
     const envOf = (profile: unknown) => agentEnv({ slug: "p", dir: "/p" } as Project, { name: "w", role: "worker", lane: "l", owner: "o", profile } as unknown as AgentRow);

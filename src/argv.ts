@@ -148,6 +148,9 @@ export function agentEnv(project: Project, row: AgentRow): Record<string, string
   const scratch = ownedScratch(row);
   const configured = { ...row.profile.policy?.env, ...row.profile.env };
   return {
+    // A verdict comes from the model that was picked. Without this, Claude Code answers a declined request with an older
+    // model; with it the turn fails and pi-ratking wakes the owner with the reason. Undocumented in Claude Code.
+    ...(row.role === "judge" ? { CLAUDE_CODE_NO_MODEL_FALLBACK: "1" } : {}),
     ...configured,
     ...(captureOff(configured) ? { JOELCLAW_AUTH_PATH: CAPTURE_OFF_AUTH_PATH } : {}),
     ...(row.role === "desk" ? { HERDR_DESK_PROJECT: project.slug } : {}),
