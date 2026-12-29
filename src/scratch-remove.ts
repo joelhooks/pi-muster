@@ -4,7 +4,8 @@
 // died halfway is finished later without a proof its leftovers could never pass. Keep this free of Effect and Pi imports
 // so it starts fast.
 import { spawnSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, rmSync, type Stats } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, rmSync, utimesSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,8 +23,11 @@ interface Request {
   readonly clones?: readonly string[];
   /** Missing from an older Pi, whose rows all have their folder under the home folder. */
   readonly home?: string;
+  /** Agent sessions git doesn't track: `copy` sets them aside once everything else is proved, `count` only says how many.
+   * Missing from a Pi that loaded older code, and then they keep the folder. */
+  readonly sessions?: "copy" | "count";
 }
-type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result: "proved"; files: number; bytes: number } | { result: "removed"; files: number; bytes: number };
+type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result: "proved"; files: number; bytes: number; sessions?: { count: number; dir: string } } | { result: "removed"; files: number; bytes: number };
 
 /** A reason to keep the folder. Messages reach a receipt, so they carry paths and ref names, never remote addresses. */
 class Keep extends Error {}
@@ -345,8 +349,9 @@ function requireElsewhere(gitDir: string, tips: ReadonlyMap<string, string>, roo
 
 const UNFINISHED = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"];
 
-/** Work that exists only in the files or the index of one checkout. Returns the repo its commits live in. */
-function requireCleanCheckout(dir: string, found: Found): string {
+/** Work that exists only in the files or the index of one checkout, the sessions in `loose` aside: they are copied out.
+ * Returns the repo its commits live in. */
+function requireCleanCheckout(dir: string, found: Found, loose: ReadonlySet<string>): string {
   // An explicit git dir: with a broken .git, discovery would walk up and answer for an outer repo.
   const at = [`--git-dir=${join(dir, ".git")}`, `--work-tree=${dir}`];
   const [gitDir, common] = must([...at, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).split("\n") as [string, string];
@@ -360,10 +365,11 @@ function requireCleanCheckout(dir: string, found: Found): string {
   if (changed.length > 0) throw new Keep(`uncommitted changes to ${short(changed)}`);
   // Git names a nested checkout as one directory. It gets its own proof.
   const notNested = (path: string) => !(path.endsWith("/") && found.checkouts.includes(join(dir, path.slice(0, -1))));
-  const untracked = entries.map((entry) => entry.slice(3)).filter(notNested);
+  const only = (path: string) => notNested(path) && !loose.has(join(dir, path));
+  const untracked = entries.map((entry) => entry.slice(3)).filter(only);
   if (untracked.length > 0) throw new Keep(`untracked ${short(untracked)}`);
   // Ignored files are normally rebuildable. A .brain is not: aihero-support ignores real records there.
-  const records = must([...at, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ":(top,glob)**/.brain/**"]).split("\0").filter(Boolean).filter(notNested);
+  const records = must([...at, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ":(top,glob)**/.brain/**"]).split("\0").filter(Boolean).filter(only);
   if (records.length > 0) throw new Keep(`ignored records in .brain: ${short(records)}`);
   return real(common) ?? common;
 }
@@ -400,7 +406,8 @@ function requireRepoElsewhere(gitDir: string, hasCheckout: boolean, top: string,
   requireElsewhere(gitDir, tips, root);
 }
 
-function prove(top: string, root: string): Found {
+/** Also returns the sessions only this folder has. */
+function prove(top: string, root: string): Found & { readonly loose: ReadonlySet<string> } {
   const found = walk(top);
   const reasons = [...found.held, ...found.mounted, ...found.reasons];
   const attempt = <A>(dir: string, check: () => A): A | undefined => {
@@ -411,20 +418,30 @@ function prove(top: string, root: string): Found {
     }
   };
   // A tracked fixture that looks like a transcript is git's business; a copied-in session file is not.
-  const tracked = new Map<string, Set<string>>();
+  const tracked = new Map<string, Map<string, string>>();
   const trackedIn = (owner: string) => {
-    const known = tracked.get(owner) ?? new Set((git([`--git-dir=${join(owner, ".git")}`, `--work-tree=${owner}`, "ls-files", "-z"]) ?? "").split("\0"));
+    const known = tracked.get(owner) ?? new Map((git([`--git-dir=${join(owner, ".git")}`, `--work-tree=${owner}`, "ls-files", "-s", "-z"]) ?? "").split("\0").filter(Boolean).map((entry) => {
+      const cut = entry.indexOf("\t");
+      return [entry.slice(cut + 1), entry.split(" ")[1]!] as const;
+    }));
     tracked.set(owner, known);
     return known;
   };
+  const loose = new Set<string>();
   for (const path of found.sessions) {
     const owner = found.checkouts.filter((dir) => inside(path, dir)).sort((a, b) => b.length - a.length)[0];
-    if (!owner || !trackedIn(owner).has(relative(owner, path))) reasons.push(`agent transcript at ${relative(top, path)}`);
+    const blob = owner && trackedIn(owner).get(relative(owner, path));
+    const plain = lstatSync(path).isFile();
+    // Tracked: the checkout must be clean and its commits elsewhere, so that copy is enough. Unless a filter (LFS) stores something
+    // else than these bytes.
+    if (blob !== undefined && !(request.sessions && plain && blobOf(path, blob.length) !== blob)) continue;
+    if (request.sessions && plain) loose.add(path);
+    else reasons.push(`agent transcript at ${relative(top, path)}`);
   }
   if (reasons.length === 0) {
     const used = new Set<string>();
     for (const dir of found.checkouts) attempt(dir, () => {
-      const common = requireCleanCheckout(dir, found);
+      const common = requireCleanCheckout(dir, found, loose);
       used.add(common);
       if (inside(common, top)) {
         // Its commits are proved below. A repo the walk did not recognise would slip through unproved.
@@ -441,7 +458,80 @@ function prove(top: string, root: string): Found {
     }
   }
   if (reasons.length > 0) throw new Keep(reasons.slice(0, REASONS_SHOWN).join("; ") + (reasons.length > REASONS_SHOWN ? `; and ${reasons.length - REASONS_SHOWN} more` : ""));
-  return found;
+  return { ...found, loose };
+}
+
+// ---- agent sessions ----
+
+function digest(path: string, hash = createHash("sha256")): string {
+  const buffer = Buffer.allocUnsafe(1048576);
+  const fd = openSync(path, "r");
+  try { for (let size = readSync(fd, buffer); size > 0; size = readSync(fd, buffer)) hash.update(buffer.subarray(0, size)); }
+  finally { closeSync(fd); }
+  return hash.digest("hex");
+}
+/** The id git would give these very bytes. */
+const blobOf = (path: string, idLength: number) => digest(path, createHash(idLength === 64 ? "sha256" : "sha1").update(`blob ${lstatSync(path).size}\0`));
+function sync(path: string) {
+  const fd = openSync(path, "r");
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+/** Where clone removal keeps rescued transcripts too. One folder per scratch folder, so a retry finds what it copied before. */
+const sessionsDir = () => join(homeOf(), ".local/state/transcript-rescue", `scratch-${request.slug}-${basename(request.path)}`);
+
+/** When the last backup began that finished, and took the copies to another machine. The backup writes it (an ISO time).
+ * Without it a copy on the same disk would be the only one left (Hoover, 2026-12-27). */
+function offsiteSince(): number {
+  try { return Date.parse(readFileSync(join(dirname(sessionsDir()), ".offsite-since"), "utf8").trim()); } catch { return NaN; }
+}
+
+/** Copies each session out and reads the copy back. One session used to keep a whole folder of checkouts (54 on one host, 2026-12-27).
+ * Returns when the newest copy got its place. */
+function saveSessions(top: string, sessions: ReadonlySet<string>): number {
+  // A link on the way could lead back into the folder that goes, or into a held one.
+  const safe = (at: string) => { if (isHeld(at) || at.split(sep).some((part) => heldList().names.has(part)) || inside(at, top) || inside(at, request.path)) throw new Keep(`cannot copy its agent sessions to ${sessionsDir()}`); };
+  safe(sessionsDir());
+  safe(real(dirname(sessionsDir())) ?? "/");
+  mkdirSync(sessionsDir(), { recursive: true, mode: 0o700 });
+  safe(realpathSync(sessionsDir()));
+  const copied = new Map<string, Stats>();
+  let newest = 0;
+  const folders = new Set<string>();
+  const unchanged = (path: string, before: Stats) => {
+    const now = lstat(path);
+    if (now?.ino !== before.ino || now.size !== before.size || now.mtimeMs !== before.mtimeMs || now.ctimeMs !== before.ctimeMs) throw new Keep(`agent transcript at ${relative(top, path)} changed while it was copied`);
+  };
+  for (const from of sessions) {
+    if (Date.now() > deadline) throw new Keep("copying its agent sessions ran out of time; the next try goes on from there");
+    const label = relative(top, from);
+    const before = lstatSync(from);
+    const sum = digest(from);
+    let to = join(sessionsDir(), label);
+    // A copy of an older state stays; this one goes beside it.
+    if (lstat(to) && !(lstatSync(to).isFile() && digest(to) === sum)) to += `.${sum.slice(0, 16)}`;
+    if (!lstat(to)) {
+      mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
+      const part = `${to}.part`;
+      rmSync(part, { force: true });  // from a run that was killed
+      copyFileSync(from, part, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      chmodSync(part, 0o600);
+      utimesSync(part, before.atime, before.mtime);
+      sync(part);
+      linkSync(part, to);  // never replaces what another close put there
+      rmSync(part);
+    }
+    if (!lstatSync(to).isFile() || digest(to) !== sum) throw new Keep(`the copy of the agent transcript at ${label} differs from it`);
+    unchanged(from, before);
+    copied.set(from, before);
+    newest = Math.max(newest, lstatSync(to).ctimeMs);
+    // Also for a copy found here: the run that made it may have died before this.
+    for (let dir = dirname(to); inside(dir, join(homeOf(), ".local")) && !folders.has(dir); dir = dirname(dir)) folders.add(dir);
+  }
+  for (const dir of folders) sync(dir);
+  // A writer may have come and gone while later ones were copied.
+  for (const [from, before] of copied) unchanged(from, before);
+  return newest;
 }
 
 // ---- the row's processes ----
@@ -550,9 +640,16 @@ function decide(): Verdict {
     clearStaleProofs(realRoot);
     requireUnused(top, [top, path]);
     requireNotLent(top, realRoot);
-    const { files, bytes } = prove(top, realRoot);
+    const { files, bytes, loose } = prove(top, realRoot);
     requireUnused(top, [top, path]);
-    return { result: "proved", files, bytes };
+    if (loose.size === 0) return { result: "proved", files, bytes };
+    // Last: a folder that stays for another reason must not get a copy at every sweep.
+    if (request.sessions === "copy") {
+      const newest = saveSessions(top, loose);
+      if (!(offsiteSince() > newest)) throw new Keep(`${loose.size} agent session file${loose.size === 1 ? "" : "s"} copied to ${sessionsDir()}; the folder goes once a backup has them on another machine too`);
+      requireUnused(top, [top, path]);
+    }
+    return { result: "proved", files, bytes, sessions: { count: loose.size, dir: sessionsDir() } };
   }
   // Command lines still say the old name, which a restored row may be using again.
   requireUnused(top, []);

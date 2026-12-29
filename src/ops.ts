@@ -1115,7 +1115,7 @@ const settleScratch = (dir: string, name: string, { takeover = false, dryRun = f
     temporary: [...TEMP_ROOTS, "/var/tmp", "/dev/shm", tmpdir(), join(env.home, ".cache"), ...roots.filter(at => at !== scratchRoot(env.home)).map(at => dirname(at)), ...(row.clone ? [row.cwd] : [])],
     clones: project.agents.filter(other => other.name !== name && other.machine === "local" && other.clone).map(other => other.cwd) };
   const script = (action: "prove" | "remove") => Effect.gen(function* () {
-    const run = yield* proc.run(process.execPath, ["--import", import.meta.resolve("tsx"), SCRATCH_REMOVE_FILE], { cwd: "/", timeoutMs: SCRATCH_REMOVE_TIMEOUT_MS, input: JSON.stringify({ action, ...request }) });
+    const run = yield* proc.run(process.execPath, ["--import", import.meta.resolve("tsx"), SCRATCH_REMOVE_FILE], { cwd: "/", timeoutMs: SCRATCH_REMOVE_TIMEOUT_MS, input: JSON.stringify({ action, ...request, sessions: dryRun ? "count" : "copy" }) });
     return yield* decodeWith(() => decodeScratchVerdict(run.stdout), null);
   });
   const remove = script("remove").pipe(Effect.map(verdict => verdict.result === "proved" ? kept("the removal answered with a proof") : verdict));
@@ -1140,6 +1140,7 @@ const settleScratch = (dir: string, name: string, { takeover = false, dryRun = f
     if (open) return kept(open);
     const proof = yield* script("prove");
     if (proof.result !== "proved" || dryRun) return proof;
+    if (proof.sessions) copied.push(`${proof.sessions.count} agent session file${proof.sessions.count === 1 ? "" : "s"} copied out of scratch: ${proof.sessions.dir}`);
     // Finished packets keep their evidence: copy it out and point the packet at the copy.
     const saved = yield* whileUnchanged(current => {
       const files = packetFilesIn(current, path).filter(({ packet, file }) => TERMINAL_PACKET_STATES.includes(packet.state) && existsSync(file));

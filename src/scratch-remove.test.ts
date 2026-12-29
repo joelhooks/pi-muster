@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -477,6 +477,170 @@ describe("a closed row's scratch folder", () => {
     s.kept(/agent transcript at repo\/test\/sessions\/b\.jsonl$/);
     rmSync(join(repo, "test/sessions/b.jsonl"));
     s.removed();
+  });
+
+  describe("agent sessions, when the caller has them copied", () => {
+    const copy = { sessions: "copy" };
+    const SESSION = `{"type":"session","version":3,"id":"x"}\n`;
+    const put = (dir: string, file: string, text = SESSION) => { mkdirSync(dirname(join(dir, file)), { recursive: true }); writeFileSync(join(dir, file), text); };
+    const store = (s: ReturnType<typeof setup>) => join(s.home, ".local/state/transcript-rescue/scratch-proj-worker-1a2b3c4d");
+    const files = (dir: string): string[] => existsSync(dir) ? readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name).slice(dir.length + 1)).sort() : [];
+
+    /** A backup that began a moment from now, so it has every copy made so far. */
+    const backedUp = (s: ReturnType<typeof setup>, at = Date.now() + 60_000) => put(dirname(store(s)), ".offsite-since", `${new Date(at).toISOString()}\n`);
+
+    it("lets the folder go only after a backup that began later than the last copy", () => {
+      const s = setup();
+      put(s.path, "run/a.jsonl");
+      const waits = /^1 agent session file copied to .*scratch-proj-worker-1a2b3c4d; the folder goes once a backup/;
+      s.kept(waits, copy);
+      backedUp(s, Date.now() - 60_000);
+      s.kept(waits, copy);
+      put(dirname(store(s)), ".offsite-since", "soon");
+      s.kept(waits, copy);
+      backedUp(s);
+      s.removed(copy);
+      expect(files(store(s))).toEqual(["run/a.jsonl"]);
+    });
+
+    it("copies sessions into the home folder from a scratch place away from it, and reads the backup time there", () => {
+      const s = setup();
+      const root = join(s.home, "disk/scratch/muster");
+      const path = join(root, "proj/worker-1a2b3c4d");
+      const away = { ...copy, path, root, home: s.home };
+      remember(s.home, root);
+      put(path, "run/a.jsonl");
+      expect(s.ask("prove", away)).toMatchObject({ result: "kept", why: expect.stringMatching(/the folder goes once a backup/) });
+      expect(files(store(s))).toEqual(["run/a.jsonl"]);
+      expect(existsSync(join(s.home, "disk/.local"))).toBe(false);
+      backedUp(s);
+      expect(s.ask("prove", away)).toMatchObject({ result: "proved", sessions: { count: 1, dir: store(s) } });
+    });
+
+    it("copies every kind out, also from inside a checkout, and then lets the folder go", () => {
+      const s = setup();
+      const repo = s.clone();
+      writeFileSync(join(repo, ".git/info/exclude"), "out/\n.brain/runs/\n");
+      put(s.path, ".pi/agent/sessions/--x--/a.jsonl", "{}");
+      put(s.path, ".local/share/opencode/opencode.db", "db");
+      put(s.path, "run/old.jsonl.zst", "z");
+      put(repo, "new.jsonl");
+      put(repo, "out/run.jsonl");
+      put(repo, ".brain/runs/r.jsonl");
+      put(s.path, "plain.txt", "not a session");
+      utimesSync(join(s.path, "run/old.jsonl.zst"), 1000, 1000);
+      backedUp(s);
+      expect(s.ask("prove", copy)).toMatchObject({ result: "proved", sessions: { count: 6, dir: store(s) } });
+      s.removed(copy);
+      expect(files(store(s))).toEqual([".local/share/opencode/opencode.db", ".pi/agent/sessions/--x--/a.jsonl", "repo/.brain/runs/r.jsonl", "repo/new.jsonl", "repo/out/run.jsonl", "run/old.jsonl.zst"]);
+      expect(readFileSync(join(store(s), "repo/new.jsonl"), "utf8")).toBe(SESSION);
+      expect(statSync(join(store(s), "run/old.jsonl.zst")).mtimeMs).toBe(1_000_000);
+      expect(statSync(join(store(s), "run/old.jsonl.zst")).mode & 0o777).toBe(0o600);
+    });
+
+    it("only counts them in a dry run", () => {
+      const s = setup();
+      put(s.path, "run/a.jsonl");
+      expect(s.ask("prove", { sessions: "count" })).toMatchObject({ result: "proved", sessions: { count: 1, dir: store(s) } });
+      expect(existsSync(join(s.home, ".local"))).toBe(false);
+    });
+
+    it("copies nothing while something else keeps the folder", () => {
+      const s = setup();
+      const repo = s.clone();
+      put(s.path, "run/a.jsonl");
+      put(repo, "unsaved.ts", "x");
+      s.kept(/^repo: untracked unsaved\.ts$/, copy);
+      rmSync(join(repo, "unsaved.ts"));
+      s.commit(repo);
+      s.kept(/not in the source repo or on a remote/, copy);
+      hold(s.home, { neverLook: ["private-lists"] });
+      mkdirSync(join(s.path, "private-lists"));
+      s.kept(/private-lists is held/, copy);
+      expect(existsSync(join(s.home, ".local"))).toBe(false);
+    });
+
+    it("does not copy again what an earlier try copied, and never overwrites an older state", () => {
+      const s = setup();
+      put(s.path, "run/a.jsonl");
+      backedUp(s);
+      s.ask("prove", copy);
+      const inode = statSync(join(store(s), "run/a.jsonl")).ino;
+      s.ask("prove", copy);
+      expect(files(store(s))).toEqual(["run/a.jsonl"]);
+      expect(statSync(join(store(s), "run/a.jsonl")).ino).toBe(inode);
+      put(s.path, "run/a.jsonl", `${SESSION}more\n`);
+      s.removed(copy);
+      expect(files(store(s))).toEqual(["run/a.jsonl", expect.stringMatching(/^run\/a\.jsonl\.[0-9a-f]{16}$/)]);
+      expect(files(store(s)).map((file) => readFileSync(join(store(s), file), "utf8"))).toEqual([SESSION, `${SESSION}more\n`]);
+    });
+
+    it("keeps the folder when a copy cannot be written, or the session is not a plain file", () => {
+      const s = setup();
+      put(s.path, "run/a.jsonl");
+      put(s.home, ".local/state/transcript-rescue", "in the way");
+      s.kept(/./, copy);
+      const pipe = setup();
+      mkdirSync(join(pipe.path, ".codex/sessions"), { recursive: true });
+      execFileSync("mkfifo", [join(pipe.path, ".codex/sessions/live")]);
+      pipe.kept(/agent transcript at \.codex\/sessions\/live/, copy);
+    });
+
+    it("needs no copy of a tracked one in a clean checkout, and still sees an edit to it", () => {
+      const s = setup();
+      put(s.source, "test/sessions/a.jsonl");
+      sh(s.source, "add", "-A");
+      sh(s.source, "commit", "-q", "-m", "fixture");
+      const repo = s.clone();
+      put(repo, "test/sessions/a.jsonl", `${SESSION}edited\n`);
+      s.kept(/uncommitted changes to test\/sessions\/a\.jsonl/, copy);
+      put(repo, "test/sessions/a.jsonl");
+      s.removed(copy);
+      expect(existsSync(join(s.home, ".local"))).toBe(false);
+    });
+
+    it("copies a tracked one when a filter stores something else than its bytes", () => {
+      const s = setup();
+      put(s.source, ".gitattributes", "*.jsonl filter=pointer\n");
+      put(s.source, "run/a.jsonl", "pointer\n");
+      sh(s.source, "add", "-A");
+      sh(s.source, "commit", "-q", "-m", "stored elsewhere");
+      backedUp(s);
+      const repo = s.clone();
+      sh(repo, "config", "filter.pointer.clean", "echo pointer");
+      put(repo, "run/a.jsonl");
+      sh(repo, "add", "run/a.jsonl");
+      expect(sh(repo, "status", "--porcelain")).toBe("");
+      s.removed(copy);
+      expect(readFileSync(join(store(s), "repo/run/a.jsonl"), "utf8")).toBe(SESSION);
+    });
+
+    it("never writes the copies into the folder that goes, or into a held one", () => {
+      const back = setup();
+      put(back.path, "run/a.jsonl");
+      mkdirSync(join(back.path, "in"));
+      mkdirSync(join(back.home, ".local/state"), { recursive: true });
+      symlinkSync(join(back.path, "in"), join(back.home, ".local/state/transcript-rescue"));
+      back.kept(/cannot copy its agent sessions/, copy);
+      expect(files(join(back.path, "in"))).toEqual([]);
+
+      const held = setup();
+      put(held.path, "run/a.jsonl");
+      hold(held.home, { neverLook: ["transcript-rescue"] });
+      held.kept(/cannot copy its agent sessions/, copy);
+      hold(held.home, { neverLook: [store(held)] });
+      held.kept(/cannot copy its agent sessions/, copy);
+      expect(existsSync(join(held.home, ".local"))).toBe(false);
+    });
+
+    it("finishes after a run that was killed in the middle of a copy", () => {
+      const s = setup();
+      put(s.path, "run/a.jsonl");
+      put(store(s), "run/a.jsonl.part", "half");
+      backedUp(s);
+      s.removed(copy);
+      expect(files(store(s))).toEqual(["run/a.jsonl"]);
+    });
   });
 
   it("keeps an ignored record under .brain, but not other ignored files", () => {

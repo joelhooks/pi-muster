@@ -1305,7 +1305,9 @@ export const decodeToolLoadout = Schema.decodeUnknownSync(Schema.Struct({ declar
 const ScratchVerdict = Schema.Union([
   Schema.Struct({ result: Schema.Literal("absent") }),
   Schema.Struct({ result: Schema.Literal("kept"), why: Schema.String }),
-  Schema.Struct({ result: Schema.Literal("proved"), files: Schema.Number, bytes: Schema.Number }),
+  Schema.Struct({ result: Schema.Literal("proved"), files: Schema.Number, bytes: Schema.Number,
+    /** Agent sessions only this folder had, and where their copies are (in a dry run: would be). */
+    sessions: Schema.optionalKey(Schema.Struct({ count: Schema.Number, dir: Schema.String })) }),
   Schema.Struct({ result: Schema.Literal("removed"), files: Schema.Number, bytes: Schema.Number }),
 ]);
 export type ScratchVerdict = typeof ScratchVerdict.Type;
