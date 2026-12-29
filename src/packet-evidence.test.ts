@@ -86,6 +86,7 @@ describe("packet evidence decisions", () => {
     expect(brief).not.toContain("�");
     expect(brief).toContain("[cut:");
     expect(brief).toContain("What was not tested?");
+    expect(brief).toContain("Mark every finding BLOCKER or NOTE.");
   });
 });
 

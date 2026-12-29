@@ -136,6 +136,8 @@ Read only this file and run nothing. It can be longer than one read: keep readin
 2. What could still be wrong while every check passes?
 3. What was not tested?
 
+Mark every finding BLOCKER or NOTE. A BLOCKER has either exact steps that make this change fail (what goes in, what happens, what should happen), or a quoted line that breaks the lane brief or a security, privacy, money or data-loss rule. The owner runs the steps; if nothing fails, it becomes a NOTE. Style, naming, "could be cleaner" and unproven worries are NOTEs. Report everything now: a second round looks only at the blockers and at what changed since.
+
 ${cappedSection(`## Lane brief${input.briefPath ? `: ${input.briefPath}` : ""}\n\n${input.brief ?? "No lane brief recorded."}`, limits.brief, `\n[cut: lane brief capped at ${kib(limits.brief)}]\n`)}
 
 ## Packet report
