@@ -27,7 +27,7 @@ import { createComms, catalogCommsSender } from "./comms.ts";
 import { commsDoctor, commsDoctorText } from "./comms-doctor.ts";
 import { RATKING_MESSAGE, RatkingComms, SEND_RETRY_DELAYS_MS, ratkingInbound, ratkingLoaded, ratkingTarget, registeredCatalogs, sendDeskRatking, subscribedSwitchboards } from "./comms-ratking.ts";
 import {
-  agentClose,
+  agentClose, endFinishedLanes,
   agentLaunch,
   launchResultText,
   finishRestart,
@@ -770,7 +770,8 @@ export default function muster(host: ExtensionAPI) {
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const { project, ...rest } = params;
-      return run(ctx, signal, agentClose(projectDir(ctx, project), rest), (result) =>
+      const dir = projectDir(ctx, project);
+      return run(ctx, signal, agentClose(dir, rest).pipe(Effect.flatMap(result => Effect.map(endFinishedLanes(dir), ended => ({ ...result, notes: [...result.notes, ...ended] })))), (result) =>
         [
           `${result.row.name} closed.`,
           ...result.notes,
@@ -834,7 +835,8 @@ export default function muster(host: ExtensionAPI) {
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const { project, ...rest } = params;
-      const rendered = await run(ctx, signal, packetLand(projectDir(ctx, project), rest), (result) =>
+      const dir = projectDir(ctx, project);
+      const rendered = await run(ctx, signal, packetLand(dir, rest).pipe(Effect.flatMap(result => Effect.map(endFinishedLanes(dir), ended => ({ ...result, notes: [...result.notes, ...ended] })))), (result) =>
         [`Packet ${result.packet.id.slice(0, 12)} ${result.packet.state}${result.packet.landedAs ? ` as ${result.packet.landedAs}` : ""}${result.packet.attested ? " (attested)" : ""}. ${result.note}`, ...result.notes].join("\n"),
       );
       if ("isError" in rendered && rendered.content.some(item => /^GuardFailed: (?:run packet_verify (?!on peon-)|.* does not match packet )/.test(item.text))) {

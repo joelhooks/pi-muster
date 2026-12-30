@@ -7349,6 +7349,8 @@ const closeFinishedWorkers = (dir: string, panes: readonly PaneInfo[], sources: 
  */
 export const LANE_FINISHED_CLOSE_MS = 2 * 60 * 60_000;
 export const LANE_PARKED_ALARM_MS = 24 * 60 * 60_000;
+/** An open lane with no packets and no live rows closes after this long. lane_open brings it back with its goal. */
+export const LANE_EMPTY_CLOSE_MS = 72 * 60 * 60_000;
 export const CLONE_OUTLIVED_MS = 24 * 60 * 60_000;
 export const CLONE_LIMIT_WARN = 10;
 export const CLONE_LIMIT_ALARM = 20;
@@ -7370,8 +7372,9 @@ export interface LifecycleContext {
   readonly parked: ReadonlySet<string>;
 }
 export interface LifecyclePlan {
-  /** `retry` marks a draining lane: its owner already asked lane_close, which waited only on rows and packets. */
-  readonly closeLanes: readonly { readonly slug: string; readonly finishedAt: number; readonly retry: boolean }[];
+  /** `retry` marks a draining lane: its owner already asked lane_close, which waited only on rows and packets. `empty`
+   * marks a lane that never had a packet. */
+  readonly closeLanes: readonly { readonly slug: string; readonly finishedAt: number; readonly retry: boolean; readonly empty?: true }[];
   readonly alarms: readonly LifecycleAlarm[];
   /** Keys this pass could not judge (a clone it could not inspect): the last pass's memory stands. */
   readonly keep: readonly string[];
@@ -7387,7 +7390,7 @@ const latestMs = (times: readonly string[]) => Math.max(...times.map(at => Date.
  * stayed open this pass.
  */
 export function lifecyclePlan(project: Project, owner: string, nowMs: number, presence: ReadonlyMap<string, boolean | null>, holds: ReadonlyMap<string, string>, context: LifecycleContext = { liveTerminals: new Set(), parked: new Set() }): LifecyclePlan {
-  const closeLanes: { slug: string; finishedAt: number; retry: boolean }[] = [];
+  const closeLanes: { slug: string; finishedAt: number; retry: boolean; empty?: true }[] = [];
   const alarms: LifecycleAlarm[] = [];
   const keep: string[] = [];
   // lane_deliver records proven or waived on a closed lane too, so a lane owed a proof closes like any other and its
@@ -7399,6 +7402,11 @@ export function lifecyclePlan(project: Project, owner: string, nowMs: number, pr
     const packets = project.packets.filter(packet => packet.lane === lane.slug);
     const live = rows.some(row => row.state !== "closed");
     const call = `lane_close ${JSON.stringify({ slug: lane.slug })}`;
+    const others = [...new Set(rows.filter(row => row.owner !== owner).map(ownerLabel))];
+    // With its root terminal gone, a close changes the catalog alone, so any pass may end a finished lane, whoever launched
+    // its rows: 81 lanes with nobody and nothing open stood open fleet-wide, most waiting on a session that had moved on
+    // (2026-12-30). While the root pane lives, only its own session closes it, because somebody may be typing there.
+    const rootGone = !lane.root || !context.liveTerminals.has(lane.root.terminalId);
     if (!live && packets.length && packets.every(packet => TERMINAL_PACKET_STATES.includes(packet.state))) {
       // Finished when both last happened: the last packet outcome and the last row close.
       const finishedAt = latestMs([...packets.map(packet => packet.updatedAt), ...rows.map(row => row.updatedAt)]);
@@ -7406,13 +7414,9 @@ export function lifecyclePlan(project: Project, owner: string, nowMs: number, pr
       // asked again (fleet-desk census, 2026-12-14: 70 lanes, 62 in drovr). It needs no 2 h wait.
       const retry = lane.state === "draining";
       if (!retry && nowMs - finishedAt < LANE_FINISHED_CLOSE_MS) continue;
-      const others = [...new Set(rows.filter(row => row.owner !== owner).map(ownerLabel))];
-      // Another session's lane is closed only when its intent is on record (draining) and lane_close touches no pane:
-      // with its root terminal gone, the close changes the catalog alone.
-      const rootGone = !lane.root || !context.liveTerminals.has(lane.root.terminalId);
-      const closes = rows.length > 0 && (!others.length || (retry && rootGone));
+      const closes = rootGone || (rows.length > 0 && !others.length);
       if (closes) closeLanes.push({ slug: lane.slug, finishedAt, retry });
-      else alarms.push({ key: `lane:${lane.slug}`, kind: retry ? "draining" : "finished", text: `lane finished but ${lane.state}: ${lane.slug}: every row closed and all ${packets.length} packets terminal ${hoursAgo(nowMs, finishedAt)} ago; ${others.length ? `rows belong to ${others.join(", ")}${retry ? " and its root pane is still open" : ""}` : "it has no rows"}, so this pass leaves it; close it: ${call}` });
+      else alarms.push({ key: `lane:${lane.slug}`, kind: retry ? "draining" : "finished", text: `lane finished but ${lane.state}: ${lane.slug}: every row closed and all ${packets.length} packets terminal ${hoursAgo(nowMs, finishedAt)} ago; ${others.length ? `rows belong to ${others.join(", ")} and its root pane is still open` : "it has no rows and its root pane is still open"}, so this pass leaves it; close it: ${call}` });
       if (owed.has(lane.slug)) alarms.push({
         key: `deliver:${lane.slug}`, kind: `owed: ${lane.delivery}`,
         text: `lane ${closes ? "closes" : "finished"} owing a live proof: ${lane.slug} is ${lane.delivery} since ${hoursAgo(nowMs, Date.parse(lane.deliveryAt ?? lane.updatedAt))} ago${closes ? "; closing drops it from the flow line, so this is the reminder" : ""}; record it: lane_deliver ${JSON.stringify({ slug: lane.slug, stage: "proven", evidence: "<what you saw live>" })} (or stage "waived" with why)`,
@@ -7421,7 +7425,8 @@ export function lifecyclePlan(project: Project, owner: string, nowMs: number, pr
     }
     if (!packets.length && !live) {
       const since = latestMs([lane.openedAt ?? lane.createdAt, lane.updatedAt, ...rows.map(row => row.updatedAt)]);
-      if (nowMs - since >= LANE_PARKED_ALARM_MS) alarms.push({ key: `lane:${lane.slug}`, kind: "parked", text: `lane idle: ${lane.slug} has no packets and no live rows for ${hoursAgo(nowMs, since)}; it may be parked work. If it is done: ${call}` });
+      if (nowMs - since >= LANE_EMPTY_CLOSE_MS && (rootGone || (rows.length > 0 && !others.length))) closeLanes.push({ slug: lane.slug, finishedAt: since, retry: lane.state === "draining", empty: true });
+      else if (nowMs - since >= LANE_PARKED_ALARM_MS) alarms.push({ key: `lane:${lane.slug}`, kind: "parked", text: `lane idle: ${lane.slug} has no packets and no live rows for ${hoursAgo(nowMs, since)}; ${rootGone ? `it closes by itself after ${LANE_EMPTY_CLOSE_MS / 3_600_000}h, and lane_open brings it back` : "its root pane is still open, so it stays"}. If it is done: ${call}` });
     }
   }
   const hosts = new Map<string, { machine: string; source: string; rows: AgentRow[] }>();
@@ -7511,6 +7516,28 @@ export function freshLifecycleAlarms(prior: Readonly<Record<string, string>>, al
 export const LIFECYCLE_ALARMS_PER_CLASS = 10;
 const LIFECYCLE_CLASS_LABEL: Record<string, string> = { lane: "lane", deliver: "owed-proof", packet: "stale-packet", clone: "outlived-clone", limit: "clone-limit" };
 
+type EndingLane = LifecyclePlan["closeLanes"][number];
+const endedLane = ({ slug, finishedAt, retry, empty }: EndingLane, now: number) =>
+  `${empty ? `empty lane ${slug}` : retry ? `draining lane ${slug} (close retried)` : `finished lane ${slug}`}: ${empty
+    ? `no packets and no live rows for ${hoursAgo(now, finishedAt)}; lane_open ${JSON.stringify({ slug })} brings it back`
+    : `every row closed and every packet terminal ${hoursAgo(now, finishedAt)} ago`}`;
+/** Close one lane the plan ends. Null when it closed; otherwise why it did not. */
+const endLane = (dir: string, lane: EndingLane, now: number, notes: string[]) => Effect.gen(function* () {
+  const result = yield* laneClose(dir, lane.slug).pipe(Effect.result);
+  if (result._tag === "Success" && result.success.closed) { notes.push(`closed ${endedLane(lane, now)}; ${result.success.paneNote ?? ""}`.trim()); return null; }
+  return result._tag === "Success" ? `still pending: ${result.success.pending.join(", ")}` : result.failure.message.split("\n")[0]!.slice(0, 300);
+});
+
+/** End the lanes that are over, without a whole owner pass. packet_land and agent_close call it, so lanes need no upkeep
+ * even where nobody runs project_status. It never fails its caller; the next pass says what it could not close. */
+export const endFinishedLanes = (dir: string) => Effect.gen(function* () {
+  const env = yield* MusterEnv;
+  const now = env.now().getTime(), notes: string[] = [];
+  const plan = lifecyclePlan(yield* load(dir), env.sessionId, now, new Map(), new Map(), { liveTerminals: new Set((yield* paneList()).map(pane => pane.terminal_id)), parked: new Set() });
+  for (const lane of plan.closeLanes) yield* endLane(dir, lane, now, notes);
+  return notes;
+}).pipe(Effect.orElseSucceed(() => [] as string[]));
+
 const lifecycleSweep = (dir: string, act: boolean, panes: readonly PaneInfo[], presence: ReadonlyMap<string, boolean | null>, holds: ReadonlyMap<string, string>) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const project = yield* load(dir);
@@ -7519,13 +7546,11 @@ const lifecycleSweep = (dir: string, act: boolean, panes: readonly PaneInfo[], p
   const plan = lifecyclePlan(project, env.sessionId, now, presence, holds, { liveTerminals: new Set(panes.map(pane => pane.terminal_id)), parked: parkedOnJoel(project, desk) });
   const notes: string[] = [];
   const alarms = [...plan.alarms];
-  for (const { slug, finishedAt, retry } of plan.closeLanes) {
-    const age = hoursAgo(now, finishedAt);
-    const what = retry ? `draining lane ${slug} (close retried)` : `finished lane ${slug}`;
-    if (!act) { notes.push(`would close ${what}: every row closed and every packet terminal ${age} ago (preview; act: false)`); continue; }
-    const result = yield* laneClose(dir, slug).pipe(Effect.result);
-    if (result._tag === "Success" && result.success.closed) { notes.push(`closed ${what}: every row closed and every packet terminal ${age} ago; ${result.success.paneNote ?? ""}`.trim()); continue; }
-    const why = result._tag === "Success" ? `still pending: ${result.success.pending.join(", ")}` : result.failure.message.split("\n")[0]!.slice(0, 300);
+  for (const lane of plan.closeLanes) {
+    const { slug } = lane;
+    if (!act) { notes.push(`would close ${endedLane(lane, now)} (preview; act: false)`); continue; }
+    const why = yield* endLane(dir, lane, now, notes);
+    if (why === null) continue;
     alarms.push({ key: `lane:${slug}`, kind: `close failed: ${alarmKind(why)}`, text: `lane finished but open: ${slug}: the owner pass could not close it: ${why}; close by hand: lane_close ${JSON.stringify({ slug })}` });
   }
   const prior = readLifecycleMemory(dir);

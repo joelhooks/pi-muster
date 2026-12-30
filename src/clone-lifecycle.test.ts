@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  CLONE_LIMIT_ALARM, CLONE_LIMIT_WARN, CLONE_OUTLIVED_MS, FINISHED_WORKER_IDLE_MS, LANE_FINISHED_CLOSE_MS, LANE_PARKED_ALARM_MS, STALE_PACKET_WAITS,
+  CLONE_LIMIT_ALARM, CLONE_LIMIT_WARN, CLONE_OUTLIVED_MS, FINISHED_WORKER_IDLE_MS, LANE_EMPTY_CLOSE_MS, LANE_FINISHED_CLOSE_MS, LANE_PARKED_ALARM_MS, endFinishedLanes, STALE_PACKET_WAITS,
   agentClose, agentLaunchForeground, alarmKind, freshLifecycleAlarms, laneClose, laneOpen, lifecyclePlan, packetLand, packetReport, packetVerify, projectOpen, projectStatus,
 } from "./ops.ts";
 import type { AgentRow, Lane, Packet, Project } from "./domain.ts";
@@ -84,7 +84,17 @@ describe("owner pass closes finished lanes", () => {
     expect((await f.lane()).state).toBe("closed");
   });
 
-  it("alarms once for a finished lane another session's rows hold, naming lane_close, and never closes it", async () => {
+  it("ends a finished lane another session launched once its root pane is gone", async () => {
+    const f = await fixture();
+    await runWith(f.h, agentClose(f.dir, { name: "worker" }));
+    await f.edit(project => ({ ...project, lanes: project.lanes.map(lane => ({ ...lane, root: null })), agents: project.agents.map(agent => ({ ...agent, owner: "other-session", ownerName: "drovr/desk" })) }));
+    expect(await runWith(f.h, endFinishedLanes(f.dir))).toEqual([]);
+    f.advance(LANE_FINISHED_CLOSE_MS + 60_000);
+    expect((await runWith(f.h, endFinishedLanes(f.dir))).join("\n")).toContain("closed finished lane work");
+    expect((await f.lane()).state).toBe("closed");
+  });
+
+  it("alarms once for a finished lane another session's rows hold, naming lane_close, and never closes it while its pane is open", async () => {
     const f = await fixture();
     await runWith(f.h, agentClose(f.dir, { name: "worker" }));
     await f.edit(project => ({ ...project, agents: project.agents.map(agent => ({ ...agent, owner: "other-session", ownerName: "drovr/desk" })) }));
@@ -186,12 +196,14 @@ describe("lifecyclePlan lanes", () => {
     expect(lifecyclePlan(project, OWNER, T0 + 2.5 * H, none, holds).closeLanes).toEqual([]);
     expect(lifecyclePlan(project, OWNER, T0 + 3 * H, none, holds).closeLanes).toHaveLength(1);
   });
-  it("alarms instead of closing a finished lane with another session's rows, or with no rows", () => {
-    const project = projectOf([laneOf("theirs"), laneOf("bare")], [rowOf("t-w", "theirs", { owner: "other", ownerName: "drovr/desk" })], [packetOf("t-p", "theirs", "t-w"), packetOf("b-p", "bare", "nobody")]);
-    const plan = lifecyclePlan(project, OWNER, T0 + 3 * H, none, holds);
+  it("alarms instead of closing a finished lane with another session's rows, or with no rows, while its root pane is open", () => {
+    const root = { paneId: "p", terminalId: "alive", tabId: "t", openedByMuster: true };
+    const project = projectOf([laneOf("theirs", { root }), laneOf("bare", { root })], [rowOf("t-w", "theirs", { owner: "other", ownerName: "drovr/desk" })], [packetOf("t-p", "theirs", "t-w"), packetOf("b-p", "bare", "nobody")]);
+    expect(lifecyclePlan(project, OWNER, T0 + 3 * H, none, holds).closeLanes.map(lane => lane.slug)).toEqual(["theirs", "bare"]);
+    const plan = lifecyclePlan(project, OWNER, T0 + 3 * H, none, holds, { liveTerminals: new Set(["alive"]), parked: new Set() });
     expect(plan.closeLanes).toEqual([]);
     expect(plan.alarms.map(alarm => [alarm.key, alarm.kind])).toEqual([["lane:theirs", "finished"], ["lane:bare", "finished"]]);
-    expect(plan.alarms[0]!.text).toContain('rows belong to drovr/desk, so this pass leaves it; close it: lane_close {"slug":"theirs"}');
+    expect(plan.alarms[0]!.text).toContain('rows belong to drovr/desk and its root pane is still open, so this pass leaves it; close it: lane_close {"slug":"theirs"}');
     expect(plan.alarms[1]!.text).toContain("it has no rows");
   });
   it("retries a draining lane at once; another session's only when its root pane is gone", () => {
@@ -209,13 +221,17 @@ describe("lifecyclePlan lanes", () => {
     expect(plan.alarms.map(alarm => [alarm.key, alarm.kind])).toEqual([["deliver:landed", "owed: landed"]]);
     expect(plan.alarms[0]!.text).toContain('lane_deliver {"slug":"landed","stage":"proven","evidence":"<what you saw live>"}');
   });
-  it("alarms once for a lane with no packets and no live rows for 24 h, and never closes it", () => {
+  it("alarms for a lane with no packets and no live rows for 24 h, and ends it after 72 h unless its pane is open", () => {
     const project = projectOf([laneOf("parked", { openedAt: at(0) }), laneOf("fresh", { updatedAt: at(H) })], [], []);
     expect(lifecyclePlan(project, OWNER, T0 + LANE_PARKED_ALARM_MS - 1, none, holds).alarms).toEqual([]);
     const plan = lifecyclePlan(project, OWNER, T0 + LANE_PARKED_ALARM_MS, none, holds);
     expect(plan.closeLanes).toEqual([]);
     expect(plan.alarms.map(alarm => [alarm.key, alarm.kind])).toEqual([["lane:parked", "parked"]]);
-    expect(plan.alarms[0]!.text).toContain('lane idle: parked has no packets and no live rows for 24h; it may be parked work. If it is done: lane_close {"slug":"parked"}');
+    expect(plan.alarms[0]!.text).toContain('lane idle: parked has no packets and no live rows for 24h; it closes by itself after 72h, and lane_open brings it back. If it is done: lane_close {"slug":"parked"}');
+    expect(lifecyclePlan(project, OWNER, T0 + LANE_EMPTY_CLOSE_MS, none, holds).closeLanes).toEqual([{ slug: "parked", finishedAt: T0, retry: false, empty: true }]);
+    const held = projectOf([laneOf("parked", { openedAt: at(0), root: { paneId: "p", terminalId: "alive", tabId: "t", openedByMuster: true } })], [], []);
+    const kept = lifecyclePlan(held, OWNER, T0 + LANE_EMPTY_CLOSE_MS, none, holds, { liveTerminals: new Set(["alive"]), parked: new Set() });
+    expect(kept.closeLanes).toEqual([]); expect(kept.alarms[0]!.text).toContain("its root pane is still open, so it stays");
   });
 });
 
