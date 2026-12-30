@@ -20,6 +20,7 @@ import {
   buildArgv,
   compactAlarm,
   extensionsFor,
+  keepsSessionsPrivate,
   localScopeEnv,
   mintSessionId,
   profileFor,
@@ -1505,6 +1506,29 @@ const guardForeignReader = (project: Project, row: AgentRow, foreignSession: str
   return yield* input(`adopt refused before any catalog change: ${name}'s Rat King reader journal ${held}, not ${foreignSession}. A restart from the adopted Pi could not take the name (pi-ratking refuses SuccessorUnproven), and mail would stop reaching the row. Restore or restart the row from its own session instead, or have Rats Nest rebind the journal through Rat King's supported path, then adopt again`);
 });
 
+/**
+ * KITT, 2026-12-30: capture hooks send a session to the searchable store unless its environment or a mark says it's
+ * private. A Pi that already runs never gets the row's environment, so an adopt into a private project marks the session
+ * itself, on the row's machine, before the catalog moves. The folder belongs to the hooks' installer: Muster never creates
+ * it, never removes a mark, and refuses the adopt without one, because a private session that was sent can't be unsent.
+ */
+const PRIVATE_MARK_SCRIPT = `import {createHash} from 'node:crypto'; import {closeSync,fchmodSync,lstatSync,openSync} from 'node:fs'; import {homedir} from 'node:os'; import {join} from 'node:path';
+const [session,home]=process.argv.slice(1), dir=join(home||homedir(),'.joelclaw/memory-hooks/private');
+let kind; try { kind=lstatSync(dir).isDirectory() } catch {}
+if(!kind){ process.stderr.write(dir+' is missing'); process.exit(3) }
+const mark=join(dir,createHash('sha256').update(session.toLowerCase()).digest('hex'));
+try { const fd=openSync(mark,'wx',0o600); try { fchmodSync(fd,0o600) } finally { closeSync(fd) } } catch(error) { if(error.code!=='EEXIST') throw error }
+const found=lstatSync(mark);
+if(!found.isFile()||found.size!==0||found.uid!==process.getuid()||(found.mode&0o777)!==0o600){ process.stderr.write(mark+' is damaged: a mark is an empty file of mode 0600, owned by this user'); process.exit(4) }`;
+const PRIVATE_MARK = "private-mark";
+const markPrivate = (project: Pick<Project, "policy">, row: AgentRow, sessionId: string) => Effect.gen(function* () {
+  const own = row.sessionId === sessionId && row.sessionFile !== null; // Muster launched it with the row's environment
+  if (own || !keepsSessionsPrivate(project, row)) return;
+  const env = yield* MusterEnv;
+  yield* must("node", ["--input-type=module", "-e", PRIVATE_MARK_SCRIPT, sessionId, ...(row.machine === "local" ? [env.home] : [])], { cwd: "/", timeoutMs: 15_000 }).pipe(
+    Effect.mapError(error => new GuardFailed({ guard: PRIVATE_MARK, message: `${row.name} keeps its sessions private, but session ${sessionId} could not be marked private on ${row.machine}: ${error.message.slice(-300)}. Nothing was adopted. Install the capture hooks' private lock there (capture-perf/capture-perf-desk), then try again` })));
+});
+
 const readoptRow = (dir: string, row: AgentRow, pane: PaneInfo, session: { sessionFile: string; sessionId: string }, preserveState = false, audit?: string) => Effect.gen(function* () {
   const env = yield* MusterEnv;
   const adopted = yield* mutate(dir, project => Effect.gen(function* () {
@@ -1518,6 +1542,7 @@ const readoptRow = (dir: string, row: AgentRow, pane: PaneInfo, session: { sessi
     if (latest.sessionId !== session.sessionId && project.agents.some(other => other.name !== latest.name && other.state !== "closed" && other.sessionId === latest.sessionId)) {
       return yield* input("adopt refused: previous session is still bound to another row; resolve the duplicate before retrying");
     }
+    yield* markPrivate(project, latest, session.sessionId);
     const withAdoptedRow = (next: AgentRow) => movePeonOwners(withRow(project, next), latest.sessionId, next.sessionId, next.updatedAt);
     const events = [...(latest.events ?? []), ...(audit
       ? [{ type: "ADOPT_FOREIGN", at: iso(env), detail: `${latest.sessionId} -> ${session.sessionId}: ${audit}` }]
@@ -1540,6 +1565,10 @@ const readoptRow = (dir: string, row: AgentRow, pane: PaneInfo, session: { sessi
   }
   return adopted;
 });
+/** A status pass covers many rows: one that can't be marked private stays as it is and says why, and the pass goes on. */
+const readoptInPass = (row: AgentRow, readopt: ReturnType<typeof readoptRow>) => readopt.pipe(
+  Effect.map(current => ({ current, refused: undefined as string | undefined })),
+  Effect.catch(error => error._tag === "GuardFailed" && error.guard === PRIVATE_MARK ? Effect.succeed({ current: row, refused: `⚠ ${error.message}` }) : Effect.fail(error)));
 
 /**
  * Switchboard, 2026-12-06 (3n3zwaps4ezgr): the cliproxy desk ran in the project's space with no catalog row, so Joel's
@@ -1574,6 +1603,7 @@ const adoptRowless = (dir: string, project: Project, params: AgentLaunchInput) =
   const row = yield* mutate(dir, current => Effect.gen(function* () {
     if (current.agents.some(row => row.name === params.name)) return yield* input(`row ${params.name} appeared during adoption; retry`);
     if (current.agents.some(row => row.state !== "closed" && row.sessionId === foreign.sessionId)) return yield* input(`session ${foreign.sessionId} was bound during adoption; retry`);
+    yield* markPrivate(current, candidate, foreign.sessionId);
     const next: AgentRow = { ...candidate, ...foreign, pane: adoptionBinding(candidate, pane), state: yield* stepAgent(params.name, candidate.state, { type: "ADOPT" }),
       events: [{ type: "ADOPT_FOREIGN", at: iso(env), detail: `no row -> ${foreign.sessionId}: ${reason}` }] };
     return [withRow(current, next), next] as const;
@@ -1846,20 +1876,21 @@ const remoteStatusRow = (dir: string, project: Project, row: AgentRow, act: bool
   return yield* onRemote(row.machine, machine, Effect.gen(function* () {
     let pane = row.pane ? yield* locatePane(row.pane) : null;
     let current = row;
+    let refused: string | undefined;
     let action = crashAction(dir, row);
     const mine = row.owner === env.sessionId;
     const rebinding = yield* findRebinding(project, row, pane);
     const reAdoption = rebinding.kind === "none" && act && mine && READOPT_STATES.includes(row.state) ? yield* findReadoption(project, row) : undefined;
     if (rebinding.kind === "match") {
-      if (act) current = yield* readoptRow(dir, row, rebinding.pane, rebinding.session, !READOPT_STATES.includes(row.state));
+      if (act) ({ current, refused } = yield* readoptInPass(row, readoptRow(dir, row, rebinding.pane, rebinding.session, !READOPT_STATES.includes(row.state))));
       pane = rebinding.pane;
-      action = `${reboundNote(row, pane)}${act ? "" : " (preview; act: false)"}`;
+      action = refused ?? `${reboundNote(row, pane)}${act ? "" : " (preview; act: false)"}`;
     } else if (rebinding.kind === "refused") {
       action = rebinding.note;
     } else if (reAdoption) {
-      current = yield* readoptRow(dir, row, reAdoption.pane, reAdoption.session);
+      ({ current, refused } = yield* readoptInPass(row, readoptRow(dir, row, reAdoption.pane, reAdoption.session)));
       pane = reAdoption.pane;
-      action = `re-adopted ${pane.pane_id}`;
+      action = refused ?? `re-adopted ${pane.pane_id}`;
     } else if (row.pane && workingRow(row) && pane?.agent !== "pi") {
       ({ row: current, action } = yield* observeCrash(dir, row, pane, act));
     } else if (act && !pane && row.pane && PROCESS_STATES.includes(row.state) && !(yield* paneList()).some(candidate => paneProvesSession(candidate, row))) {
@@ -2153,6 +2184,8 @@ const patchRow = (dir: string, name: string, expected: AgentRow["state"] | null,
         }
         const state = yield* advance(row, events);
         const moved = rebound ? reboundEvents(row.sessionId, patch.sessionId ?? row.sessionId, iso(env), rebound) : [];
+        // The session already runs in the row's pane, so it is recorded either way: the capture export marks what the catalog lists.
+        if (moved.length) yield* markPrivate(project, row, patch.sessionId!).pipe(Effect.catch(error => Effect.logWarning(error.message)));
         const next: AgentRow = { ...(state === "interrupted" || state === "closed" ? withoutSleep(row) : row), ...patch, state, updatedAt: iso(env),
           ...(moved.length ? { events: [...(patch.events ?? row.events ?? []), ...moved] } : {}) };
         return [withRow(project, next), next] as const;
@@ -3900,6 +3933,7 @@ const restartByFork = (dir: string, project: Project, old: AgentRow, overrides: 
     old = { ...old, ...session };
     matches = panes.filter(pane => paneProvesSession(pane, old));
     if (matches.length !== 1 || matches[0]?.terminal_id !== candidate.terminal_id) return yield* input("restart refused: the supplied session does not have one proven live pane");
+    yield* markPrivate(project, recorded, session.sessionId);
   }
   if (old.state !== "closed" && old.pane) {
     const bound = panes.find(pane => pane.pane_id === old.pane?.paneId && pane.terminal_id === old.pane.terminalId);
@@ -4849,6 +4883,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
           const foreign = yield* adoptionSession(row, pane, params.session);
           if (!foreign) return yield* input(`adopt refused: pane ${pane.pane_id} is not a Pi whose live session is ${params.session}`);
           yield* guardForeignReader(project, row, foreign.sessionId);
+          yield* markPrivate(project, row, foreign.sessionId);
           return { pane, foreign };
         }) : undefined;
         const moved = yield* mutate(dir, current => Effect.gen(function* () {
@@ -7770,6 +7805,7 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
       }
       let action = crashAction(dir, row);
       let current = row;
+      let refused: string | undefined;
       const idleLive = pane?.agent === "pi" && pane.agent_status !== "working" && ["running", "silent", "nudged", "restarted"].includes(row.state);
       const issue = idleLive && pane ? modelOutputIssue(yield* paneRead(pane.pane_id, 20).pipe(Effect.orElseSucceed(() => ""))) : null;
       const modelError = issue?.severity === "error" ? issue.line : undefined;
@@ -7779,15 +7815,15 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
       const reAdoption = rebinding.kind === "none" && act && row.owner === env.sessionId && READOPT_STATES.includes(row.state) ? yield* findReadoption(project, row) : undefined;
       const adoptionCandidate = rebinding.kind !== "none" || reAdoption !== undefined || row.state === "interrupted" || (!failedModel && (row.state === "failed" || row.state === "launching"));
       if (rebinding.kind === "match") {
-        if (act) current = yield* readoptRow(dir, row, rebinding.pane, rebinding.session, !READOPT_STATES.includes(row.state));
+        if (act) ({ current, refused } = yield* readoptInPass(row, readoptRow(dir, row, rebinding.pane, rebinding.session, !READOPT_STATES.includes(row.state))));
         pane = rebinding.pane;
-        action = `${reboundNote(row, pane)}${act ? "" : " (preview; act: false)"}`;
+        action = refused ?? `${reboundNote(row, pane)}${act ? "" : " (preview; act: false)"}`;
       } else if (rebinding.kind === "refused") {
         action = rebinding.note;
       } else if (reAdoption) {
-        current = yield* readoptRow(dir, row, reAdoption.pane, reAdoption.session);
+        ({ current, refused } = yield* readoptInPass(row, readoptRow(dir, row, reAdoption.pane, reAdoption.session)));
         pane = reAdoption.pane;
-        action = `re-adopted ${pane.pane_id}`;
+        action = refused ?? `re-adopted ${pane.pane_id}`;
       } else if (row.pane && workingRow(row) && pane?.agent !== "pi" && !panes.some(candidate => paneProvesSession(candidate, row))) {
         ({ row: current, action } = yield* observeCrash(dir, row, pane, act));
       } else if (act && row.pane && !pane && !panes.some(candidate => paneProvesSession(candidate, row))) {

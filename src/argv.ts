@@ -142,6 +142,14 @@ export function profileFor(role: Role, input: ProfileInput, d: RoleDefaults = RO
 export const CAPTURE_OFF_AUTH_PATH = "/nonexistent/capture-off";
 const captureOff = (env: Readonly<Record<string, string>>) => /^(off|0|false|no)$/i.test((env.MUSTER_CAPTURE ?? "").trim());
 
+/** True when a session of this row must stay out of the searchable session store: by the row's own settings, or by the
+ * role policy in force now, which a row made before the policy doesn't carry. */
+export const keepsSessionsPrivate = (project: Pick<Project, "policy">, row: Pick<AgentRow, "role" | "profile">): boolean =>
+  [project.policy?.roles?.[row.role]?.env, row.profile.policy?.env].some(role => {
+    const env = { ...role, ...row.profile.env };
+    return captureOff(env) || (env.JOELCLAW_AUTH_PATH ?? "").startsWith("/nonexistent/"); // the hooks' own rule
+  });
+
 /** Environment a launched agent receives. Muster's worker tools read these; nothing else does. */
 export function agentEnv(project: Project, row: AgentRow): Record<string, string> {
   const self = `${project.slug}/${row.name}`;
