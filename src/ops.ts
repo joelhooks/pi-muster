@@ -7927,7 +7927,9 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
       const candidates = snapshot.packets.filter(packet => autolandEligible(packet) &&
         snapshot.agents.some(row => row.name === packet.agent && row.owner === env.sessionId) &&
         autolandDue(snapshot, packet, now))
-        .sort((a, b) => a.reportedAt.localeCompare(b.reportedAt)).slice(0, AUTOLAND_CAP);
+        // Longest unchecked first. By report age alone, ten old packets that could never match took every pass, and 101
+        // packets already on one project's base were never looked at (2026-12-30).
+        .sort((a, b) => (a.autolandCheckedAt ?? "").localeCompare(b.autolandCheckedAt ?? "") || a.reportedAt.localeCompare(b.reportedAt)).slice(0, AUTOLAND_CAP);
       for (const packet of candidates) {
         let landing = yield* findLanding(snapshot, packet, { notes: autolandNotes });
         if (landing?.how === "ancestor") {

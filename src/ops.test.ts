@@ -2545,6 +2545,15 @@ describe("project_status autoland", () => {
     f.h.now = new Date(f.h.now.getTime() + 1);
     await runWith(f.h, projectStatus(f.dir)); expect(fetches).toBe(22);
   }, 20_000);
+  it("ten old packets that never match do not keep the eleventh from being checked", async () => {
+    const f = await candidate();
+    const real = (await runWith(f.h, load(f.dir))).packets[0]!;
+    await runWith(f.h, mutate(f.dir, p => Effect.succeed([{ ...p, packets: [...Array.from({ length: 10 }, (_, i) => ({ ...real, id: (i + 1).toString(16).padStart(40, "0"), reportedAt: "2026-01-01T00:00:00.000Z" })), real] }, null] as const)));
+    const checked = async () => (await runWith(f.h, load(f.dir))).packets.find(packet => packet.id === real.id)?.autolandCheckedAt;
+    await runWith(f.h, projectStatus(f.dir)); expect(await checked()).toBeUndefined();
+    f.h.now = new Date(f.h.now.getTime() + 11 * 60_000);
+    await runWith(f.h, projectStatus(f.dir)); expect(await checked()).toBe(f.h.now.toISOString());
+  }, 20_000);
   // Rule hunt, 2026-10-17 (P3): recheck when something moved, not when ten minutes passed.
   it("rechecks at once when another packet lands or the packet is reported again, and not otherwise", async () => {
     const f = await candidate();
