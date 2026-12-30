@@ -5,11 +5,11 @@
 // so it starts fast.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, rmSync, utimesSync, type Stats } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync, unlinkSync, utimesSync, writeFileSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { removingPath, scratchRoot, scratchRoots } from "./scratch.ts";
+import { removingPath, scratchBrake, scratchRoot, scratchRoots, type ScratchBrake } from "./scratch.ts";
 import { isScratchTranscript } from "./transcript-path.ts";
 
 interface Request {
@@ -27,7 +27,7 @@ interface Request {
    * Missing from a Pi that loaded older code, and then they keep the folder. */
   readonly sessions?: "copy" | "count";
 }
-type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result: "proved"; files: number; bytes: number; sessions?: { count: number; dir: string } } | { result: "removed"; files: number; bytes: number };
+type Verdict = { result: "absent" } | { result: "kept"; why: string } | { result: "proved"; files: number; bytes: number; sessions?: { count: number; dir: string } } | { result: "removed"; files: number; bytes: number; deleted: { from: string; to: string; pausedMs: number } };
 
 /** A reason to keep the folder. Messages reach a receipt, so they carry paths and ref names, never remote addresses. */
 class Keep extends Error {}
@@ -41,6 +41,8 @@ const REASONS_SHOWN = 3;
 const HEADER_BYTES = 65_536;
 /** Far longer than the caller lets this script run, so an older proof folder belongs to a killed one. */
 const STALE_PROOF_MS = 3_600_000;
+/** The caller stops this script after 10 minutes, so a disk that stays slow must not use them all up. */
+const MAX_PAUSED_MS = 240_000;
 const deadline = Date.now() + PROOF_MS;
 
 const request = JSON.parse(readFileSync(0).toString("utf8")) as Request;
@@ -572,7 +574,7 @@ function requireUnused(top: string, names: readonly string[]) {
     const pid = holder(top, names);
     if (pid === undefined) return;
     if (attempt === HOLDER_TRIES) throw new Keep(`process ${pid} still uses it`);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, HOLDER_WAIT_MS);
+    sleep(HOLDER_WAIT_MS);
   }
 }
 
@@ -612,6 +614,45 @@ function requireNoMount(top: string) {
   const points = readFileSync("/proc/self/mountinfo", "utf8").split("\n").map((line) => (line.split(" ")[4] ?? "").replace(/\\([0-7]{3})/g, (_, code: string) => String.fromCharCode(parseInt(code, 8))));
   const mounted = points.find((point) => inside(point, top));
   if (mounted !== undefined) throw new Keep(`${relative(top, mounted) || "it"} is a mount`);
+}
+
+// ---- removal ----
+
+const sleep = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+
+/** Deletes `top` one entry at a time and waits while the disk stalls. Returns how long it waited. */
+function removeWithBrake(top: string, brake: ScratchBrake) {
+  // Beside the folder, so on the same disk, and with a leading dot, so no search for checkouts looks at it.
+  const probe = join(dirname(top), `.brake-${process.pid}`);
+  let paused = 0;
+  // Unlinking even a big folder takes seconds, so the first look comes before anything goes.
+  let checked = 0;
+  const check = () => {
+    if (paused >= MAX_PAUSED_MS || Date.now() - checked < brake.everyMs) return;
+    const from = Date.now();
+    // A full disk fails here too, and deleting is what helps then.
+    try { writeFileSync(probe, "brake"); unlinkSync(probe); } catch { /* go on */ }
+    if (Date.now() - from > brake.slowMs) {
+      const wait = Math.min(brake.pauseMs, MAX_PAUSED_MS - paused);
+      sleep(wait);
+      paused += wait;
+    }
+    checked = Date.now();
+  };
+  // Another close may be finishing the same leftovers.
+  const gone = (act: () => void) => { try { act(); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } };
+  const empty = (dir: Buffer) => gone(() => {
+    for (const entry of readdirSync(dir, { encoding: "buffer", withFileTypes: true })) {
+      const path = Buffer.concat([dir, Buffer.from(sep), entry.name]);
+      if (entry.isDirectory()) empty(path);
+      else gone(() => unlinkSync(path));
+      check();
+    }
+    rmdirSync(dir);
+  });
+  check();
+  empty(Buffer.from(top));
+  return paused;
 }
 
 // ---- verdict ----
@@ -656,13 +697,17 @@ function decide(): Verdict {
   const found = walk(top);
   const blocked = [...found.held, ...found.mounted];
   if (blocked.length > 0) throw new Keep(short(blocked));
+  const brake = scratchBrake(homeOf());
+  const from = new Date();
+  let pausedMs = 0;
   try {
     // A read-only directory would stop the removal halfway.
     for (const dir of found.lockedDirs) chmodSync(dir, 0o700);
     // Forced: another close may be finishing the same leftovers.
-    rmSync(top, { recursive: true, force: true });
+    if (brake) pausedMs = removeWithBrake(top, brake);
+    else rmSync(top, { recursive: true, force: true });
   } catch (error) { throw new Keep(`removal stopped partway, the rest is in ${target}: ${error instanceof Error ? error.message : String(error)}`); }
-  return { result: "removed", files: found.files, bytes: found.bytes };
+  return { result: "removed", files: found.files, bytes: found.bytes, deleted: { from: from.toISOString(), to: new Date().toISOString(), pausedMs } };
 }
 
 let verdict: Verdict;

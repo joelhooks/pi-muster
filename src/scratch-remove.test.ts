@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { decodeScratchVerdict } from "./domain.ts";
-import { removingPath } from "./scratch.ts";
+import { removingPath, scratchBrake } from "./scratch.ts";
 import { makeRepo, sh } from "./test-support.ts";
 
 const SCRIPT = fileURLToPath(new URL("./scratch-remove.ts", import.meta.url));
@@ -722,6 +722,46 @@ describe("a closed row's scratch folder", () => {
     mkdirSync(join(s.home, "disk/empty"), { recursive: true });
     remember(s.home, join(s.home, "disk/empty"));
     s.removed();
+  });
+
+  describe("the brake for a stalled disk", () => {
+    const brakes = (home: string, brake: unknown) => {
+      mkdirSync(join(home, ".config/muster"), { recursive: true });
+      writeFileSync(join(home, ".config/muster/scratch.json"), JSON.stringify({ root: join(home, "scratch"), brake }));
+    };
+
+    it("waits when a small file takes too long, says so, and deletes everything but what links point to", () => {
+      const s = setup();
+      s.clone();
+      const locked = join(s.path, "deep/locked");
+      mkdirSync(locked, { recursive: true });
+      writeFileSync(join(locked, "file"), "x");
+      writeFileSync(Buffer.concat([Buffer.from(join(s.path, "deep")), Buffer.from([0x2f, 0xff, 0x61])]), "a name that is not text");
+      chmodSync(locked, 0o500);
+      symlinkSync(s.source, join(s.path, "link"));
+      // Every probe takes longer than -1 ms.
+      brakes(s.home, { everyMs: 0, slowMs: -1, pauseMs: 2 });
+      const started = Date.now();
+      const verdict = s.removed({ home: s.home });
+      expect(readdirSync(dirname(s.path))).toEqual([]);
+      if (verdict.result !== "removed" || !verdict.deleted) throw new Error("no times");
+      expect(Date.parse(verdict.deleted.from)).toBeGreaterThanOrEqual(started);
+      expect(verdict.deleted.pausedMs).toBeGreaterThan(20);
+      expect(Date.parse(verdict.deleted.to) - Date.parse(verdict.deleted.from)).toBeGreaterThanOrEqual(verdict.deleted.pausedMs);
+    });
+
+    it("is off without the setting, and a wrong setting gets the standard brake instead of stopping the clean-up", () => {
+      const s = setup();
+      const standard = { everyMs: 2_000, slowMs: 2_000, pauseMs: 20_000 };
+      expect(scratchBrake(s.home)).toBeNull();
+      brakes(s.home, undefined);
+      expect(scratchBrake(s.home)).toBeNull();
+      for (const wrong of [null, {}, { ...standard, slowMs: "2 s" }]) {
+        brakes(s.home, wrong);
+        expect(scratchBrake(s.home)).toEqual(standard);
+      }
+      expect(s.removed({ home: s.home })).toMatchObject({ deleted: { pausedMs: 0 } });
+    });
   });
 
   it("answers a Pi on older code, which names no clones", () => {

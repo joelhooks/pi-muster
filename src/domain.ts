@@ -1308,7 +1308,9 @@ const ScratchVerdict = Schema.Union([
   Schema.Struct({ result: Schema.Literal("proved"), files: Schema.Number, bytes: Schema.Number,
     /** Agent sessions only this folder had, and where their copies are (in a dry run: would be). */
     sessions: Schema.optionalKey(Schema.Struct({ count: Schema.Number, dir: Schema.String })) }),
-  Schema.Struct({ result: Schema.Literal("removed"), files: Schema.Number, bytes: Schema.Number }),
+  Schema.Struct({ result: Schema.Literal("removed"), files: Schema.Number, bytes: Schema.Number,
+    /** When the delete itself ran, and how long it waited for a stalled disk. */
+    deleted: Schema.optionalKey(Schema.Struct({ from: Schema.String, to: Schema.String, pausedMs: Schema.Number })) }),
 ]);
 export type ScratchVerdict = typeof ScratchVerdict.Type;
 export const decodeScratchVerdict = (text: string): ScratchVerdict => Schema.decodeUnknownSync(ScratchVerdict)(JSON.parse(text));

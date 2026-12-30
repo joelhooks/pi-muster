@@ -33,6 +33,22 @@ export const configuredScratchRoot = (home: string): string | null => {
   return root;
 };
 
+export interface ScratchBrake { readonly everyMs: number; readonly slowMs: number; readonly pauseMs: number }
+const STANDARD_BRAKE: ScratchBrake = { everyMs: 2_000, slowMs: 2_000, pauseMs: 20_000 };
+/** `"brake": { "everyMs", "slowMs", "pauseMs" }` in the same file: while a folder is deleted, create a small file on its disk every
+ * `everyMs`, and wait `pauseMs` when that took longer than `slowMs`. One sweep deleted 928,306 files while the disk stalled for
+ * everyone else on it (fleet desk, 2026-12-29). Null without the key: then nothing waits. A setting that can't be read must not
+ * stop the clean-up, so it gets the standard brake. */
+export const scratchBrake = (home: string): ScratchBrake | null => {
+  const file = join(home, ".config/muster/scratch.json");
+  if (!existsSync(file)) return null;
+  try {
+    const brake = (JSON.parse(readFileSync(file, "utf8")) as { brake?: ScratchBrake }).brake;
+    if (brake === undefined) return null;
+    return [brake.everyMs, brake.slowMs, brake.pauseMs].every(Number.isFinite) ? brake : STANDARD_BRAKE;
+  } catch { return STANDARD_BRAKE; }
+};
+
 /** Every place outside home that ever held a row's folder here, one a line. The setting may be changed, broken or removed while
  * folders are still there, and they must still be removed, and searched for checkouts that borrow git objects (fleet desk, 2026-12-27). */
 const usedRootsFile = (home: string) => join(home, ".local/state/muster/scratch-roots");
