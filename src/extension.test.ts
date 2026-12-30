@@ -225,13 +225,18 @@ const PLAIN = "Collection fence: all four behavior and property tests passed.";
 const HINT = "Rewrite in plain sentences with spaces between words; put code, paths and ids in backticks.";
 const notice = { id: "uri", uri: "uri", queued: true, woke: false, path: "ratking" as const, delivery: { status: "delivered" as const }, owner: "boss", resolution: "explicit recipient", lost: false };
 const cleanReport = { commit: "HEAD", summary: PLAIN, body: PLAIN, checks: [{ name: "Unit tests", outcome: "pass", detail: PLAIN }] };
-const refusalCases: Array<[string, Record<string, unknown>]> = [
+const warnCases: Array<[string, Record<string, unknown>]> = [
   ["packet_report", { ...cleanReport, summary: JOINED }],
   ["packet_report", { ...cleanReport, body: JOINED }],
   ["packet_report", { ...cleanReport, checks: [{ name: JOINED, outcome: "pass" }] }],
   ["packet_report", { ...cleanReport, checks: [{ name: "Unit tests", outcome: "pass", detail: JOINED }] }],
   ["owner_note", { kind: "fyi", title: JOINED, body: PLAIN }],
   ["owner_note", { kind: "fyi", title: PLAIN, body: JOINED, replyTo: "uri" }],
+  ["desk_send", { to: "a/b", text: JOINED }],
+  ["lane_deliver", { slug: "a", stage: "proven", evidence: JOINED }],
+  ...["ratking", "intercom"].flatMap(tool => ["send", "ask", "reply"].map(action => [tool, { action, message: JOINED }] as [string, Record<string, unknown>])),
+];
+const refusalCases: Array<[string, Record<string, unknown>]> = [
   ["desk_post", { kind: "fyi", title: JOINED, body: PLAIN }],
   ["desk_post", { kind: "fyi", title: PLAIN, body: JOINED }],
 ];
@@ -294,24 +299,36 @@ describe("readable message boundaries", () => {
     expect(fake.pi.appendEntry).not.toHaveBeenCalled();
   });
 
-  it("quotes at most three squashed samples across all report fields", async () => {
+  const resultHook = async (toolName: string, input: unknown, isError = false) => {
     const fake = fakePi();
     muster(fake.pi as never);
-    const samples = ["FirstJoinedWordsWithoutSpaces", "SecondJoinedWordsWithoutSpaces", "ThirdJoinedWordsWithoutSpaces", "FourthJoinedWordsWithoutSpaces"];
-    const result = await fake.defs.get("packet_report")!.execute("id", { ...cleanReport, summary: samples[0], body: samples[1], checks: [{ name: samples[2], detail: samples[3], outcome: "pass" }] });
-    for (const sample of samples.slice(0, 3)) expect(result.content[0]?.text).toContain(JSON.stringify(sample));
-    expect(result.content[0]?.text).not.toContain(samples[3]);
+    const out = await Promise.all((fake.hooks.get("tool_result") ?? []).map(hook => hook({ type: "tool_result", toolCallId: "id", toolName, input: input as Record<string, unknown>, isError, content: [{ type: "text", text: "receipt" }] } as never)));
+    return out.filter(value => value !== undefined) as Array<{ content: Array<{ text: string }> }>;
+  };
+
+  // A refused report cost its writer a retry, and the samples were identifiers, links and paths (2026-12-30).
+  it.each(warnCases)("lets squashed text through %s and adds one hint after the receipt", async (name, params) => {
+    const [changed, ...rest] = await resultHook(name, params);
+    expect(rest).toEqual([]);
+    expect(changed!.content[0]!.text).toBe("receipt");
+    expect(changed!.content[1]!.text).toContain(JSON.stringify(JOINED));
+    expect(changed!.content[1]!.text).toContain(HINT);
+    expect(await resultHook(name, params, true)).toEqual([]);
   });
 
-  it.each(["send", "ask", "reply"])("blocks squashed Rat King %s only in a launched Muster session", async action => {
+  it("reports a packet whose text looks squashed", async () => {
     const fake = fakePi();
     muster(fake.pi as never);
-    // rats-nest, 2026-10-13: the tool is `ratking` by default; `intercom` is the older configured name.
-    for (const toolName of ["ratking", "intercom"]) {
-      const results = await Promise.all(fake.hooks.get("tool_call")!.map(hook => hook({ toolName, input: { action, message: JOINED } })));
-      expect(results).toContainEqual({ block: true, reason: expect.stringContaining(HINT) });
-    }
-    expect(fake.emitted).toEqual([]);
+    const result = await fake.defs.get("packet_report")!.execute("id", { ...cleanReport, summary: JOINED }, undefined, undefined, context());
+    expect(result).not.toHaveProperty("isError", true);
+    expect(ops.packetReport).toHaveBeenCalledOnce();
+  });
+
+  it("quotes at most three squashed samples across all report fields", async () => {
+    const samples = ["FirstJoinedWordsWithoutSpaces", "SecondJoinedWordsWithoutSpaces", "ThirdJoinedWordsWithoutSpaces", "FourthJoinedWordsWithoutSpaces"];
+    const [result] = await resultHook("packet_report", { ...cleanReport, summary: samples[0], body: samples[1], checks: [{ name: samples[2], detail: samples[3], outcome: "pass" }] });
+    for (const sample of samples.slice(0, 3)) expect(result!.content[1]!.text).toContain(JSON.stringify(sample));
+    expect(result!.content[1]!.text).not.toContain(samples[3]);
   });
 
   // rats-nest, 2026-10-13: renamed workers lost their callsigns on Rat King mail.
@@ -325,21 +342,28 @@ describe("readable message boundaries", () => {
   });
 
   it("leaves ordinary Pi and unrelated intercom actions alone", async () => {
-    const fake = fakePi();
-    muster(fake.pi as never);
-    const call = (action: string, message: unknown, toolName = "intercom") => Promise.all(fake.hooks.get("tool_call")!.map(hook => hook({ toolName, input: { action, message } })));
-    for (const action of ["list", "status", "handover", "cancel"]) expect((await call(action, JOINED)).every(value => value === undefined)).toBe(true);
-    expect((await call("send", PLAIN)).every(value => value === undefined)).toBe(true);
-    expect((await call("send", 123)).every(value => value === undefined)).toBe(true);
-    expect((await call("send", JOINED, "another_tool")).every(value => value === undefined)).toBe(true);
+    const call = (action: string, message: unknown, toolName = "intercom") => resultHook(toolName, { action, message });
+    for (const action of ["list", "status", "handover", "cancel"]) expect(await call(action, JOINED)).toEqual([]);
+    expect(await call("send", PLAIN)).toEqual([]);
+    expect(await call("send", 123)).toEqual([]);
+    expect(await call("send", JOINED, "another_tool")).toEqual([]);
     for (const key of Object.keys(process.env)) if (key.startsWith("MUSTER_")) delete process.env[key];
-    for (const action of ["send", "ask", "reply"]) expect((await call(action, JOINED)).every(value => value === undefined)).toBe(true);
+    for (const action of ["send", "ask", "reply"]) expect(await call(action, JOINED)).toEqual([]);
   });
 });
 
 ;
 
 describe("tool failure text", () => {
+  it("says whose fault it was: the caller's, the surroundings', or nobody's yet", () => {
+    const said = (error: unknown) => (toolFailure(Cause.fail(error)).details as { error: { whose: string } }).error.whose;
+    expect(said({ _tag: "GuardFailed", guard: "pane-live", message: "x" })).toBe("mistake");
+    expect(said({ _tag: "InputError", message: "x" })).toBe("mistake");
+    expect(said({ _tag: "InputError", message: "pool held", wait: true })).toBe("wait");
+    expect(said({ _tag: "ProcError", command: "git", code: 1, stderr: "", message: "x" })).toBe("fault");
+    expect(said(new Error("boom"))).toBe("fault");
+  });
+
   it("names a schema error's code, reason and status instead of an empty message", () => {
     const text = toolFailure(Cause.fail({ _tag: "MailboxClientError", error: "LeaseNotFound", reason: "LeaseNotFound", status: 404 })).content[0]!.text;
     expect(text).toBe("MailboxClientError: LeaseNotFound · status 404");

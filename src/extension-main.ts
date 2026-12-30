@@ -60,6 +60,7 @@ import { deskPhone, deskPhoneRecord } from "./switchboard-ops.ts";
 import { findSkills, skillIndex } from "./skills.ts";
 import { createVersionSkew, loadedVersion, withVersionSkew } from "./version-skew.ts";
 import { squashed } from "./readable.ts";
+import { whose } from "./errors.ts";
 import { deliveryId, recentDeliveries } from "./recent-deliveries.ts";
 // Memory only; shared across session starts and both inbound event paths in this Pi process.
 const handledDeliveries = recentDeliveries(500);
@@ -84,12 +85,27 @@ export function failure(cause: Cause.Cause<unknown>) {
   const message = typeof error?.message === "string" && error.message !== "" ? error.message : fields.length > 0 ? fields.join(" · ") : String(error);
   const extra = Array.isArray(error?.failures) ? `\n${(error.failures as string[]).map((line) => `- ${line}`).join("\n")}` : "";
   return {
-    ...boundedToolResult(homedir(), "failure", `${tag}: ${message}${extra}`, { ok: false, error: { ...error, _tag: tag, message } }),
+    ...boundedToolResult(homedir(), "failure", `${tag}: ${message}${extra}`, { ok: false, error: { ...error, _tag: tag, message, whose: whose(error) } }),
     isError: true as const,
   };
 }
 
 const READABLE_HINT = "Rewrite in plain sentences with spaces between words; put code, paths and ids in backticks.";
+
+/** The text fields of a call that somebody else will read. Rat King mail counts only from a launched Muster row. */
+function readerFields(toolName: string, input: Record<string, unknown>, row: boolean): readonly unknown[] {
+  if (toolName === "packet_report") {
+    const signals = (input.signals ?? {}) as Record<string, unknown>;
+    const checks = Array.isArray(input.checks) ? input.checks as Record<string, unknown>[] : [];
+    return [input.summary, input.body, input.deploy, input.proof, signals.working, signals.failing, signals.where, ...checks.flatMap(check => [check?.name, check?.detail])];
+  }
+  if (toolName === "owner_note") return [input.title, input.body];
+  if (toolName === "desk_send") return [input.text];
+  if (toolName === "lane_deliver") return [input.evidence];
+  // pi-ratking registers its tool as `ratking` by default; `intercom` is the older configured name (rats-nest, 2026-10-13).
+  if (row && (toolName === "ratking" || toolName === "intercom") && ["send", "ask", "reply"].includes(String(input.action))) return [input.message];
+  return [];
+}
 
 function unreadable(fields: readonly (string | undefined)[]) {
   const samples = fields.flatMap(field => {
@@ -99,7 +115,7 @@ function unreadable(fields: readonly (string | undefined)[]) {
   });
   if (!samples.length) return undefined;
   const message = `Squashed text: ${[...new Set(samples)].slice(0, 3).map(sample => JSON.stringify(sample)).join(", ")}. ${READABLE_HINT}`;
-  return { ...text(message, { ok: false, samples: samples.slice(0, 3) }), isError: true as const };
+  return { ...text(message, { ok: false, error: { whose: "mistake" }, samples: samples.slice(0, 3) }), isError: true as const };
 }
 
 type RestartExit = { sessionId: string; dir: string; restart: Parameters<typeof finishRestart>[1] };
@@ -293,13 +309,15 @@ export default function muster(host: ExtensionAPI) {
     if (event.toolName === "set_session_name" && env.MUSTER_AGENT && env.MUSTER_PROJECT && env.MUSTER_ROLE) {
       return { block: true, reason: `Muster named this session at launch (row ${env.MUSTER_AGENT}); that name is your callsign on Rat King mail. Keep it: do not call set_session_name.` };
     }
-    // pi-ratking registers its tool as `ratking` by default; `intercom` is the older configured name (rats-nest, 2026-10-13).
-    if (event.toolName !== "ratking" && event.toolName !== "intercom") return;
+  });
 
-    if (!env.MUSTER_AGENT || !env.MUSTER_PROJECT || !env.MUSTER_ROLE) return;
-    if (!["send", "ask", "reply"].includes(String(event.input.action)) || typeof event.input.message !== "string") return;
-    const error = unreadable([event.input.message]);
-    if (error) return { block: true, reason: error.content[0]!.text };
+  // The check can't tell a long identifier or link from squashed prose: of 50 reports it refused in five days, none that
+  // we read was prose (2026-12-30). So the text goes out and the writer gets a hint. desk_post still refuses; Joel reads it.
+  pi.on("tool_result", event => {
+    if (event.isError) return;
+    const row = !!(env.MUSTER_AGENT && env.MUSTER_PROJECT && env.MUSTER_ROLE);
+    const hint = unreadable(readerFields(event.toolName, event.input, row).filter((field): field is string => typeof field === "string"));
+    if (hint) return { content: [...event.content, { type: "text" as const, text: `Sent as written. ${hint.content[0]!.text} Send it again only if a reader would be lost.` }] };
   });
 
   // Inbound Muster payloads over pi-ratking: owner posts land in this session's queue, messages follow up.
@@ -433,9 +451,7 @@ export default function muster(host: ExtensionAPI) {
           return text(ENV_REPORT_ACK, {});
         }
         const owner = env.MUSTER_OWNER;
-        if (noteAccess !== "owner" || !owner || title === undefined) return { ...text("Owner mail needs an owner and a title; desk sessions can use kind=env.", {}), isError: true };
-        const invalid = unreadable([title, body]);
-        if (invalid) return invalid;
+        if (noteAccess !== "owner" || !owner || title === undefined) return { ...text("Owner mail needs an owner and a title; desk sessions can use kind=env.", { ok: false, error: { whose: "mistake" } }), isError: true };
         return run(ctx, signal, Effect.flatMap(Comms, comms => deliverOwnerItem({ comms, owner, agent: env.MUSTER_AGENT, home: homedir(), session, project: env.MUSTER_PROJECT ?? "", item: { kind, title, body, refs, replyTo, author: session, lane: env.MUSTER_LANE }, send: (to, message) => Effect.flatMap(Comms, service => service.send(to, message)) })), result => `${ownerReceipt({ kind, title, ...result })}\nuri: ${result.uri ?? "not queued"} · owner: ${result.owner} (${result.resolution}) · delivery: ${result.delivery.status}${result.delivery.detail ? ` · ${result.delivery.detail}` : ""}`, result => result.lost);
       },
     });
@@ -491,8 +507,6 @@ export default function muster(host: ExtensionAPI) {
         body: Type.Optional(Type.String({ description: "Extra notes: open questions with a recommendation, risks" })),
       }),
       async execute(_id, params, signal, _onUpdate, ctx) {
-        const error = unreadable([params.summary, params.body, params.deploy, params.proof, params.signals?.working, params.signals?.failing, params.signals?.where, ...params.checks.flatMap(check => [check.name, check.detail])]);
-        if (error) return error;
         return run(
           ctx,
           signal,
@@ -528,7 +542,6 @@ export default function muster(host: ExtensionAPI) {
     description: "Send to a registered project/row desk or role over Rat King by name, with a private receipt. Not delivered fails loudly, with no fallback. Accepted is not acked.",
     parameters: Type.Object({ to: Type.String(), text: Type.String() }),
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const error = unreadable([params.text]); if (error) return error;
       const dir = resolve(env.MUSTER_PROJECT ?? ctx.cwd);
       return run(ctx, signal, Effect.flatMap(Comms, comms => sendDeskRatking({ home: homedir(), dir, to: params.to, text: params.text,
         sender: ctx.sessionManager.getSessionId(), id: randomUUID(), at: new Date().toISOString(), comms,
@@ -659,8 +672,6 @@ export default function muster(host: ExtensionAPI) {
     parameters: Type.Object({ project: ProjectParam, slug: Type.String(), stage: StringEnum(["deployed", "proven", "waived"] as const), evidence: Type.String() }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const { project, ...rest } = params;
-      const error = unreadable([params.evidence]);
-      if (error) return error;
       return run(ctx, signal, laneDeliver(projectDir(ctx, project), rest), lane => `Lane ${lane.slug}: ${lane.delivery} at ${lane.deliveryAt}. Evidence: ${lane.deliveryEvidence}`);
     },
   });

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { KEPT_CLONE_RETRY_MS, retryKeptClone } from "./ops.ts";
+import { firstFew, KEPT_CLONE_RETRY_MS, retryKeptClone } from "./ops.ts";
 
 const proof = "harvested: landedAs 575aa0a: /clones/a; HEAD 3685f28";
 const failed = { at: "2026-11-16T11:34:29.782Z", detail: `${proof}; removal failed: transcript symlink refuses retirement: x` };
@@ -21,4 +21,11 @@ it("retries an unchanged proof once the last attempt is a day old", () => {
 
 it("retries when the recorded time does not parse", () => {
   expect(retryKeptClone({ ...failed, at: "not a date" }, proof, at)).toBe(true);
+});
+
+it("names twenty items in order and counts the rest", () => {
+  const items = Array.from({ length: 5000 }, (_, i) => `"file-${String(i).padStart(4, "0")}"`).reverse();
+  expect(firstFew(items)).toMatch(/^"file-0000", "file-0001", .*"file-0019" and 4980 more$/);
+  expect(firstFew(items.slice(0, 20))).not.toContain("more");
+  expect(firstFew(['"user.txt"'])).toBe('"user.txt"');
 });

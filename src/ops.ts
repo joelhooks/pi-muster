@@ -757,6 +757,12 @@ const cloneRetirementNotes = (row: AgentRow) => Effect.gen(function* () {
 // shadowed forever: rats-nest, 2026-12-14, kept two harvested clones for four weeks on a Nov 16
 // transcript-rescue refusal the rescue script had long since fixed. Each retry records a fresh
 // CLONE_KEPT, so an unchanged failure retries at most once a day.
+/** Row events are written with every catalog save, so a note names a few items and counts the rest: about 310 full lists
+ * were 60 MB of the 160 MB of rows and packets (2026-12-30). `git status` in the kept clone has the whole list. */
+export const firstFew = (items: readonly string[], limit = 20) => {
+  const sorted = [...items].sort();
+  return `${sorted.slice(0, limit).join(", ")}${sorted.length > limit ? ` and ${sorted.length - limit} more` : ""}`;
+};
 export const KEPT_CLONE_RETRY_MS = 24 * 60 * 60_000;
 export const retryKeptClone = (prior: { readonly at: string; readonly detail: string }, detail: string, now: number) =>
   !prior.detail.startsWith(detail) || !(now - Date.parse(prior.at) < KEPT_CLONE_RETRY_MS);
@@ -832,7 +838,7 @@ const same=paths.filter(path=>{try{
 }catch{return false}});
 process.stdout.write(JSON.stringify(same));`, row.cwd, source], { cwd: source, timeoutMs: 10_000, input: JSON.stringify({ paths: comparable, hashes: scaffoldHashes }) })) : [];
   const other = candidates.filter(path => !identical.includes(path));
-  if (other.length) return { safe: false, force: false, detail: `dirty: ${row.cwd}; non-harness paths ${other.map(path => JSON.stringify(path)).sort().join(", ")}; HEAD ${head}` };
+  if (other.length) return { safe: false, force: false, detail: `dirty: ${row.cwd}; non-harness paths ${firstFew(other.map(path => JSON.stringify(path)))}; HEAD ${head}` };
   // Immutable per-HEAD refs keep earlier rescues when a restored worker advances.
   const rescueRef = `refs/muster/rescue/${row.name}-${head}`;
   const sourceGitDir = (yield* git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")).trim();
@@ -940,7 +946,7 @@ process.stdout.write(JSON.stringify(same));`, row.cwd, source], { cwd: source, t
   }
   if (!proof) {
     const contained = yield* run(source, "for-each-ref", "--contains", head, "--format=%(refname)", "refs/heads/", "refs/remotes/origin/");
-    if (contained.code === 0 && contained.stdout.trim()) proof = `reachable from ${contained.stdout.trim().split("\n").sort().join(", ")}`;
+    if (contained.code === 0 && contained.stdout.trim()) proof = `reachable from ${firstFew(contained.stdout.trim().split("\n"))}`;
   }
   if (!proof && (yield* run(row.cwd, "merge-base", "--is-ancestor", head, base)).code === 0) proof = `reachable on ${base}`;
   if (!proof) {
@@ -961,7 +967,7 @@ process.stdout.write(JSON.stringify(same));`, row.cwd, source], { cwd: source, t
     const missing = yield* unharvestedTips;
     if (missing.length) return branchRefusal(missing);
   }
-  const dirt = dirty.length ? `; harness-only paths ${dirty.map(path => JSON.stringify(path)).sort().join(", ")}` : "";
+  const dirt = dirty.length ? `; harness-only paths ${firstFew(dirty.map(path => JSON.stringify(path)))}` : "";
   // aih-support-sweep, 2026-10-26: a bare "unreachable" read as a dead host. It means no landing holds this HEAD.
   const packet = project.packets.find(packet => !packet.peon && packet.agent === row.name && packet.id === head);
   const next = proof ? "" : `; HEAD is unreachable from base ${base.slice(0, 12)} (no landed packet, branch or equivalent squash holds it); record its landing with packet_land id:${packet?.id ?? "<packet>"} outcome:committed landedAs:<sha>, or agent_close force: true to keep HEAD in a rescue ref and retire the clone`;
@@ -6689,6 +6695,15 @@ const notOnBase = (landedAs: string, base: LandingBase, source: string) =>
     : `${landedAs} is not on base ${base.remote}/${base.branch}, nor on local ${base.branch} in ${source}; ` +
       `merge it into ${base.branch} in the source checkout, or name the remote it lands on in the lane base (lane_open base: "<remote>/${base.branch}", or "refs/heads/${base.branch}" for a repo that never pushes)`;
 
+/** Asking again for the outcome a packet already has changes nothing and succeeds. In one week 117 of 118 "already landed"
+ * refusals asked for exactly that (2026-12-30), mostly because project_status had recorded the merge first. */
+const repeatedLanding = (packet: Packet, params: PacketLandInput, notes: string[] = []) => {
+  if (packet.state !== params.outcome) return Effect.fail(input(`packet ${packet.id.slice(0, 12)} is already ${packet.state}; use corrects with a reason to reopen it`));
+  const named = params.landedAs, recorded = packet.landedAs;
+  const differs = named && recorded && !named.startsWith(recorded) && !recorded.startsWith(named);
+  return Effect.succeed({ packet, note: `already recorded; nothing changed${differs ? `. You named ${named}, the record says ${recorded}; if the record is wrong, use corrects with a reason` : ""}`, notes });
+};
+
 const peonLand = (project: Project, packet: Packet & { peon: PeonPacketSource }, params: PacketLandInput) => Effect.gen(function* () {
   const outcome = params.outcome;
   if (!outcome) return yield* input("outcome is required unless correcting a landing");
@@ -6696,9 +6711,7 @@ const peonLand = (project: Project, packet: Packet & { peon: PeonPacketSource },
     const alarm = current.peon ? peonCustodyAlarm(current.peon) : null;
     return alarm ? [alarm] : [];
   };
-  const repeated = (current: Packet) => current.state === outcome
-    ? Effect.succeed({ packet: current, note: "already recorded; nothing changed", notes: custodyNotes(current) })
-    : Effect.fail(input(`packet ${packet.id.slice(0, 12)} is already ${current.state}; use corrects with a reason to reopen it`));
+  const repeated = (current: Packet) => repeatedLanding(current, params, custodyNotes(current));
   if (TERMINAL_PACKET_STATES.includes(packet.state)) return yield* repeated(packet);
   const suppliedEvidence = params.evidence?.trim();
   if (outcome !== "committed" && !suppliedEvidence) return yield* input(`${outcome} requires non-empty evidence (what you checked and where)`);
@@ -6790,7 +6803,7 @@ export const packetLand = (dir: string, params: PacketLandInput) =>
       return { packet: corrected, note: "correction audited; reopened to verified; call packet_land again with the right outcome", notes: [yield* publishTokens(yield* load(dir))] };
     }
     if (packet.peon) return yield* peonLand(project, { ...packet, peon: packet.peon }, params);
-    if (TERMINAL_PACKET_STATES.includes(packet.state)) return yield* input(`packet ${packet.id.slice(0, 12)} is already ${packet.state}`);
+    if (TERMINAL_PACKET_STATES.includes(packet.state)) return yield* repeatedLanding(packet, params);
     const row = yield* findRow(project, packet.agent);
     const lane = project.lanes.find((candidate) => candidate.slug === packet.lane);
 

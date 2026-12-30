@@ -44,6 +44,19 @@ describe("landing record fence and correction", () => {
     expect(result.packet).toMatchObject({ state: "committed", landedAs: s.id });
   });
 
+  it("asking again for the recorded outcome changes nothing; another outcome is still refused", async () => {
+    const s = await fixture(); merge(s);
+    await runWith(s.h, packetLand(s.dir, { id: s.id, outcome: "committed", landedAs: s.id, evidence: "merged PR reviewed" }));
+    const before = readFileSync(projectPath(s.dir), "utf8");
+    const again = await runWith(s.h, packetLand(s.dir, { id: s.id, outcome: "committed", landedAs: s.id.slice(0, 12) }));
+    expect(again).toMatchObject({ packet: { state: "committed", landedAs: s.id }, note: "already recorded; nothing changed" });
+    const other = await runWith(s.h, packetLand(s.dir, { id: s.id, outcome: "committed", landedAs: "f".repeat(40) }));
+    expect(other.note).toContain(`the record says ${s.id}`);
+    expect((await failWith(s.h, packetLand(s.dir, { id: s.id, outcome: "rejected" }))).message).toContain("already committed; use corrects");
+    expect((await failWith(s.h, packetLand(s.dir, { id: s.id }))).message).toContain("already committed");
+    expect(readFileSync(projectPath(s.dir), "utf8")).toBe(before);
+  });
+
   it("refuses missing and placeholder evidence without fetching or changing the packet", async () => {
     const s = await fixture();
     for (const evidence of [undefined, "", "  ", "Placeholder", " TBD ", "todo", "-", "N/A"]) {

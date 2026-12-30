@@ -30,7 +30,7 @@ export const launchDefaults = (args: { home: string; now: number; action: string
   });
   // Following projects answer to the pace hold even when the model is pinned.
   const hold = followsSteer ? steerHold((read ?? (yield* readFleetSteer(args.home))).steer, args.now, defaults.model, args.workType, args.critical === true) : null;
-  if (hold) return yield* new InputError({ message: hold });
+  if (hold) return yield* new InputError({ message: hold, wait: true });
   const reason = args.model !== undefined ? "explicit model" : args.policy?.roles?.worker?.model !== undefined ? "project policy" : choice?.model ? choice.note : args.roster?.roles.worker?.model !== undefined ? "roster default" : "ROLE_DEFAULTS";
   const ignored = rosterIgnoredKeys(args.roster, args.policy, args.role);
   const rosterNote = ignored.length
