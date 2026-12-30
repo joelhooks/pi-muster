@@ -29,6 +29,7 @@ it("says what runs, what waits and on whom, what is stuck and what is next", () 
 
 it("stays one page however long the project has run", () => {
   const page = brainSummary(project({
+    criticalPath: Array.from({ length: 90 }, (_, i) => `${i + 1}. step ${i + 1}`),
     lanes: Array.from({ length: 500 }, (_, i) => lane(`l${i}`, { state: i % 2 ? "closed" : "open", goal: "x".repeat(5000) })),
     agents: [row("done-one", "l0", "closed")],
     packets: Array.from({ length: 4000 }, (_, i) => packet(i + 1, "l0", i < 300 ? "reported" : "committed")),
@@ -36,4 +37,9 @@ it("stays one page however long the project has run", () => {
   expect(page.length).toBeLessThan(20_000);
   expect(page).toContain("waiting for a ruling, newest first (300)");
   expect(page).toContain(`and ${300 - PAGE_SECTION_LINES} more`);
+  expect(page).toContain(`\n${PAGE_SECTION_LINES}. step ${PAGE_SECTION_LINES}\n\nAnd ${90 - PAGE_SECTION_LINES} more steps.`);
+});
+
+it("says the queue is unreadable instead of claiming nothing waits on Joel", () => {
+  expect(brainSummary(project(), null)).toContain("Unknown: the desk queue could not be read.");
 });

@@ -2207,7 +2207,8 @@ export const PAGE_SECTION_LINES = 20;
  * every lane, packet and agent there ever was, 3.7 MB in one project (2026-12-30); the records keep all of that. The page
  * depends on the records and the desk queue alone, never on the clock, so a pass that changed nothing leaves the file as it was.
  */
-export function brainSummary(project: Project, desk: readonly DeskItem[] = []): string {
+/** `desk` is null when the queue could not be read: the page then says so, never that nothing waits. */
+export function brainSummary(project: Project, desk: readonly DeskItem[] | null = []): string {
   const line = (text: string, limit = 200) => { const flat = text.replace(/\s+/g, " ").trim(); return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat; };
   const day = (at: string) => at.slice(0, 10);
   const section = (title: string, items: readonly string[], none: string, limit = PAGE_SECTION_LINES) => [
@@ -2226,7 +2227,7 @@ export function brainSummary(project: Project, desk: readonly DeskItem[] = []): 
   const waitsOn = (packet: Packet) => { const row = rows.get(packet.agent); return packet.peon?.owner ?? row?.ownerName ?? row?.owner ?? "its owner"; };
   const busy = new Set([...live.map(row => row.lane), ...open.map(packet => packet.lane)]);
   const empty = byAge(lanes.filter(lane => lane.kind === "work" && (lane.state === "open" || lane.state === "draining") && !busy.has(lane.slug)));
-  const asks = desk.filter(item => item.kind === "decision" || item.kind === "approval" || item.kind === "blocked");
+  const asks = (desk ?? []).filter(item => item.kind === "decision" || item.kind === "approval" || item.kind === "blocked");
   const next = lanes.filter(lane => lane.state === "proposed").sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || a.createdAt.localeCompare(b.createdAt));
   const done = lanes.filter(lane => lane.state === "closed" && !lane.discarded).sort((a, b) => (b.closedAt ?? b.updatedAt).localeCompare(a.closedAt ?? a.updatedAt));
   return [
@@ -2252,13 +2253,14 @@ export function brainSummary(project: Project, desk: readonly DeskItem[] = []): 
     `- Mode: ${project.mode}; state: ${project.state}`,
     "",
     ...section("Running", running.map(row => `${label(row.lane)}: \`${row.name}\`, ${row.role}, ${row.state} since ${day(row.updatedAt)}`), "Nobody.", 60),
-    ...section("Waiting on Joel", asks.map(item => `${line(item.title)} (\`${item.id}\`, ${item.kind}, ${day(item.ts)})`), "Nothing."),
+    ...section("Waiting on Joel", asks.map(item => `${line(item.title)} (\`${item.id}\`, ${item.kind}, ${day(item.ts)})`), desk ? "Nothing." : "Unknown: the desk queue could not be read."),
     ...section("Finished, waiting for a ruling, newest first", [...open].reverse().map(packet => `\`${packet.id.slice(0, 12)}\` from \`${packet.agent}\` in ${label(packet.lane)}, ${packet.state} ${day(packet.updatedAt)}, waits on ${waitsOn(packet)}`), "Nothing."),
     ...section("Stuck", stuck.map(row => `${label(row.lane)}: \`${row.name}\` ${row.state} since ${day(row.updatedAt)}, waits on ${row.ownerName ?? row.owner}`), "Nothing."),
     ...section("Open lanes with nobody in them", empty.map(lane => `${label(lane.slug)} (\`${lane.slug}\`), quiet since ${day(lane.updatedAt)}`), "None."),
     ...section("Next", next.map(lane => `${label(lane.slug)}: ${line(lane.goal)}`), "Nothing queued.", 10),
     "## Critical path", "",
-    ...(project.criticalPath.length ? project.criticalPath.map((step, index) => `${index + 1}. ${line(step.replace(/^\s*\d+[.)]\s+/, ""), 400)}`) : ["(none recorded)"]),
+    ...(project.criticalPath.length ? project.criticalPath.slice(0, PAGE_SECTION_LINES).map((step, index) => `${index + 1}. ${line(step.replace(/^\s*\d+[.)]\s+/, ""), 400)}`) : ["(none recorded)"]),
+    ...(project.criticalPath.length > PAGE_SECTION_LINES ? ["", `And ${project.criticalPath.length - PAGE_SECTION_LINES} more steps.`] : []),
     "",
     ...section("Finished lanes, newest first", done.map(lane => `${label(lane.slug)}, ${day(lane.closedAt ?? lane.updatedAt)}, delivery: ${lane.delivery}`), "None yet.", 10),
   ].join("\n");
@@ -2271,7 +2273,7 @@ export const writeBrain = (project: Project) =>
       const path = join(project.dir, ".brain", "projects", "muster", `${project.slug}.svx`);
       const before = existsSync(path) ? readFileSync(path, "utf8") : null;
       if (before !== null && !before.includes(BRAIN_MARKER)) return `kept hand-written ${path}`;
-      const desk = (() => { try { return openDeskItems(readDesk(queuePath(project.slug, env.home))); } catch { return []; } })();
+      const desk = (() => { try { return openDeskItems(readDesk(queuePath(project.slug, env.home))); } catch { return null; } })();
       const page = brainSummary(project, desk);
       if (page !== before) {
         mkdirSync(dirname(path), { recursive: true });
@@ -7536,7 +7538,7 @@ export const endFinishedLanes = (dir: string) => Effect.gen(function* () {
   const plan = lifecyclePlan(yield* load(dir), env.sessionId, now, new Map(), new Map(), { liveTerminals: new Set((yield* paneList()).map(pane => pane.terminal_id)), parked: new Set() });
   for (const lane of plan.closeLanes) yield* endLane(dir, lane, now, notes);
   return notes;
-}).pipe(Effect.orElseSucceed(() => [] as string[]));
+}).pipe(Effect.catchCause(() => Effect.succeed([] as string[])));
 
 const lifecycleSweep = (dir: string, act: boolean, panes: readonly PaneInfo[], presence: ReadonlyMap<string, boolean | null>, holds: ReadonlyMap<string, string>) => Effect.gen(function* () {
   const env = yield* MusterEnv;
