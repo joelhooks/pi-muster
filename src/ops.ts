@@ -1237,6 +1237,7 @@ const remoteClose = (dir: string, project: Project, row: AgentRow, params: Agent
       if (row.pane && !holder) {
         const pane = yield* locatePaneToClose(row.name, row.pane);
         if (pane) {
+          yield* refuseWorkingJudge(row, pane, params.force);
           const tail = yield* paneRead(pane.pane_id, CLOSE_READ_LINES);
           const saved = join(closedDir(dir), `${row.name}-${env.now().getTime()}.txt`);
           mkdirSync(dirname(saved), { recursive: true }); writeFileSync(saved, tail);
@@ -2898,6 +2899,12 @@ const locatePaneToClose = (name: string, binding: PaneBinding) => Effect.gen(fun
     yield* Effect.sleep("300 millis");
   }
 });
+
+/** drovr, 2026-12-29: a desk closed a judge 26 s after it wrote that three claims in its verdict file were still unchecked; the file stayed wrong. */
+const refuseWorkingJudge = (row: AgentRow, pane: PaneInfo, force: boolean | undefined) =>
+  row.role === "judge" && row.pane?.openedByMuster && pane.agent === "pi" && pane.agent_status === "working" && !force
+    ? input(`agent_close refused: judge ${row.name} is still working, so its verdict can still change. Nothing was closed. Wait until its turn ends, read the verdict again, then close. If it hangs, close with force: true`)
+    : Effect.void;
 
 export const laneClose = (dir: string, slug: string, params: { discard?: boolean } = {}) =>
   Effect.gen(function* () {
@@ -5801,6 +5808,7 @@ const closeRow = (dir: string, params: AgentCloseInput) =>
         if (holder) {
           notes.push(`pane ${row.pane.paneId} kept: ${holder.name} is bound to it`);
         } else if (located) {
+          yield* refuseWorkingJudge(row, located, params.force);
           const tail = yield* paneRead(located.pane_id, CLOSE_READ_LINES).pipe(Effect.catch(() => Effect.succeed("")));
           const saved = join(closedDir(dir), `${row.name}-${env.now().getTime()}.txt`);
           mkdirSync(dirname(saved), { recursive: true });

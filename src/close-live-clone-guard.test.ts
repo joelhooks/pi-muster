@@ -38,6 +38,28 @@ describe("close live clone guard", () => {
     expect(existsSync(row.cwd)).toBe(false);
   });
 
+  it("keeps a judge that is still working, and closes it once its turn ends or with force", async () => {
+    for (const finish of ["idle", "force"] as const) {
+      const { h, dir, row } = await setup();
+      await runWith(h, mutate(dir, project => Effect.succeed([{ ...project, agents: project.agents.map(agent => ({ ...agent, role: "judge" as const })) }, undefined] as const)));
+      const pane = h.herdr.panes.get(row.pane!.paneId)!;
+      pane.agent = "pi"; pane.agent_status = "working";
+      await expect(runWith(h, agentClose(dir, { name: row.name }))).rejects.toThrow("is still working, so its verdict can still change");
+      expect(h.herdr.panes.has(row.pane!.paneId)).toBe(true);
+      expect((await runWith(h, load(dir))).agents[0]?.state).toBe(row.state);
+      if (finish === "idle") pane.agent_status = "idle";
+      expect((await runWith(h, agentClose(dir, { name: row.name, force: finish === "force" }))).row.state).toBe("closed");
+      expect(h.herdr.panes.has(row.pane!.paneId)).toBe(false);
+    }
+  });
+
+  it("closes a worker that is still working", async () => {
+    const { h, dir, row } = await setup();
+    const pane = h.herdr.panes.get(row.pane!.paneId)!;
+    pane.agent = "pi"; pane.agent_status = "working";
+    expect((await runWith(h, agentClose(dir, { name: row.name }))).row.state).toBe("closed");
+  });
+
   it("force does not bypass a live pane", async () => {
     const { h, dir, row } = await setup();
     const commit = sh(row.cwd, "rev-parse", "HEAD").trim();
