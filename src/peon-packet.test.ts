@@ -172,7 +172,7 @@ describe("peon packet intake", () => {
     expect(status.agents).toEqual([]);
     expect(status.board).toContain(`packets waiting: ${packet.id.slice(0, 10)} peon:peon1 reported`);
     const brain = status.notes.find(note => note.startsWith("brain: "))?.slice("brain: ".length);
-    expect(readFileSync(brain!, "utf8")).toContain("from `peon:peon1` in ");
+    expect(readFileSync(brain!, "utf8").split("\n").find(line => line.includes("from `peon:peon1` in "))).toContain(packet.id.slice(0, 12));
     expect(await runWith(h, laneClose(dir, lane))).toMatchObject({ closed: false, lane: { state: "draining" }, pending: [`packet ${packet.id.slice(0, 12)} is reported`] });
     await runWith(h, packetLand(dir, { id: packet.id, outcome: "rejected", evidence: "fixture" }));
     expect(await runWith(h, laneClose(dir, lane))).toMatchObject({ closed: true });

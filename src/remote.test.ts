@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, renameSync, utimesSync, statSync, chmodSync, unlinkSync, rmdirSync } from "node:fs";
+import { archivePath } from "./archive.ts";
 import type { Dirent } from "node:fs";
 import { HerdrApiError } from "@joelhooks/pi-bellwether/herdr-client";
 import { sessionDirFor, shellQuote } from "./argv.ts";
@@ -1818,6 +1819,19 @@ describe("remote owner operations", () => {
     writeFileSync(join(launched.row.cwd, ".pi/muster/notes", `${noteId}.json`), JSON.stringify({ project: "probe", machine: "remote", agent: "earlier-row", lane: "elsewhere", owner: "old-owner", item }));
     const notesResult = await s.run(ingestRemotePackets(s.dir));
     expect(notesResult.notes).toEqual([]);
+  });
+  it("knows an archived row's sidecars, ruled on or never ingested", async () => {
+    const { s, launched } = await launchedFork();
+    const id = sh(launched.row.cwd, "rev-parse", "HEAD").trim(), ruled = "a".repeat(40);
+    const packet = { id, kind: "commit" as const, artifact: null, lane: "elsewhere", agent: "earlier-row", report: "/report", checks: [], state: "reported" as const, verification: null, landedAs: null, reportedAt: "2026-10-13T00:00:00.000Z", updatedAt: "2026-10-13T00:00:00.000Z" };
+    for (const one of [packet, { ...packet, id: ruled }]) {
+      const root = join(launched.row.cwd, ".pi/muster/packets", one.id); mkdirSync(root, { recursive: true });
+      writeFileSync(join(root, "packet.json"), JSON.stringify({ project: "probe", machine: "remote", packet: one, reportText: "report" }));
+    }
+    writeFileSync(archivePath(s.dir), `${JSON.stringify({ dir: s.dir, row: { ...launched.row, name: "earlier-row", lane: "elsewhere", state: "closed", pane: null }, packets: [{ ...packet, id: ruled, state: "committed", landedAs: ruled }] })}\n`);
+    const result = await s.run(ingestRemotePackets(s.dir));
+    expect(result.notes).toEqual([`packet sidecar ${id.slice(0, 12)} was left by closed row earlier-row and never ingested; ignored for ${launched.row.name} (check it landed if that work matters)`]);
+    expect((await s.run(load(s.dir))).packets).toEqual([]);
   });
   // aih-support-sweep, 2026-10-14: codetv-workshop rows had run in the remote1 ai-hero source checkout; every aih clone
   // copied their sidecars, ingest refused them as "invalid sidecar identity" and close refused lgseat2 and giftnow.

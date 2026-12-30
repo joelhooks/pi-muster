@@ -100,6 +100,7 @@ import { parseSessionModel, restoreProfile, SESSION_MODEL_READ_SCRIPT } from "./
 import { readToolLoadout, TOOL_LOADOUT_READ_SCRIPT, toolLoadoutVerdict } from "./tool-loadout.ts";
 import { resolveSkills, skillIndex, withHiddenSkills } from "./skills.ts";
 import { registerProject } from "./switchboard-ops.ts";
+import { ARCHIVE_AFTER_MS, archiveFinished, openArchive, recall } from "./archive.ts";
 import { dataDir, projectPath, closedDir, create, exists, load, mutate, reportsDir } from "./store.ts";
 import { readRegistry } from "./registry.ts";
 import { watchFallback } from "./desk-local.ts";
@@ -1328,6 +1329,7 @@ export const ingestRemotePackets = (dir: string, owner?: string, timeoutMs = 30_
   const project = yield* load(dir);
   const notes: string[] = [];
   const failedMachines = new Set<string>();
+  const archive = openArchive(dir);
   for (const row of project.agents.filter(row => row.machine !== "local" && row.state !== "closed" && (!owner || row.owner === owner))) {
     const skipped = (reason: string) => notes.push(`machine ${row.machine}: ingest skipped for ${row.name}: ${reason}`);
     if (failedMachines.has(row.machine)) { skipped("machine unavailable earlier in this pass"); continue; }
@@ -1350,7 +1352,8 @@ export const ingestRemotePackets = (dir: string, owner?: string, timeoutMs = 30_
       yield* Effect.gen(function* () {
         // A closed row's sidecars travel with its checkout: a reused worktree, or a source checkout a row ran in, which
         // every later clone copies (rubicon-fitness and codetv-workshop, 2026-10-13). Note them; never let them block close.
-        const leftByClosed = (agent: string) => agent !== row.name && project.agents.some(other => other.name === agent && other.state === "closed" && other.machine === row.machine);
+        const leftByClosed = (agent: string) => agent !== row.name && (project.agents.some(other => other.name === agent && other.state === "closed" && other.machine === row.machine)
+          || (!project.agents.some(other => other.name === agent) && archive.row(agent)?.row.machine === row.machine));
         // content-grill, 2026-10-20: two live rows ran in one source checkout, so each row's pass saw the other's sidecars,
         // failed their identity and refused close. A live row sharing this checkout ingests its own sidecars on its pass.
         const sharedLive = (agent: string) => agent !== row.name && project.agents.some(other => other.name === agent && other.state !== "closed" && other.machine === row.machine && other.cwd === row.cwd);
@@ -1364,7 +1367,7 @@ export const ingestRemotePackets = (dir: string, owner?: string, timeoutMs = 30_
         if (entry.kind === "note") return;
         // A packet the catalog already holds is done, whichever row left it: a clone reused by a later row still
         // carries the earlier row's sidecars, and checking them against the new row refused close (🧠, 2026-10-12).
-        if (project.packets.some(prior => prior.id === entry.id)) return;
+        if (project.packets.some(prior => prior.id === entry.id) || archive.packets(entry.id).length) return;
         const sidecar = yield* decodeWith(decodeRemotePacket, entry.value);
         const packet = sidecar.packet;
         if (sidecar.project !== project.slug && packet.agent !== row.name) return ignoreForeign(sidecar.project);
@@ -4479,6 +4482,8 @@ const muteNameRefusal = (project: Project, name: string, machine: string, retry:
 export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowMs = 3_000 } = {}) => Effect.gen(function* () {
   const params = yield* decodeWith(decodeAgentLaunchRequest, raw);
   if (params.sleepMinutes !== undefined && params.action !== "restart") return yield* input("sleepMinutes requires action: restart");
+  // Also for a launch: an archived name is taken, and the answer names the restore.
+  yield* recall(dir, { rows: [params.name, params.from] });
   if (params.action === "adopt" || params.action === "restart") {
     if (hasStandingMetadata(params)) return yield* input("risk and until require action: launch, fork, or restore");
     return yield* agentLaunchForeground(dir, params);
@@ -5731,6 +5736,7 @@ const retryPendingRetires = (dir: string) => Effect.gen(function* () {
 });
 
 export const agentClose = (dir: string, params: AgentCloseInput) => Effect.gen(function* () {
+  yield* recall(dir, { rows: [params.name] });
   const project = yield* load(dir);
   const row = project.agents.find(agent => agent.name === params.name);
   // A close can remove the same bound shell a headless wake is about to use.
@@ -5968,8 +5974,8 @@ export const packetReport = (params: PacketReportInput) =>
     const proc = yield* Proc;
     if (!params.commit === !params.artifact) return yield* input("packet_report needs exactly one of commit or artifact");
     if (process.env.MUSTER_MACHINE && process.env.MUSTER_MACHINE !== "local") return yield* remoteReport(params);
-    const project = yield* load(params.dir);
-    const row = yield* findRow(project, params.agent);
+    yield* recall(params.dir, { rows: [params.agent] });
+    yield* findRow(yield* load(params.dir), params.agent);
     let id: string;
     let artifact: string | null = null;
     if (params.commit) {
@@ -5979,6 +5985,9 @@ export const packetReport = (params: PacketReportInput) =>
       if (!existsSync(artifact)) return yield* input(`artifact ${artifact} does not exist`);
       id = sha256File(artifact);
     }
+    yield* recall(params.dir, { packet: id });
+    const project = yield* load(params.dir);
+    const row = yield* findRow(project, params.agent);
     const known = project.packets.some((packet) => packet.id === id);
     const open = known ? [] : openPacketsOf(project, row.name);
     const earlier = yield* packetBuiltOn(open, { id, kind: params.commit ? "commit" : "artifact" }, earlierId =>
@@ -6245,6 +6254,7 @@ const verifyPeonPacket = (project: Project, packet: Packet & { peon: PeonPacketS
 export const packetVerify = (dir: string, id: string) =>
   Effect.gen(function* () {
     const env = yield* MusterEnv;
+    yield* recall(dir, { packet: id });
     let project = yield* load(dir);
     let ingestNotes: string[] = [];
     if (!project.packets.some(packet => packet.id === id || (id.length >= 7 && packet.id.startsWith(id)))) {
@@ -6782,6 +6792,7 @@ export const packetLand = (dir: string, params: PacketLandInput) =>
   Effect.gen(function* () {
     const env = yield* MusterEnv;
     const proc = yield* Proc;
+    yield* recall(dir, { packet: params.id });
     let project = yield* load(dir);
     yield* guardSideDesk(project, env.sessionId, "packet_land");
     // drovr, 2026-10-23: a remote packet reaches the catalog only through an ingest, and project_status act:false never
@@ -8024,6 +8035,8 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         Effect.catch(error => Effect.succeed({ notes: [`lane and clone lifecycle check skipped: ${error.message}`], alarms: [] as string[] })));
       autolandNotes.push(...lifecycle.notes);
       recoveryNotes.push(...lifecycle.alarms);
+      const archived = yield* archiveFinished(dir, act).pipe(Effect.catch(error => Effect.sync(() => { autolandNotes.push(`archive skipped: ${error.message}`); return [] as string[]; })));
+      if (archived.length) autolandNotes.push(`${act ? "moved" : "would move"} ${archived.length} row(s) closed over ${ARCHIVE_AFTER_MS / 86_400_000} days ago, and their packets, to the archive; naming one brings it back`);
     }
     const final = yield* load(dir);
     const label = yield* keepSpaceLabel(final, act);
@@ -8164,16 +8177,19 @@ export const projectReview = (dir: string, params: ReviewInput) =>
       try: () => existsSync(tailDir) ? readdirSync(tailDir).sort() : [],
       catch: error => new StoreError({ path: tailDir, message: String(error) }),
     });
+    const archive = openArchive(dir);
     const retroLanes = before.lanes.filter(lane => lane.kind === "work" && lane.state === "closed" && !lane.discarded &&
       (!before.lastRetroAt || Date.parse(lane.closedAt ?? lane.updatedAt) > Date.parse(before.lastRetroAt)))
       .map(lane => {
-        const agents = before.agents.filter(agent => agent.lane === lane.slug);
+        // A row somebody named since is back in the catalog; its archived copy stays behind.
+        const archived = archive.lane(lane.slug);
+        const agents = [...before.agents, ...archived.map(work => work.row).filter(row => !before.agents.some(agent => agent.sessionId === row.sessionId))].filter(agent => agent.lane === lane.slug);
         return {
           slug: lane.slug,
           sessionFiles: agents.filter(agent => agent.role === "worker").flatMap(agent => agent.sessionFile ? [agent.sessionFile] : []),
           closedTails: tailFiles.filter(file => agents.some(agent => file.startsWith(`${agent.name}-`) &&
             /^(?:restart-)?\d+\.txt$/.test(file.slice(agent.name.length + 1)))).map(file => join(tailDir, file)),
-          reports: before.packets.filter(packet => packet.lane === lane.slug).map(packet => packet.report),
+          reports: [...before.packets, ...archived.flatMap(work => work.packets).filter(packet => !before.packets.some(known => known.id === packet.id))].filter(packet => packet.lane === lane.slug).map(packet => packet.report),
         };
       });
     const proposal = proposeReview(before);

@@ -84,7 +84,7 @@ describe("project_move", () => {
     expect(project.packets[0]?.artifact).toBe(brief.replace(old, to));
     expect(readFileSync(report.replace(old, to))).toEqual(reportBytes);
     expect(readFileSync(tail.replace(old, to))).toEqual(tailBytes);
-    expect(readFileSync(board.replace(old, to), "utf8")).toContain("## Finished, waiting for a ruling");
+    expect(readFileSync(board.replace(old, to), "utf8")).toMatch(/## Finished, waiting for a ruling, newest first \(1\)\n[\s\S]*fixture[\s\S]*`worker`/);
     expect(existsSync(dataDir(old))).toBe(false);
     expect(existsSync(board)).toBe(false);
     expect(readFileSync(unrelated, "utf8")).toBe("keep me");
