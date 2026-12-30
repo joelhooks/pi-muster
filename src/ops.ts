@@ -2199,10 +2199,37 @@ export const publishTokens = (project: Project, live: LiveCounts = {}) =>
 
 const BRAIN_MARKER = "generated_by: pi-muster";
 
-export function brainSummary(project: Project): string {
-  const esc = (text: string) => text.replace(/\|/g, "\\|").replace(/\n/g, " ");
-  const lanes = project.lanes.filter((lane) => !lane.archived);
-  const lines = [
+/** How many lines one section of the page shows before it counts the rest. */
+export const PAGE_SECTION_LINES = 20;
+
+/**
+ * One page on what is going on now: what runs, what waits and on whom, what is stuck, what comes next. It used to list
+ * every lane, packet and agent there ever was, 3.7 MB in one project (2026-12-30); the records keep all of that. The page
+ * depends on the records and the desk queue alone, never on the clock, so a pass that changed nothing leaves the file as it was.
+ */
+export function brainSummary(project: Project, desk: readonly DeskItem[] = []): string {
+  const line = (text: string, limit = 200) => { const flat = text.replace(/\s+/g, " ").trim(); return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat; };
+  const day = (at: string) => at.slice(0, 10);
+  const section = (title: string, items: readonly string[], none: string, limit = PAGE_SECTION_LINES) => [
+    `## ${title}${items.length ? ` (${items.length})` : ""}`, "",
+    ...(items.length ? items.slice(0, limit).map(item => `- ${item}`) : [none]),
+    ...(items.length > limit ? [`- and ${items.length - limit} more`] : []), "",
+  ];
+  const lanes = project.lanes.filter(lane => !lane.archived);
+  const label = (slug: string) => line(lanes.find(lane => lane.slug === slug)?.label ?? slug, 60);
+  const rows = new Map(project.agents.map(row => [row.name, row]));
+  const byAge = <T extends { readonly updatedAt: string }>(items: readonly T[]) => [...items].sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+  const live = byAge(project.agents.filter(row => row.state !== "closed"));
+  const stuck = live.filter(row => row.state === "crashed" || row.state === "failed" || row.state === "interrupted");
+  const running = live.filter(row => PROCESS_STATES.includes(row.state) || row.state === "asleep");
+  const open = byAge(project.packets.filter(packet => !TERMINAL_PACKET_STATES.includes(packet.state)));
+  const waitsOn = (packet: Packet) => { const row = rows.get(packet.agent); return packet.peon?.owner ?? row?.ownerName ?? row?.owner ?? "its owner"; };
+  const busy = new Set([...live.map(row => row.lane), ...open.map(packet => packet.lane)]);
+  const empty = byAge(lanes.filter(lane => lane.kind === "work" && (lane.state === "open" || lane.state === "draining") && !busy.has(lane.slug)));
+  const asks = desk.filter(item => item.kind === "decision" || item.kind === "approval" || item.kind === "blocked");
+  const next = lanes.filter(lane => lane.state === "proposed").sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || a.createdAt.localeCompare(b.createdAt));
+  const done = lanes.filter(lane => lane.state === "closed" && !lane.discarded).sort((a, b) => (b.closedAt ?? b.updatedAt).localeCompare(a.closedAt ?? a.updatedAt));
+  return [
     "---",
     `title: ${JSON.stringify(`${project.label}: Muster board`)}`,
     `type: ${JSON.stringify(project.boardType)}`,
@@ -2216,50 +2243,42 @@ export function brainSummary(project: Project): string {
     "",
     `# ${project.label}`,
     "",
-    "Muster writes this page from `.brain/data/muster/project.json`. Edit the project through Muster; hand edits here are overwritten.",
+    `Muster writes this page on each owner pass; hand edits are overwritten. Records last changed ${project.updatedAt}. Everything ever done is in \`.brain/data/muster/project.json\`.`,
     "",
-    `- Outcome: ${project.outcome}`,
-    `- Review trigger: ${project.reviewTrigger}`,
-    `- Next action: ${project.nextAction}`,
-    ...(project.headline ? [`- Now: ${project.headline}`] : []),
+    ...(project.headline ? [`- Now: ${line(project.headline, 400)}`] : []),
+    `- Next action: ${line(project.nextAction, 600)}`,
+    `- Outcome: ${line(project.outcome, 600)}`,
+    `- Review trigger: ${line(project.reviewTrigger, 300)}`,
     `- Mode: ${project.mode}; state: ${project.state}`,
     "",
-    "## Critical path",
+    ...section("Running", running.map(row => `${label(row.lane)}: \`${row.name}\`, ${row.role}, ${row.state} since ${day(row.updatedAt)}`), "Nobody.", 60),
+    ...section("Waiting on Joel", asks.map(item => `${line(item.title)} (\`${item.id}\`, ${item.kind}, ${day(item.ts)})`), "Nothing."),
+    ...section("Finished, waiting for a ruling, newest first", [...open].reverse().map(packet => `\`${packet.id.slice(0, 12)}\` from \`${packet.agent}\` in ${label(packet.lane)}, ${packet.state} ${day(packet.updatedAt)}, waits on ${waitsOn(packet)}`), "Nothing."),
+    ...section("Stuck", stuck.map(row => `${label(row.lane)}: \`${row.name}\` ${row.state} since ${day(row.updatedAt)}, waits on ${row.ownerName ?? row.owner}`), "Nothing."),
+    ...section("Open lanes with nobody in them", empty.map(lane => `${label(lane.slug)} (\`${lane.slug}\`), quiet since ${day(lane.updatedAt)}`), "None."),
+    ...section("Next", next.map(lane => `${label(lane.slug)}: ${line(lane.goal)}`), "Nothing queued.", 10),
+    "## Critical path", "",
+    ...(project.criticalPath.length ? project.criticalPath.map((step, index) => `${index + 1}. ${line(step.replace(/^\s*\d+[.)]\s+/, ""), 400)}`) : ["(none recorded)"]),
     "",
-    ...(project.criticalPath.length ? project.criticalPath.map((step, index) => `${index + 1}. ${step}`) : ["(none recorded)"]),
-    "",
-    "## Lanes",
-    "",
-    "| Lane | State | Goal |",
-    "| --- | --- | --- |",
-    ...lanes.map((lane) => `| ${esc(lane.label)} | ${lane.state} | ${esc(lane.goal)} |`),
-    "",
-    "## Packets",
-    "",
-    "| Packet | Lane | Agent | State | Report | Evidence |",
-    "| --- | --- | --- | --- | --- | --- |",
-    ...project.packets.map((packet) => `| \`${packet.id.slice(0, 12)}\` | ${packet.lane} | ${packet.peon ? esc(`peon:${packet.peon.peon}`) : packet.agent} | ${packet.state} | \`${esc(packet.report)}\` | ${esc(packet.evidence ?? "-")} |`),
-    "",
-    "## Agents",
-    "",
-    "| Agent | Role | Lane | State | Restore |",
-    "| --- | --- | --- | --- | --- |",
-    ...project.agents.map(
-      (agent) =>
-        `| ${agent.name} | ${agent.role} | ${agent.lane} | ${agent.state} | ${agent.restore ? `\`cd ${esc(agent.restore.cwd)} && ${esc(displayedRestoreArgv(agent.machine, agent.restore.argv).join(" "))}\`` : "-"} |`,
-    ),
-    "",
-  ];
-  return lines.join("\n");
+    ...section("Finished lanes, newest first", done.map(lane => `${label(lane.slug)}, ${day(lane.closedAt ?? lane.updatedAt)}, delivery: ${lane.delivery}`), "None yet.", 10),
+  ].join("\n");
 }
 
 export const writeBrain = (project: Project) =>
-  Effect.sync(() => {
-    const path = join(project.dir, ".brain", "projects", "muster", `${project.slug}.svx`);
-    if (existsSync(path) && !readFileSync(path, "utf8").includes(BRAIN_MARKER)) return `kept hand-written ${path}`;
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, brainSummary(project));
-    return path;
+  Effect.gen(function* () {
+    const env = yield* MusterEnv;
+    return yield* Effect.sync(() => {
+      const path = join(project.dir, ".brain", "projects", "muster", `${project.slug}.svx`);
+      const before = existsSync(path) ? readFileSync(path, "utf8") : null;
+      if (before !== null && !before.includes(BRAIN_MARKER)) return `kept hand-written ${path}`;
+      const desk = (() => { try { return openDeskItems(readDesk(queuePath(project.slug, env.home))); } catch { return []; } })();
+      const page = brainSummary(project, desk);
+      if (page !== before) {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, page);
+      }
+      return path;
+    });
   });
 
 // ---------- project_open ----------
