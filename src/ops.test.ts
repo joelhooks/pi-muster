@@ -134,7 +134,7 @@ describe("side desks", () => {
     const prompt = h.herdr.initialPrompts.at(-1)!;
     expect(prompt).toContain("Discuss patterns");
     expect(prompt).toContain("never prompts or launches lanes or workers");
-    expect(prompt).toContain("desk_send");
+    expect(prompt).toContain("ratking send");
     expect(workPrompt(result.row, undefined)).toContain("never acts on prod");
   });
 

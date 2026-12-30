@@ -92,7 +92,7 @@ describe("Muster CLI launch PATH", () => {
   });
 
   // Fleet ships a tree, not a checkout. Local checkouts and CI still enforce Git modes.
-  it.skipIf(!hasGitIndex).each(["muster-heavy", "muster-digest", "muster-heavy.ts", "muster-digest.ts"])("%s is executable in Git's index", file => {
+  it.skipIf(!hasGitIndex).each(["muster-heavy", "muster-heavy.ts"])("%s is executable in Git's index", file => {
     const entry = execFileSync("git", ["ls-files", "-s", `bin/${file}`], { cwd: root, encoding: "utf8" });
     expect(entry.startsWith("100755 ")).toBe(true);
   });
@@ -103,15 +103,10 @@ describe("Muster CLI launch PATH", () => {
     execFileSync("tar", ["-xzf", join(destination, archive), "-C", destination]);
     const packed = join(destination, "package");
     symlinkSync(join(root, "node_modules"), join(packed, "node_modules"), "dir");
-    const h = harness();
-    const dir = await open(h);
     const environment = { ...process.env, PATH: `${join(packed, "bin")}${delimiter}${process.env.PATH}` };
     const heavy = spawnSync("muster-heavy", ["status"], { env: environment, encoding: "utf8" });
     expect(heavy.status, heavy.stderr).toBe(0);
     expect(heavy.stdout).toContain("jobs:");
-    const digest = spawnSync("muster-digest", [dir], { env: environment, encoding: "utf8" });
-    expect(digest.status, digest.stderr).toBe(0);
-    expect(digest.stdout).toContain("probe ");
     // A relative link outside the package mirrors npm's node_modules/.bin layout.
     const link = join(destination, "linked-heavy");
     symlinkSync("package/bin/muster-heavy", link);

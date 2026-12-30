@@ -68,14 +68,9 @@ afterEach(() => {
 });
 
 const OWNER_TOOLS = [
-  "desk_send",
   "thinking_set",
   "desk_inbox",
   "desk_answer",
-  "desk_phone",
-  "desk_report",
-  "desk_rulings",
-  "project_digest",
   "project_open",
   "project_move",
   "lane_open",
@@ -97,7 +92,7 @@ describe("extension modes", () => {
   it("gives a plain session the owner tools and no worker tool, and starts nothing", () => {
     const fake = fakePi();
     muster(fake.pi as never);
-    expect(fake.tools).toEqual(["owner_inbox", "owner_reply", "comms_doctor", "skill_find", ...OWNER_TOOLS]);
+    expect(fake.tools).toEqual(["comms_doctor", "skill_find", ...OWNER_TOOLS]);
     expect(fake.tools).toEqual(musterToolNames(process.env));
     expect(fake.defs.get("project_status")).toMatchObject({ parameters: { properties: { takeover: { type: "boolean" } } } });
     const { parameters } = fake.defs.get("project_update") as unknown as { parameters: TSchema };
@@ -120,7 +115,7 @@ describe("extension modes", () => {
     Object.assign(process.env, { MUSTER_ROLE: "worker", MUSTER_AGENT: "w1", MUSTER_PROJECT: "/p", MUSTER_OWNER: "boss" });
     const fake = fakePi();
     muster(fake.pi as never);
-    expect(fake.tools).toEqual(["owner_inbox", "owner_note", "owner_reply", "comms_doctor", "packet_report", "skill_find", "context_mark"]);
+    expect(fake.tools).toEqual(["owner_note", "comms_doctor", "packet_report", "skill_find", "context_mark"]);
     expect(fake.tools).toEqual(musterToolNames(process.env));
   });
 
@@ -128,7 +123,7 @@ describe("extension modes", () => {
     Object.assign(process.env, { MUSTER_ROLE: "boss", MUSTER_AGENT: "b1", MUSTER_PROJECT: "/p", MUSTER_OWNER: "hawk" });
     const fake = fakePi();
     muster(fake.pi as never);
-    expect(fake.tools).toEqual(["owner_inbox", "owner_note", "owner_reply", "comms_doctor", "packet_report", "skill_find", ...OWNER_TOOLS]);
+    expect(fake.tools).toEqual(["owner_note", "comms_doctor", "packet_report", "skill_find", ...OWNER_TOOLS]);
     expect(fake.tools).toEqual(musterToolNames(process.env));
   });
 });
@@ -232,7 +227,6 @@ const warnCases: Array<[string, Record<string, unknown>]> = [
   ["packet_report", { ...cleanReport, checks: [{ name: "Unit tests", outcome: "pass", detail: JOINED }] }],
   ["owner_note", { kind: "fyi", title: JOINED, body: PLAIN }],
   ["owner_note", { kind: "fyi", title: PLAIN, body: JOINED, replyTo: "uri" }],
-  ["desk_send", { to: "a/b", text: JOINED }],
   ["lane_deliver", { slug: "a", stage: "proven", evidence: JOINED }],
   ...["ratking", "intercom"].flatMap(tool => ["send", "ask", "reply"].map(action => [tool, { action, message: JOINED }] as [string, Record<string, unknown>])),
 ];
@@ -282,21 +276,6 @@ describe("readable message boundaries", () => {
     if (name === "packet_report") expect(ops.packetReport).toHaveBeenCalledOnce();
     else if (name === "desk_post") expect(ops.deskPost).toHaveBeenCalledOnce();
     else expect(ownerQueue.deliverOwnerItem).toHaveBeenCalledOnce();
-  });
-
-  it.each([
-    ["owner_inbox", {}, "OwnerInboxRetired", "ratking({ action: \"pending\" })"],
-    ["owner_reply", { uri: "uri", text: PLAIN }, "OwnerReplyRetired", "ratking({ action: \"reply\""],
-  ])("%s is a retired stub: it refuses with the replacement and touches no queue", async (name, params, code, instead) => {
-    const fake = fakePi();
-    muster(fake.pi as never);
-    const result = await fake.defs.get(String(name))!.execute("id", params, undefined, undefined, context());
-    expect(result).toMatchObject({ isError: true });
-    expect(result.content[0]?.text).toMatch(new RegExp(`^${code}: `));
-    expect(result.content[0]?.text).toContain(String(instead));
-    expect(result.content[0]?.text).toContain(`Fix: drop ${name} from any recurring instruction at its next re-arm.`);
-    expect(ownerQueue.deliverOwnerItem).not.toHaveBeenCalled();
-    expect(fake.pi.appendEntry).not.toHaveBeenCalled();
   });
 
   const resultHook = async (toolName: string, input: unknown, isError = false) => {

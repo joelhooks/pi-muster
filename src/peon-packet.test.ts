@@ -4,7 +4,6 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { dirname, join } from "node:path";
 import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { projectDigest } from "./digest.ts";
 import { agentLaunchForeground as agentLaunch, packetIntake, packetLand, packetReport, packetVerify, laneClose, laneOpen, projectOpen, projectReview, projectStatus } from "./ops.ts";
 import { withSourceLandLock } from "./peon-packet.ts";
 import { guardCatalogWriter, load, projectPath } from "./store.ts";
@@ -165,7 +164,7 @@ describe("peon packet intake", () => {
     expect(anotherHead.packet.id).not.toBe(missing.packet.id);
   });
 
-  it("shows the rowless packet in status, the Brain board, digest and retro, and drains the lane until its outcome", async () => {
+  it("shows the rowless packet in status, the project page and retro, and drains the lane until its outcome", async () => {
     const f = await fixture();
     const { h, dir, lane } = f;
     const { packet } = await f.intake();
@@ -173,10 +172,7 @@ describe("peon packet intake", () => {
     expect(status.agents).toEqual([]);
     expect(status.board).toContain(`packets waiting: ${packet.id.slice(0, 10)} peon:peon1 reported`);
     const brain = status.notes.find(note => note.startsWith("brain: "))?.slice("brain: ".length);
-    expect(readFileSync(brain!, "utf8")).toContain("| peon:peon1 | reported |");
-    const digest = await projectDigest(dir, { now: h.now, env: { HOME: h.home, MUSTER_FLEET_COMPUTE: "off" }, available: async () => false, run: async () => '{"slots":0,"holders":[]}' });
-    expect(digest.parts.packets).toMatchObject({ state: "ok", text: expect.stringContaining("packets 1 to land") });
-    expect(digest.parts.agents).toMatchObject({ state: "ok", text: "agents 0 work 0 idle 0 stale" });
+    expect(readFileSync(brain!, "utf8")).toContain("from `peon:peon1` in ");
     expect(await runWith(h, laneClose(dir, lane))).toMatchObject({ closed: false, lane: { state: "draining" }, pending: [`packet ${packet.id.slice(0, 12)} is reported`] });
     await runWith(h, packetLand(dir, { id: packet.id, outcome: "rejected", evidence: "fixture" }));
     expect(await runWith(h, laneClose(dir, lane))).toMatchObject({ closed: true });

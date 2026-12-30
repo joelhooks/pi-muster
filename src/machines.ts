@@ -25,24 +25,6 @@ export const heavyJobMachine = createMachine({
   states: { running: { on: { FINISH: to("finished"), LOSE: to("lost") } }, finished: { type: "final" }, lost: { type: "final" } },
 });
 
-/** Desk phone outbox: persist intent before send, feedback before resolution, and update receipts last. */
-export const deskPhoneMachine = createMachine({
-  schemas: { events: eventSchemas<{ type: "SENT" | "ANSWER" | "RESOLVE" | "UPDATE" }>("SENT", "ANSWER", "RESOLVE", "UPDATE") },
-  initial: "sending",
-  states: {
-    sending: { on: { SENT: to("pending") } },
-    pending: { on: { ANSWER: to("answered"), RESOLVE: to("resolved") } },
-    answered: { on: { RESOLVE: to("resolved") } },
-    resolved: { on: { UPDATE: to("closed") } },
-    closed: { type: "final" },
-  },
-});
-export const stepDeskPhone = (from: import("./domain.ts").DeskPhoneEntry["state"], event: { type: "SENT" | "ANSWER" | "RESOLVE" | "UPDATE" }, to: import("./domain.ts").DeskPhoneEntry["state"]) => {
-  const snapshot = deskPhoneMachine.resolveState({ value: from });
-  if (!snapshot.can(event) || transition(deskPhoneMachine, snapshot, event)[0].value !== to) return Effect.fail(new InputError({ message: `desk phone: ${event.type} cannot move ${from} to ${to}` }));
-  return Effect.void;
-};
-
 export type AgentEvent =
   | { type: "QUEUE_RESTORE" }
   | { type: "LAUNCH" }

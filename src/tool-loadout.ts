@@ -78,7 +78,7 @@ type OwnTool = { readonly name: string; readonly exposure?: string; readonly sou
  * session start. The extension's path comes from an always-registered tool; a `--tools` allowlist already hides unlisted
  * tools from getAllTools, so a lean row's choice stands.
  */
-export function inactiveOwnTools(all: readonly OwnTool[], active: readonly string[], anchor = "owner_inbox"): string[] {
+export function inactiveOwnTools(all: readonly OwnTool[], active: readonly string[], anchor = "comms_doctor"): string[] {
   const path = all.find(tool => tool.name === anchor)?.sourceInfo?.path;
   if (!path) return [];
   const on = new Set(active);

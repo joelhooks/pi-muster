@@ -9,11 +9,11 @@ const MINE = "/pkg/pi-muster/extensions/pi-muster.ts";
 const tool = (name: string, exposure = "direct", path = MINE) => ({ name, exposure, sourceInfo: { path } });
 
 it("names only Muster's own active-on-registration tools that a restored journal left inactive", () => {
-  const all = [tool("owner_inbox"), tool("packet_report"), tool("owner_note"), tool("deferred_one", "deferred"), tool("read", "direct", "builtin:read"), tool("other", "direct", "/x/other.ts")];
-  expect(inactiveOwnTools(all, ["owner_inbox", "read"])).toEqual(["packet_report", "owner_note"]);
-  expect(inactiveOwnTools(all, ["owner_inbox", "packet_report", "owner_note"])).toEqual([]);
+  const all = [tool("comms_doctor"), tool("packet_report"), tool("owner_note"), tool("deferred_one", "deferred"), tool("read", "direct", "builtin:read"), tool("other", "direct", "/x/other.ts")];
+  expect(inactiveOwnTools(all, ["comms_doctor", "read"])).toEqual(["packet_report", "owner_note"]);
+  expect(inactiveOwnTools(all, ["comms_doctor", "packet_report", "owner_note"])).toEqual([]);
   // Without the anchor (a --tools allowlist hid it, or Muster isn't loaded) nothing is guessed.
-  expect(inactiveOwnTools(all.filter(entry => entry.name !== "owner_inbox"), [])).toEqual([]);
+  expect(inactiveOwnTools(all.filter(entry => entry.name !== "comms_doctor"), [])).toEqual([]);
 });
 
 // calendar-app lime, 2026-10-24: a hand resume without MUSTER_ROLE recorded the worker tools as removed, and the
@@ -25,7 +25,7 @@ it("a worker reactivates its own tools at session start after its journal droppe
   vi.stubEnv("MUSTER_PROJECT", h.home); vi.stubEnv("MUSTER_MACHINE", "local");
   const registered: string[] = [];
   const hooks = new Map<string, Array<(...args: unknown[]) => unknown>>();
-  let active = ["read", "bash", "owner_inbox", "owner_reply"];
+  let active = ["read", "bash", "comms_doctor"];
   const setActiveTools = vi.fn((names: string[]) => { active = names; });
   const pi = {
     registerTool: (definition: { name: string }) => { registered.push(definition.name); },

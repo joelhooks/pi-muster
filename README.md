@@ -57,9 +57,7 @@ An owner pass backfills `ownerName` and pushes updated orchestration bindings to
 
 Detached launch helpers run on the owner's machine without a Pi event bus. They append their result to that owner's local queue and never send. Initial work travels through argv/file pointers and requires first-turn journal proof.
 
-`desk_phone` uses pi-ratking's record API (rat-king `819c4ab` or later). Item and update records go to the reserved `joel-phone` alias with encryption explicitly enabled, without a message wrapper. Answers arrive on `ratking/record`, never as agent text. Muster accepts them only when `verified` is true and the signed `did` matches the phone DID in the private `~/.config/muster/desk-inbox.json`; it never trusts the sender label alone. The same file's Switchboard DID must match this Pi's live pi-ratking status.
-
-Phone state remains in `~/.local/state/muster/desk-inbox/pending.json`. Old pending threads and their message references remain readable. A send intent without a confirmed receipt is never resent blindly; `sync` retries recorded rulings and resolved updates, not uncertain initial sends. `poll` only reads state. Muster opens no mailbox, lease or second reader. The inert `comms-network.ts` compatibility stand-in stays until the desk finishes restarting older Pis. All vendor code and fixtures are gone. The old lazy item, receipt and quarantine schema imports were phone/network-only, not part of non-phone Rat King operations. Inbound Muster messages and phone records share a process-local 500-ID deduplication window before any follow-up or notification. Owner items also deduplicate against the local queue by URI and CID, including deliveries with a new message ID.
+Muster opens no mailbox, lease or second reader. Inbound Muster messages share a process-local 500-ID deduplication window before any follow-up. Owner items also deduplicate against the local queue by URI and CID, including deliveries with a new message ID.
 
 ## Long-lived sessions
 
@@ -105,7 +103,7 @@ Role and alternate `skills` name standing skills (names or absolute paths); laun
 
 ## Tools
 
-Owner side: `project_open`, `project_move`, `project_update`, `lane_open`, `lane_deliver`, `lane_close`, `agent_launch`, `agent_close`, `packet_verify`, `packet_land`, `desk_post`, `project_status`, `project_review`, `desk_inbox`, `desk_answer`, `desk_report`, `desk_rulings`, `thinking_set` (a session lowers or raises its own thinking level, as an opted-in hawk may do when the line stops).
+Owner side: `project_open`, `project_move`, `project_update`, `lane_open`, `lane_deliver`, `lane_close`, `agent_launch`, `agent_close`, `packet_verify`, `packet_land`, `desk_post`, `project_status`, `project_review`, `desk_inbox`, `desk_answer`, `thinking_set` (a session lowers or raises its own thinking level, as an opted-in hawk may do when the line stops).
 
 ### Deploy posture
 
@@ -150,7 +148,7 @@ Muster's phone records keep the item title plus explanation, or an update's text
 
 The board header and turn feeds show one flow line: `WIP 2/3 · landed, not live: lexicon-pin 40m · oldest in flight 2h · last proven 35m ago`. `⚠ not flowing` marks WIP with no recent proof or stage movement for `policy.flowStallMin` (default 120), or a reported packet waiting longer than `policy.landWaitMin` (default 30). These limits are minutes and can be changed with `project_update`. No extra sounds or toasts.
 
-Worker side, when `MUSTER_AGENT` is set: `owner_note`, `packet_report` and per-role compaction (`--compact-at`, `/compact-at`). A worker (`MUSTER_ROLE=worker`) gets no project-management or operator tools. `owner_inbox` and `owner_reply` remain for one release as refusals that name their Rat King replacements.
+Worker side, when `MUSTER_AGENT` is set: `owner_note`, `packet_report` and per-role compaction (`--compact-at`, `/compact-at`). A worker (`MUSTER_ROLE=worker`) gets no project-management or operator tools.
 
 Each local launch, fork or restore gives its row a scratch folder at `~/.cache/muster-scratch/<project>/<name>-<8 hex>`, named to the agent in `MUSTER_SCRATCH`. A host can name another place for new folders in `~/.config/muster/scratch.json` (`{"root": "/abs/path"}`), which should be on the disk that holds its pnpm store and checkouts: installs cannot share files across disks. If that place cannot be used, the launch falls back to the home folder with a note, and folders that exist stay where they are. To go back, remove the file: Muster remembers each place it used in `~/.local/state/muster/scratch-roots`, and keeps cleaning up there. If it cannot be read, or a listed place is not there, no scratch is removed. To retire a place, empty it and take its line out. The path is recorded in the row's `SCRATCH_OWNED` event. `agent_close` deletes only that folder, and only when nothing in it would be lost: every checkout is clean with no stash, every branch, tag and HEAD is in the row's source repo or on a remote, no unfinished packet names a file in it, no other scratch checkout or worker clone borrows git objects from it, and there is no mount, process still using it, or metadata it cannot read. Agent sessions in it do not keep it: once everything else is proved, each one git does not track is copied to `~/.local/state/transcript-rescue/scratch-<project>-<folder>/`, read back and compared, and the close notes say where. The folder goes only once a backup has those copies on another machine: the host's backup writes the time it began into `~/.local/state/transcript-rescue/.offsite-since` when it has finished well. Without that file such a folder stays. Another local repo counts only by its own branches and tags, and not at all under `~/.cache` or a temp folder. Files a checkout's ignore rules cover do not count as work, except under `.brain/`. Files that finished packets name are first copied to the project's `closed` folder, and the packet then points at the copy. Otherwise the folder stays, with the reason in the close notes and a `SCRATCH_KEPT` event. A close checks scratch before it removes the row's clone, because `git clone --shared` checkouts borrow the clone's objects. The proof also lends them the source repo's objects, so they stay readable when the clone is already gone. A commit that only the row's clone holds does not count as saved, because the clone goes next. A proven folder is renamed to `<path>.removing` before it is deleted, so a restore during a close never loses the restored agent's files. Calling `agent_close` again retries, finishing any `.removing` folder first, and `force` does not skip the proof.
 
@@ -174,7 +172,9 @@ Owner mail is Rat King mail. Workers and bosses use `owner_note({kind, title, bo
 
 pi-ratking shows and wakes owner mail; Muster only claims the payloads it understands. Read open asks with `ratking({ action: "pending" })` and answer with `ratking({ action: "reply", replyTo })`. A send retries transient failures for up to about 3 minutes, then returns NOT DELIVERED; send it again. There is no local queue, sidecar or fallback. A launch result whose mail did not go out shows on the owner's next `project_status` for a day, with its log path.
 
-Slice 5 removed the JSONL owner queue under `~/.local/state/muster/owner-queue/`. Its files stay on disk, unread. `owner_inbox` and `owner_reply` refuse with `OwnerInboxRetired` and `OwnerReplyRetired` for one release, so recurring passes that still name them can drop them at their next re-arm.
+Slice 5 removed the JSONL owner queue under `~/.local/state/muster/owner-queue/`. Its files stay on disk, unread. Read owner mail with `ratking pending` and answer it with `ratking reply`.
+
+Seven tools nobody used, or that mostly failed, were removed on 2026-12-30: `owner_inbox`, `owner_reply`, `desk_send` (use `ratking send`), `desk_phone`, `desk_report`, `desk_rulings` and `project_digest` (read the project page). Their last version is commit `aff822c`; bring one back with `git show aff822c:src/<file>`.
 
 ## Switchboard
 
@@ -193,7 +193,7 @@ One inbox over every project's desk queue. It reads and routes; project desks st
 
 Packet reports still send one actionable Rat King message to the owner. The owner must verify and land them.
 
-The Muster desk feed suppresses ids created by this session's `desk_post`, `desk_answer`, and `desk_rulings` tools. It reserves the queue id before writing, keeps it in memory, and saves a `muster-desk-self-post` custom session entry for reload. A failed attempt may leave an unused reserved id. Other sessions' items still arrive, even when their sender label matches. The queue and inbox remain unchanged; only self-delivery is suppressed.
+The Muster desk feed suppresses ids created by this session's `desk_post` and `desk_answer` tools. It reserves the queue id before writing, keeps it in memory, and saves a `muster-desk-self-post` custom session entry for reload. A failed attempt may leave an unused reserved id. Other sessions' items still arrive, even when their sender label matches. The queue and inbox remain unchanged; only self-delivery is suppressed.
 
 With Bellwether's pane-close bus support, `agent_close` and `lane_close` notify Bellwether before closing a pane Muster opened. The `bellwether/pane-close/v1` event carries the pane id, recorded terminal id, reason and synchronous reply callback. Bellwether retires the owner's matching watches and withdraws their held wakes; close receipts report `watches retired: <ids>` (or `none`). Owners no longer need to cancel their own blocked-watch manually. With older Bellwether or no listener, list the pane's watches and cancel them first with `herdr_watch action=cancel id=<id>`. Fallback receipts name candidate ids from session receipts, not confirmed live watches; named agent targets need inspection too.
 
@@ -201,7 +201,7 @@ With Bellwether's pane-close bus support, `agent_close` and `lane_close` notify 
 
 ## Desk report
 
-When a desk holds several decisions, it publishes one static feedback page instead of a chat digest. `desk_report` builds it from report items: one card per decision, radio sets per decision axis, and a copy-feedback button. The page is noindex and holds no links or addresses. `desk_rulings` turns the pasted feedback into one resolving line per desk item, plus one message for the owner. The contract is in [skills/muster/references/desk-report.md](skills/muster/references/desk-report.md). The page inlines ratstack's `app.css` when it is on the machine (`MUSTER_DESK_REPORT_CSS` overrides the path).
+A desk posts each decision with `desk_post`. The Switchboard's page desk turns them into Joel's page: one card per decision, with one radio set per choice. How to write a card is in [skills/muster/references/desk-report.md](skills/muster/references/desk-report.md).
 
 ## State
 

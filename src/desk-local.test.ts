@@ -50,7 +50,7 @@ describe("desk local suppression", () => {
     expect(fresh.flush()).toBe(1);
   });
 
-  it.each(["desk_post", "desk_answer", "desk_rulings"])("%s reserves and persists the actual queue id before awaited writes, even on a later failure", async (name) => {
+  it.each(["desk_post", "desk_answer"])("%s reserves and persists the actual queue id before awaited writes, even on a later failure", async (name) => {
     const session = randomUUID();
     const entries: Array<{ type: string; data: unknown }> = [];
     const tools = new Map<string, Parameters<ExtensionAPI["registerTool"]>[0]>();

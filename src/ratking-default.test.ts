@@ -112,7 +112,7 @@ describe("no pi-intercom", { timeout: 30_000 }, () => {
     expect(outbox).toEqual([]);
   });
 
-  it("a Muster Pi with no pi-intercom delivers an owner note, an owner reply, a desk_send and a Switchboard nudge over ratking", async () => {
+  it("a Muster Pi with no pi-intercom delivers an owner note and a Switchboard nudge over ratking", async () => {
     const { h, dir } = await opened();
     await runWith(h, laneOpen(dir, { slug: "desk", label: "desk", goal: "desk", repo: dir }));
     await runWith(h, agentLaunch(dir, { action: "launch", name: "desk", role: "desk", lane: "desk", label: "desk", cwd: dir }));
@@ -167,20 +167,11 @@ describe("no pi-intercom", { timeout: 30_000 }, () => {
     expect(fake.requests.at(-1)).not.toHaveProperty("quiet");
     expect(fake.requests.at(-1)).not.toHaveProperty("record");
 
-    // The owner: owner_reply is a retired stub (pi-ratking's reply answers mail now), then desk_send and the Switchboard
-    // nudge from desk_post.
+    // The owner: the Switchboard nudge from desk_post.
     for (const key of ["MUSTER_ROLE", "MUSTER_AGENT", "MUSTER_LANE", "MUSTER_OWNER", "MUSTER_OWNER_NAME"]) delete process.env[key];
     process.env.MUSTER_ROLE = "boss"; process.env.RATKING_NAME = "titan";
     const owner = piWith(piRatking);
-    const before = fake.requests.length;
-    const reply = await owner.get("owner_reply")!.execute("id", { uri, text: "left" }, undefined, undefined, ctx(h.sessionId));
-    expect(reply).toMatchObject({ isError: true });
-    expect(text(reply)).toContain("OwnerReplyRetired");
-    expect(fake.requests).toHaveLength(before);
-    const desk = await owner.get("desk_send")!.execute("id", { to: "pilot/desk", text: "hello desk" }, undefined, undefined, ctx(h.sessionId));
-    expect(text(desk)).toContain("delivery: ratking · delivered");
-    expect(fake.requests.at(-1)).toMatchObject({ to: "pilot/desk", kind: "data" });
-    // The Switchboard rides its own Rat King name; `switchboard` stays the legacy desk_phone consumer's DID.
+    // The Switchboard rides its own Rat King name.
     registerSwitchboardSession(h.home, "switchboard-session", "ernestine");
     await owner.get("desk_post")!.execute("id", { kind: "decision", title: "pick one" }, undefined, undefined, ctx(h.sessionId));
     expect(fake.requests.at(-1)).toMatchObject({ to: "ernestine", kind: "data" });

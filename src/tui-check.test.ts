@@ -11,7 +11,6 @@ import type { OwnerItem } from "./domain.ts";
 import { SwitchboardOverlay, SwitchboardState, renderOverlay, renderRankedSummary, renderWidget } from "./switchboard-view.ts";
 import { inbox } from "./switchboard.ts";
 import { registerDeskFeed } from "./desk-feed-ext.ts";
-import { digestLine } from "./digest.ts";
 
 const now = Date.parse("2026-01-01T12:00:00Z");
 const title = "Review the 中文 preview 🐑 combining e\u0301 and a long synthetic explanation ".repeat(3);
@@ -72,9 +71,6 @@ describe.each(["dark", "light"])("Muster TUI %s theme", themeName => {
         inbox: { open: 1, blocked: 0, approval: 0, decision: 1, oldestMs: 900000 },
       } }, { expanded: true }, theme);
       if (!desk) throw new Error("Desk component missing");
-      const part = { state: "ok", text: title, compact: "synthetic" } as const;
-      const parts = { prs: part, kodiak: part, main: part, gates: part, agents: part, packets: part };
-      // Digest is plain text; its extension has no custom terminal renderer. Desk report builds HTML, not TUI.
       const surfaces = {
         ownerLine: ownerLine(title, theme).render(width),
         ownerToolExpanded: ownerToolResult(title, true, theme).render(width),
@@ -84,7 +80,6 @@ describe.each(["dark", "light"])("Muster TUI %s theme", themeName => {
         switchboardSummary: renderRankedSummary(state, width, theme),
         switchboardOverlay: renderOverlay(state, width, 20, theme),
         desk: desk.render(width),
-        digest: [digestLine("demo 12:00", parts, width)],
       };
       for (const [name, lines] of Object.entries(surfaces)) expect(checkTui(lines, width, palette), name).toEqual([]);
       if (width === 36 && themeName === "dark" && process.env.PI_MUSTER_TUI_PROOF) writeFileSync(process.env.PI_MUSTER_TUI_PROOF, Object.entries(surfaces).map(([name, lines]) => `### ${name}\n\n\`\`\`text\n${lines.map(stripVTControlCharacters).join("\n")}\n\`\`\``).join("\n\n"));

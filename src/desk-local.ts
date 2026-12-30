@@ -39,7 +39,7 @@ export function watchFallback(panes: readonly string[], entries = watchEntries.g
 }
 export function withDeskWrites(pi: ExtensionAPI): ExtensionAPI {
   const registerTool: ExtensionAPI["registerTool"] = tool => {
-    if (!["desk_post", "desk_answer", "desk_rulings"].includes(tool.name)) return pi.registerTool(tool);
+    if (!["desk_post", "desk_answer"].includes(tool.name)) return pi.registerTool(tool);
     pi.registerTool({ ...tool, async execute(...args) {
       const ctx = args[4];
       const posted = selfPosts(ctx.sessionManager.getSessionId());

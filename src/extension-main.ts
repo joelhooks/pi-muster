@@ -25,7 +25,7 @@ import { inactiveOwnTools } from "./tool-loadout.ts";
 import { FleetSteerPolicy, MAX_CADENCE_MINUTES, decodeProject, decodeTurnRecord } from "./domain.ts";
 import { createComms, catalogCommsSender } from "./comms.ts";
 import { commsDoctor, commsDoctorText } from "./comms-doctor.ts";
-import { RATKING_MESSAGE, RatkingComms, SEND_RETRY_DELAYS_MS, ratkingInbound, ratkingLoaded, ratkingTarget, registeredCatalogs, sendDeskRatking, subscribedSwitchboards } from "./comms-ratking.ts";
+import { RATKING_MESSAGE, RatkingComms, SEND_RETRY_DELAYS_MS, ratkingInbound, ratkingLoaded, ratkingTarget, registeredCatalogs, subscribedSwitchboards } from "./comms-ratking.ts";
 import {
   agentClose, endFinishedLanes,
   agentLaunch,
@@ -53,10 +53,7 @@ import { ownerLine, ownerReceipt, ownerToolResult } from "./owner-view.ts";
 import { deliverOwnerItem } from "./owner-queue.ts";
 import { deliverEnvReport, ENV_THING_KINDS, prepareEnvReport } from "./env-report.ts";
 import { ENV_REPORT_ACK, ownerNoteAccess } from "./owner-note-access.ts";
-import { registerDeskReport } from "./desk-report-ext.ts";
-import { registerDigest } from "./digest-ext.ts";
 import { registerSwitchboard } from "./switchboard-ext.ts";
-import { deskPhone, deskPhoneRecord } from "./switchboard-ops.ts";
 import { findSkills, skillIndex } from "./skills.ts";
 import { createVersionSkew, loadedVersion, withVersionSkew } from "./version-skew.ts";
 import { squashed } from "./readable.ts";
@@ -100,7 +97,6 @@ function readerFields(toolName: string, input: Record<string, unknown>, row: boo
     return [input.summary, input.body, input.deploy, input.proof, signals.working, signals.failing, signals.where, ...checks.flatMap(check => [check?.name, check?.detail])];
   }
   if (toolName === "owner_note") return [input.title, input.body];
-  if (toolName === "desk_send") return [input.text];
   if (toolName === "lane_deliver") return [input.evidence];
   // pi-ratking registers its tool as `ratking` by default; `intercom` is the older configured name (rats-nest, 2026-10-13).
   if (row && (toolName === "ratking" || toolName === "intercom") && ["send", "ask", "reply"].includes(String(input.action))) return [input.message];
@@ -377,24 +373,16 @@ export default function muster(host: ExtensionAPI) {
     const recordOff = pi.events.on("ratking/record", event => {
       if (typeof event !== "object" || event === null || !("record" in event) ||
         typeof event.record !== "object" || event.record === null || !("$type" in event.record) ||
-        !["sh.mschf.ratking.desk.answer", "sh.mschf.agentgraph.turn"].includes(String(event.record.$type))) return;
-      const id = deliveryId(event);
-      if (event.record.$type === "sh.mschf.agentgraph.turn") {
-        // pi-ratking renders done, blocked and crashed turns and wakes the owner (rat-king 9b183ea); Muster keeps only the
-        // in-process turn evidence and the $agents publish (strangler slice 5).
-        try {
-          const record = decodeTurnRecord(event.record);
-          turns.record(record);
-          if (!env.MUSTER_PROJECT) return;
-          const project = decodeProject(JSON.parse(readFileSync(projectPath(env.MUSTER_PROJECT), "utf8")));
-          if (project.agents.some(row => record.agent === `${project.slug}/${row.name}`)) scheduleTokenPublish(ctx);
-        } catch { /* malformed input or an unreadable catalog publishes nothing */ }
-        return;
-      }
-      if (!id || !handledDeliveries.claim(id)) return;
-      void Effect.runPromise(deskPhoneRecord(event).pipe(Effect.provide(layer(ctx))))
-        .then(notice => ctx.ui.notify(notice, notice.includes("answer failed") ? "warning" : "info"))
-        .catch(() => ctx.ui.notify("desk_phone answer failed: identity, record or queue unavailable; inspect pending state and run sync.", "warning"));
+        event.record.$type !== "sh.mschf.agentgraph.turn") return;
+      // pi-ratking renders done, blocked and crashed turns and wakes the owner (rat-king 9b183ea); Muster keeps only the
+      // in-process turn evidence and the $agents publish (strangler slice 5).
+      try {
+        const record = decodeTurnRecord(event.record);
+        turns.record(record);
+        if (!env.MUSTER_PROJECT) return;
+        const project = decodeProject(JSON.parse(readFileSync(projectPath(env.MUSTER_PROJECT), "utf8")));
+        if (project.agents.some(row => record.agent === `${project.slug}/${row.name}`)) scheduleTokenPublish(ctx);
+      } catch { /* malformed input or an unreadable catalog publishes nothing */ }
     });
     offRecord = typeof recordOff === "function" ? recordOff : undefined;
   });
@@ -408,16 +396,6 @@ export default function muster(host: ExtensionAPI) {
     comms.clear();
   });
 
-  // Slice 5 (Tin-Tin, audit 3; Switchboard 3mz4dicaynv6b): the JSONL owner queue is gone. Both tools stay one release
-  // as refusals, because recurring pi-until passes are immutable snapshots that still name them; remove them after.
-  const retired = (tool: string, instead: string) => ({ content: [{ type: "text" as const, text: `${tool === "owner_inbox" ? "OwnerInboxRetired" : "OwnerReplyRetired"}: owner mail now arrives as Rat King messages in this session; ${tool} failed because Muster's JSONL owner queue was removed (slice 5). ${instead} Fix: drop ${tool} from any recurring instruction at its next re-arm.` }], details: {}, isError: true as const });
-  pi.registerTool({
-    name: "owner_inbox", label: "Muster owner inbox (retired)",
-    description: "Retired: owner mail arrives as Rat King messages. Use ratking pending for open asks and ratking reply to answer. Refuses with the replacement call.",
-    renderCall: (_args, theme) => ownerLine("🐦 owner inbox (retired)", theme),
-    parameters: Type.Object({ since: Type.Optional(Type.String()), kinds: Type.Optional(Type.Array(StringEnum(["fyi", "progress", "done", "question", "blocked", "action"] as const))), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })), ack: Type.Optional(Type.Boolean()) }),
-    async execute() { return retired("owner_inbox", "Use ratking({ action: \"pending\" }) for open asks; new owner mail shows in this session as it arrives."); },
-  });
   const noteAccess = ownerNoteAccess(env);
   if (noteAccess) {
     pi.registerTool({
@@ -456,13 +434,6 @@ export default function muster(host: ExtensionAPI) {
       },
     });
   }
-  pi.registerTool({
-    name: "owner_reply", label: "Muster owner reply (retired)",
-    description: "Retired: answer owner mail with ratking reply and the message id it arrived with. Refuses with the replacement call.",
-    renderCall: (_args, theme) => ownerLine("🐦 owner reply (retired)", theme),
-    parameters: Type.Object({ uri: Type.String(), text: Type.String() }),
-    async execute() { return retired("owner_reply", "Answer with ratking({ action: \"reply\", replyTo: \"<message id>\", summary, message })."); },
-  });
 
   pi.registerTool({
     name: "comms_doctor", label: "Muster comms doctor",
@@ -538,18 +509,6 @@ export default function muster(host: ExtensionAPI) {
   if (worker) return;
 
   pi.registerTool({
-    name: "desk_send", label: "Fleet desk send",
-    description: "Send to a registered project/row desk or role over Rat King by name, with a private receipt. Not delivered fails loudly, with no fallback. Accepted is not acked.",
-    parameters: Type.Object({ to: Type.String(), text: Type.String() }),
-    async execute(_id, params, signal, _onUpdate, ctx) {
-      const dir = resolve(env.MUSTER_PROJECT ?? ctx.cwd);
-      return run(ctx, signal, Effect.flatMap(Comms, comms => sendDeskRatking({ home: homedir(), dir, to: params.to, text: params.text,
-        sender: ctx.sessionManager.getSessionId(), id: randomUUID(), at: new Date().toISOString(), comms,
-      })), result => `delivery: ratking · ${result.network.status}${result.network.detail ? ` (${result.network.detail})` : ""}${result.network.id ? ` · ratking id: ${result.network.id}` : ""}\nreceipt: ${result.receipt} · id: ${result.id}`, result => result.lost);
-    },
-  });
-
-  pi.registerTool({
     name: "thinking_set",
     label: "Muster thinking level",
     description:
@@ -568,15 +527,6 @@ export default function muster(host: ExtensionAPI) {
 
   registerDeskFeed(pi, env);
   registerSwitchboard(pi, { env, layer, run });
-  pi.registerTool({
-    name: "desk_phone", label: "Desk phone",
-    description: "Route one open rats-nest desk card to Joel's allowlisted phone (send); inspect durable pending state (poll); retry recorded rulings and close resolved threads (sync). Uses pi-ratking's encrypted record send and existing reader; Muster starts no consumer. Supply one desk-report card with marked suggestions; never decide for Joel.",
-    parameters: Type.Object({ action: StringEnum(["send", "poll", "sync"] as const), card: Type.Optional(Type.Unknown({ description: "One muster-desk-report.items.v1 card, including id, why, choices with suggest, and report context. Required for send." })), page: Type.Optional(Type.String()) }),
-    execute: (_id, params, signal, _onUpdate, ctx) => run(ctx, signal, deskPhone(params), result => JSON.stringify(result)),
-  });
-  registerDeskReport(pi, { run });
-  registerDigest(pi, env);
-
   pi.registerTool({
     name: "project_open",
     label: "Muster project open",

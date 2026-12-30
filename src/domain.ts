@@ -1,7 +1,6 @@
 import { Effect, Schema, SchemaTransformation } from "effect";
 import { modelAliases, resolveModel } from "./models.ts";
 import { POST_NSID, MENTION_NSID } from "./owner-lexicon.ts";
-import { DeskReport } from "./desk-report.ts";
 
 /**
  * Muster's domain values. Every file Muster reads or writes decodes through
@@ -1163,11 +1162,6 @@ export function effectivePolicy(roster: Roster | undefined, policy: Policy | und
 export const decodePolicy = Schema.decodeUnknownSync(Policy);
 export const decodeProject = Schema.decodeUnknownSync(Project);
 export const decodeDeskItem = Schema.decodeUnknownSync(DeskItem);
-const DeskInboxDid = Schema.String.check(Schema.isPattern(/^did:[a-z0-9]+:[^\s]+$/u));
-export const DeskInboxIdentities = Schema.Struct({ switchboard: DeskInboxDid, phone: DeskInboxDid });
-export type DeskInboxIdentities = typeof DeskInboxIdentities.Type;
-export const decodeDeskInboxIdentities = Schema.decodeUnknownSync(DeskInboxIdentities);
-export const decodeDeskPhoneCards = Schema.decodeUnknownSync(DeskReport.fields.items);
 const DeskDateTime = Schema.String.check(Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u), Schema.makeFilter(value => Number.isFinite(Date.parse(value)), { expected: "datetime" }));
 export const DeskUrgency = Schema.Literals(["now", "today", "later"]);
 export const DeskGuard = Schema.Struct({ class: Schema.Literals(["money", "signature", "outward"]), specifics: Schema.String });
@@ -1193,7 +1187,7 @@ export const DeskRecordItem = Schema.Struct({
   rows: Schema.optionalKey(Schema.Struct({ key: Schema.String, label: Schema.String,
     items: Schema.Array(Schema.Struct({ v: Schema.String, label: Schema.String, on: Schema.Boolean })),
   })), supersedes: Schema.optionalKey(Schema.String),
-  // Decision-record fields (rat-king lexicon desk.item). All optional; desk_phone items carry none.
+  // Decision-record fields (rat-king lexicon desk.item). All optional.
   asker: Schema.optionalKey(Schema.Struct({ name: Schema.String, messageId: Schema.String })),
   dueBy: Schema.optionalKey(DeskDateTime),
   urgency: Schema.optionalKey(DeskUrgency),
@@ -1245,37 +1239,6 @@ export const decodeDeskRecordUpdate = Schema.decodeUnknownSync(DeskRecordUpdate)
 export const DeskRecordReceipt = Schema.Struct({ status: Schema.Literal("delivered"), id: Schema.String,
   seq: Schema.optionalKey(Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1))),
 });
-export const decodeDeskRecordReceipt = Schema.decodeUnknownSync(DeskRecordReceipt);
-/** Read compatibility for existing pending threads; no legacy transport or receipt writer. */
-export const LegacyDeskReceipt = Schema.Struct({ receipt: Schema.Struct({ state: Schema.String,
-  message: Schema.Struct({ messageId: Schema.String }),
-}) });
-export const decodeRatkingRecord = Schema.decodeUnknownSync(Schema.Struct({
-  id: Schema.String, from: Schema.String, did: Schema.String, verified: Schema.Literal(true),
-  record: Schema.Unknown, replyTo: Schema.optionalKey(Schema.String),
-}));
-export type RatkingRecord = ReturnType<typeof decodeRatkingRecord>;
-function deskPhoneStateSchema() {
-  const facts = { item: DeskRecordItem, page: Schema.String };
-  const sent = { ...facts, messageTid: Schema.String, receipt: Schema.Union([DeskRecordReceipt, LegacyDeskReceipt]) };
-  const entry = Schema.Union([
-    Schema.Struct({ ...facts, state: Schema.Literal("sending") }),
-    Schema.Struct({ ...sent, state: Schema.Literal("pending") }),
-    Schema.Struct({ ...sent, state: Schema.Literal("answered"), answer: Schema.Struct({ tid: Schema.String, text: Schema.String }) }),
-    Schema.Struct({ ...sent, state: Schema.Literal("resolved") }),
-    Schema.Struct({ ...sent, state: Schema.Literal("closed"), updateReceipt: Schema.Union([DeskRecordReceipt, LegacyDeskReceipt]) }),
-  ]);
-  return Schema.Struct({ identities: DeskInboxIdentities, entries: Schema.Record(Schema.String, entry) });
-}
-export async function decodeDeskPhoneState(value: unknown) {
-  return Schema.decodeUnknownSync(await deskPhoneStateSchema())(value);
-}
-export async function encodeDeskPhoneState(value: DeskPhoneState) {
-  const schema = await deskPhoneStateSchema();
-  const decoded = Schema.decodeUnknownSync(Schema.toType(schema))(value);
-  return Schema.encodeSync(schema)(decoded);
-}
-export type DeskPhoneState = Awaited<ReturnType<typeof decodeDeskPhoneState>>;
 /** One send of a desk record to desk-inbox: what came back, never retried by itself. */
 /** reason is a fixed class, never transport detail: a refusal's text can quote the record. */
 export const DeskMirrorReason = Schema.Literals(["delivered", "unknown name", "refused", "timeout", "error", "not loaded", "no message id", "not mirrored", "no receipt", "invalid"]);
@@ -1295,7 +1258,6 @@ export const DeskMirrorState = Schema.Struct({
 export type DeskMirrorState = typeof DeskMirrorState.Type;
 export const decodeDeskMirrorState = Schema.decodeUnknownSync(DeskMirrorState);
 export const encodeDeskMirrorState = Schema.encodeSync(DeskMirrorState);
-export type DeskPhoneEntry = DeskPhoneState["entries"][string];
 export const decodeAgentName = Schema.decodeUnknownSync(AgentName);
 export const decodeSlug = Schema.decodeUnknownSync(Slug);
 /** The remote tool-loadout reader's output (tool-loadout.ts). */

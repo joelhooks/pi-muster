@@ -1,29 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { Effect, Schema } from "effect";
-import { decodeDeskItem, decodeRatkingRecord, decodeDeskRecordItem, decodeDeskRecordAnswer, decodeDeskRecordUpdate, decodeDeskInboxIdentities,
+import { Effect } from "effect";
+import { decodeDeskItem, decodeDeskRecordItem, decodeDeskRecordAnswer, decodeDeskRecordUpdate,
   decodeDeskDecisionFields, decodeDeskMirrorState, encodeDeskMirrorState,
-  type DeskAnswerDraft, type DeskDecisionFields, type DeskInboxIdentities, type DeskItem, type DeskMirrorReason, type DeskMirrorState, type DeskRecordAnswer, type DeskRecordItem, type DeskRecordUpdate } from "./domain.ts";
+  type DeskAnswerDraft, type DeskDecisionFields, type DeskItem, type DeskMirrorReason, type DeskMirrorState, type DeskRecordAnswer, type DeskRecordItem, type DeskRecordUpdate } from "./domain.ts";
 import { RatkingMissing } from "./comms-ratking.ts";
 import type { CommsDelivery, CommsShape } from "./runtime.ts";
-import { FEEDBACK_SCHEMA, LATER, optionsOf, rulingText, rulings, type Feedback, type FeedbackValue, type ReportCard } from "./desk-report.ts";
-import type { DeskAnswerInput } from "./switchboard-ops.ts";
+import { LATER, optionsOf, type ReportCard } from "./desk-report.ts";
 
-export type { DeskInboxIdentities } from "./domain.ts";
-export type DeskInboxTransport = Pick<CommsShape, "sendRecord">;
 export class DeskInboxError extends Error {
   readonly _tag = "DeskInboxError";
 }
 const refuse = (reason: string): never => { throw new DeskInboxError(reason); };
-const boundary = <A>(f: () => A) => Effect.try({ try: f, catch: error => error instanceof DeskInboxError ? error : new DeskInboxError("Invalid desk record") });
 const decodeItem = decodeDeskRecordItem;
 const decodeAnswer = decodeDeskRecordAnswer;
 const decodeUpdate = decodeDeskRecordUpdate;
-const identitiesFrom = (value: unknown): DeskInboxIdentities => {
-  try { return { ...decodeDeskInboxIdentities(value) }; }
-  catch { return refuse("Desk inbox identities are required and must be did: strings"); }
-};
 
 /** Marker counts as a word. Detail belongs in the card body, not the phone summary. */
 export function phoneSummary(text: string, limit = 100): string {
@@ -81,70 +73,9 @@ export function deskInboxCard(value: unknown): ReportCard {
   };
 }
 
-export interface PendingDeskItem {
-  readonly item: DeskRecordItem;
-  /** Persist the send result's tid. Keep only unresolved items in this list. */
-  readonly messageTid: string;
-  readonly page: string;
-}
-
-/** pi-ratking owns cryptography and ack. This edge checks the configured signed phone DID,
- * the pending reference and feedback axes before producing any resolving input. */
-export function consumeDeskAnswer(options: {
-  identities: DeskInboxIdentities;
-  event: unknown;
-  pending: readonly PendingDeskItem[];
-}) {
-  return Effect.gen(function* () {
-    const identities = yield* boundary(() => identitiesFrom(options.identities));
-    return yield* boundary(() => {
-      const message = decodeRatkingRecord(options.event);
-      if (message.did !== identities.phone) refuse("Desk answer sender is not allowlisted");
-      const answer = decodeAnswer(message.record);
-      const pending = options.pending.find(entry => entry.item.project === answer.project && entry.item.itemId === answer.itemId);
-      if (!pending) return refuse("Unknown or resolved desk item");
-      if (answer.inReplyTo !== pending.messageTid) refuse("Desk answer references a different message");
-      const card = deskInboxCard(pending.item);
-      const item = decodeItem(pending.item);
-      const entries: [string, FeedbackValue][] = [];
-      for (const [key, value] of Object.entries(answer.values)) {
-        const choice = item.choices.find(axis => axis.key === key);
-        if (!choice || typeof value !== "string" || !choice.options.some(option => option.id === value)) refuse("Unknown desk axis or option");
-        // value has been checked against the referenced option set.
-        if (typeof value === "string") entries.push([key, value]);
-      }
-      for (const [key, value] of Object.entries(answer.rows ?? {})) {
-        if (!item.rows || key !== item.rows.key || !Array.isArray(value) ||
-          !value.every(v => typeof v === "string" && item.rows?.items.some(row => row.v === v)) || new Set(value).size !== value.length) refuse("Unknown desk row selection");
-        // Decode the validated wire array to a typed feedback value.
-        entries.push([key, Schema.decodeUnknownSync(Schema.Array(Schema.String))(value)]);
-      }
-      if (answer.note !== undefined) entries.push(["t", answer.note]);
-      const feedback: Feedback = { schema: FEEDBACK_SCHEMA, page: pending.page,
-        items: { [answer.itemId]: Object.fromEntries(entries) } };
-      const result = rulings({ schema: "muster-desk-report.items.v1", slug: pending.page, snapshot: "", seed: "", groups: [], items: [card] }, feedback);
-      const ruling = result.rulings[0];
-      if (!ruling) return refuse("No desk ruling");
-      return { feedback, deskAnswer: { project: answer.project, id: answer.itemId, answer: rulingText(ruling) } satisfies DeskAnswerInput, answerTid: message.id };
-    });
-  });
-}
-
 export function deskInboxUpdate(options: { project: string; itemId: string; state: DeskRecordUpdate["state"]; text?: string }): DeskRecordUpdate {
   return decodeUpdate({ $type: "sh.mschf.ratking.desk.update", project: options.project, itemId: options.itemId,
     state: options.state, ...(options.text !== undefined ? { text: phoneSummary(options.text) } : {}) });
-}
-
-/** Sends only named, encrypted records. No mailbox, cursor, consumer or lease belongs here. */
-export function deskInbox(options: { home: string; comms: DeskInboxTransport; identities: DeskInboxIdentities }) {
-  const identities = identitiesFrom(options.identities);
-  const send = (record: DeskRecordItem | DeskRecordUpdate) =>
-    (options.comms.sendRecord ?? RatkingMissing.sendRecord!)("joel-phone", record, { encrypt: true });
-  return {
-    sendItem: (input: Parameters<typeof deskInboxItem>[0]) => boundary(() => deskInboxItem(input)).pipe(Effect.flatMap(send)),
-    sendUpdate: (input: Parameters<typeof deskInboxUpdate>[0]) => boundary(() => deskInboxUpdate(input)).pipe(Effect.flatMap(send)),
-    consumeAnswer: (input: Omit<Parameters<typeof consumeDeskAnswer>[0], "identities">) => consumeDeskAnswer({ ...input, identities }),
-  };
 }
 
 // ---------- desk-inbox mirror (decision records, step 3) ----------

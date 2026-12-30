@@ -23,14 +23,12 @@ export function dependencyStamp(root: string): string {
 export function musterToolNames(env: Readonly<NodeJS.ProcessEnv>): string[] {
   const worker = env.MUSTER_ROLE === "worker";
   return [
-    "owner_inbox",
     ...(ownerNoteAccess(env) ? ["owner_note"] : []),
-    "owner_reply",
     "comms_doctor",
     ...(env.MUSTER_AGENT && env.MUSTER_PROJECT && env.MUSTER_OWNER ? ["packet_report"] : []),
     "skill_find",
     ...(worker ? ["context_mark"] : [
-      "desk_send", "thinking_set", "desk_inbox", "desk_answer", "desk_phone", "desk_report", "desk_rulings", "project_digest",
+      "thinking_set", "desk_inbox", "desk_answer",
       "project_open", "project_move", "lane_open", "lane_deliver", "lane_close", "agent_launch",
       "agent_rewind", "agent_close", "packet_intake", "packet_verify", "packet_land", "desk_post", "project_status", "project_update", "project_review",
     ]),

@@ -26,7 +26,7 @@ export const RATKING_MESSAGE = "ratking/message";
  */
 export const RATKING_KIND = "data";
 /**
- * `send` crosses projects (desk_send, row messages, Switchboard nudges). It was "message" while desks on
+ * `send` crosses projects (row messages, Switchboard nudges). It was "message" while desks on
  * Muster older than d3d8d03 (no data hook) could receive it; after the 2026-10-10 waves every live desk runs
  * the hook, and "message" made each send arrive twice (pi-ratking's raw copy plus Muster's follow-up).
  */
@@ -134,16 +134,6 @@ export function registeredCatalogs(home: string, dir?: string): Project[] {
 
 
 export interface RatkingTarget { readonly name: string; readonly session: string }
-
-/** desk_send validates orchestration roles, not leases or network identities. */
-export function resolveDeskRoute(home: string, dir: string, to: string) {
-  const address = commsAddress(to);
-  if (address.kind !== "alias") throw new CommsError("desk_send requires a project/row alias");
-  const project = registeredCatalogs(home, dir).find(project => project.slug === address.project);
-  const row = project?.agents.find(row => row.name === address.row && row.state !== "closed");
-  if (!project || !row || row.role === "worker" || (row.role !== "desk" && project.lanes.find(lane => lane.slug === row.lane)?.kind !== "role")) throw new CommsError("desk_send target must be a live desk or role row");
-  return { project, row };
-}
 
 /** A Muster target as a Rat King name, plus the session the payload names. A DID is pi-ratking's business. */
 export function ratkingTarget(to: CommsTarget, options: { readonly catalogs: readonly Project[]; readonly env: Readonly<Record<string, string | undefined>>; readonly aliases?: Readonly<Record<string, string>>; readonly self?: OwnerSelf; readonly switchboards?: Readonly<Record<string, string>> }): RatkingTarget {
@@ -368,11 +358,3 @@ export function ratkingReceipt(options: { readonly home: string; readonly id: st
   });
 }
 
-/** desk_send over pi-ratking: the same desk fence, then one named send, no fallback. */
-export function sendDeskRatking(options: { readonly home: string; readonly dir: string; readonly to: string; readonly text: string; readonly sender: string; readonly id: string; readonly at: string; readonly comms: CommsShape }) {
-  return Effect.gen(function* () {
-    const target = yield* Effect.try({ try: () => resolveDeskRoute(options.home, options.dir, options.to), catch: error => error instanceof CommsError ? error : new CommsError(`desk_send refused alias ${options.to}: unknown, foreign, or non-desk row`) });
-    const delivery = yield* options.comms.send(`${target.project.slug}/${target.row.name}`, options.text);
-    return yield* ratkingReceipt({ home: options.home, id: options.id, at: options.at, to: options.to, sender: options.sender, delivery });
-  });
-}

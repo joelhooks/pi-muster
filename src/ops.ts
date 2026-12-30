@@ -19,7 +19,6 @@ import {
   agentEnv,
   buildArgv,
   compactAlarm,
-  displayedRestoreArgv,
   extensionsFor,
   localScopeEnv,
   mintSessionId,
@@ -2254,7 +2253,7 @@ export function brainSummary(project: Project, desk: readonly DeskItem[] | null 
     "",
     ...section("Running", running.map(row => `${label(row.lane)}: \`${row.name}\`, ${row.role}, ${row.state} since ${day(row.updatedAt)}`), "Nobody.", 60),
     ...section("Waiting on Joel", asks.map(item => `${line(item.title)} (\`${item.id}\`, ${item.kind}, ${day(item.ts)})`), desk ? "Nothing." : "Unknown: the desk queue could not be read."),
-    ...section("Finished, waiting for a ruling, newest first", [...open].reverse().map(packet => `\`${packet.id.slice(0, 12)}\` from \`${packet.agent}\` in ${label(packet.lane)}, ${packet.state} ${day(packet.updatedAt)}, waits on ${waitsOn(packet)}`), "Nothing."),
+    ...section("Finished, waiting for a ruling, newest first", [...open].reverse().map(packet => `\`${packet.id.slice(0, 12)}\` from \`${packet.peon ? `peon:${packet.peon.peon}` : packet.agent}\` in ${label(packet.lane)}, ${packet.state} ${day(packet.updatedAt)}, waits on ${waitsOn(packet)}`), "Nothing."),
     ...section("Stuck", stuck.map(row => `${label(row.lane)}: \`${row.name}\` ${row.state} since ${day(row.updatedAt)}, waits on ${row.ownerName ?? row.owner}`), "Nothing."),
     ...section("Open lanes with nobody in them", empty.map(lane => `${label(lane.slug)} (\`${lane.slug}\`), quiet since ${day(lane.updatedAt)}`), "None."),
     ...section("Next", next.map(lane => `${label(lane.slug)}: ${line(lane.goal)}`), "Nothing queued.", 10),
@@ -3549,7 +3548,7 @@ const withoutSuccession = (environment: Record<string, string>) => {
 };
 
 const sideDeskFence = (parent: string) =>
-  `You are a side desk of ${parent}. Talk with Joel and evolve designs. Write briefs and decision notes, and hand them to the parent desk with desk_send. A side desk never prompts or launches lanes or workers, never lands packets, and never acts on prod.`;
+  `You are a side desk of ${parent}. Talk with Joel and evolve designs. Write briefs and decision notes, and hand them to the parent desk with ratking send. A side desk never prompts or launches lanes or workers, never lands packets, and never acts on prod.`;
 
 /** The default first prompt fits the role; a supplied side-desk prompt cannot omit its fence. */
 export const workPrompt = (row: AgentRow, prompt: string | undefined) => {
@@ -3574,7 +3573,7 @@ const guardSideDesk = (project: Project, sessionId: string, tool: string) =>
     const ownDir = process.env.MUSTER_PROJECT;
     const own = ownDir && resolve(ownDir) !== resolve(project.dir) ? yield* load(ownDir) : project;
     const side = own.agents.find(row => row.sessionId === sessionId && row.side);
-    if (side) return yield* new GuardFailed({ guard: "side-desk", message: `side desk ${side.name} cannot use ${tool}; discuss designs and hand briefs to ${side.side?.parent} with desk_send` });
+    if (side) return yield* new GuardFailed({ guard: "side-desk", message: `side desk ${side.name} cannot use ${tool}; discuss designs and hand briefs to ${side.side?.parent} with ratking send` });
   });
 
 const sideParent = (project: Project, from: string | undefined, sessionId: string) =>

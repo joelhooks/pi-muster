@@ -12,7 +12,7 @@ const catalog = (agents: unknown[]) => {
 };
 
 describe("sessionCommsSender", () => {
-  it("signs a rowless owner as MUSTER_AGENT, as desk_send needs", () => {
+  it("signs a rowless owner as MUSTER_AGENT", () => {
     const dir = mkdtempSync(join(tmpdir(), "muster-sender-"));
     expect(sessionCommsSender(dir, "owner-session", { RATKING_NAME: "rubicon-fitness-owner" })).toEqual({ agent: "rubicon-fitness-owner", session: "owner-session" });
   });

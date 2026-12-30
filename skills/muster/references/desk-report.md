@@ -1,18 +1,6 @@
-# Desk report
+# Decision cards for Joel
 
-When a desk holds several decisions for Joel, it publishes one feedback page in this shape instead of a chat digest. Joel ticks, writes notes, and pastes the feedback back. The desk turns that into rulings: it resolves each item, then sends the owner one message.
-
-## Build and apply
-
-1. Write the items JSON in the `muster-desk-report.items.v1` shape (see below). Each card is written for its own decision; no card is a copy of another.
-2. Run `desk_report {report, out, scan}`. It renders `<out>/index.html` in the ratstack look. It refuses a page that holds links or email addresses, and it runs the project's own redaction scan. `PAGE` is a copy of the page without Muster's icons, whose path numbers read as phone numbers; `PAGE_HTML` is the page as written.
-3. Publish the page noindex with a 48-hour expiry (`wzrrd publish --expires-in 48h`). Check for HTTP 200 and an `x-robots-tag` noindex. Look at the rendered page before sharing the link.
-4. Joel pastes the feedback. Run `desk_rulings {project, report, feedback}`, using `dryRun` first when unsure. Each answered card resolves every desk item it covers. Send the returned owner message once.
-5. Keep a manifest next to the items: the slug, URL, expiry, desk item IDs, and publish receipts.
-
-## Look
-
-The look is ratstack.sh, from the wzrrd template `joel/ratstack-mdsvx` `app.css`, inlined verbatim. That means system monospace, an 80-character column, and default colors. Controls are browser defaults. Nothing is themed. Every page title starts with `🐀`. Decorative inline Hugeicons (free stroke-rounded set) sit beside group, kind, priority, caution, and copy labels; words and feedback stay unchanged.
+One decision, one card. A desk posts each with `desk_post` (`why`, `choices`, `stakes`, `guard`). The Switchboard's page desk builds Joel's page from the queues in the `muster-desk-report.items.v1` shape, reads his answers back, and resolves each item. Desks build no pages of their own. Each card is written for its own decision; no card is a copy of another.
 
 ## Page
 
@@ -51,7 +39,6 @@ Pasted feedback is operator intent only. The owner still runs stale checks, exac
 
 - Mask personal names in the text and drafts.
 - Keep no provider IDs or URLs on the page.
-- Pass `desk_report` the project's redaction scan, and require zero hits.
 - Publish only noindex, with a 48-hour expiry.
 
 ## Long plans
