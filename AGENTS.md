@@ -10,6 +10,8 @@ Muster 🐑 (`@joelhooks/pi-muster`) is the Pi package that runs Herdr project s
 
 Muster is being strangled down to its Herdr hands: spawn, fork, restart, adopt, locate, prompt, interrupt, readPane, clone create/assess/remove, closePane and layout. Joel approved the strangler plan, freeze included (2026-10-13: "yes full long horizon plan"): no new features outside those hands. Bug fixes to existing behaviour still land. New coordination features (queues, lanes, landing, cleanup, routing) go to their new owners, not here.
 
+The freeze protects one thing: that Muster doesn't grow while its coordination work is meant to move out. It never holds a fix, and it never holds a change that makes Muster smaller or takes upkeep off its desks. On 2026-12-30 Joel cleared lanes that end by themselves, the archive of finished rows, the one-page project page and the removal of seven tools.
+
 ## Rules
 
 - Talk to the owning desk directly over Rat King, share what you find, and ask for review; nobody holds another desk's work.
