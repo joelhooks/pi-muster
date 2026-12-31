@@ -1192,19 +1192,24 @@ const retireScratch = (dir: string, name: string, takeover?: boolean) => settleS
 const SWEEP_AFTER_MS = 3_600_000;
 /** Settles the scratch of rows that are already closed. A close runs inside its desk's Pi, so a desk on older code never
  * cleans up: 171 closed rows held 236 GB on sloat a day after the clean-up landed (2026-12-23). A timer runs this in a
- * fresh process. It acts for every owner, because a closed row's folder is Muster's to remove and nothing else here is. */
-export const sweepScratch = (dir: string, dryRun: boolean) => Effect.gen(function* () {
+ * fresh process. It acts for every owner, because a closed row's folder is Muster's to remove and nothing else here is.
+ * `until` starts no folder after that time, so a long run ends between two folders and the next run does the rest. */
+export const sweepScratch = (dir: string, dryRun: boolean, until = Infinity) => Effect.gen(function* () {
   const project = yield* load(dir);
+  const env = yield* MusterEnv;
+  let stopped = false;
   const settled: Array<{ row: string; path: string; verdict: ScratchVerdict; notes: string[] }> = [];
   const failed: Array<{ row: string; why: string }> = [];
   for (const row of project.agents) {
     if (row.state !== "closed") continue;
+    stopped = env.now().getTime() >= until;
+    if (stopped) break;
     // A recent close may still be at work on its own folder.
     const one = yield* settleScratch(dir, row.name, { takeover: true, dryRun, minAgeMs: SWEEP_AFTER_MS }).pipe(
       Effect.catch(error => Effect.sync(() => { failed.push({ row: row.name, why: error.message }); return null; })));
     if (one) settled.push({ row: row.name, ...one });
   }
-  return { slug: project.slug, settled, failed };
+  return { slug: project.slug, settled, failed, stopped };
 });
 
 /** Run on the pane's host (the restart caller already supplies that host's Proc). */

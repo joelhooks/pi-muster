@@ -412,6 +412,27 @@ it("a sweep leaves a row that was restored and closed again after the sweep list
   expect(types(await row("another"))).toEqual(["SCRATCH_OWNED", "SCRATCH_KEPT"]);
 }, 30_000);
 
+it("a sweep past its stop time finishes the folder it is on and leaves the rest for the next run", async () => {
+  const { h, dir, launch, close } = await setup();
+  const paths = [];
+  for (const name of ["first", "second"]) {
+    paths.push(ownedScratch((await launch(name)).row)!);
+    mkdirSync(join(paths.at(-1)!, "repo/.git"), { recursive: true });
+    await close(name);
+    rmSync(join(paths.at(-1)!, "repo"), { recursive: true });
+  }
+  h.now = new Date(h.now.getTime() + 7_200_000);
+  const until = h.now.getTime() + 60_000;
+  beforeScript(h, "prove", async () => { h.now = new Date(until); });
+  const swept = await runWith(h, sweepScratch(dir, false, until));
+  expect(swept.settled.map(({ row: name, verdict }) => [name, verdict.result])).toEqual([["first", "removed"]]);
+  expect(swept.stopped).toBe(true);
+  expect(paths.map((path) => existsSync(path))).toEqual([false, true]);
+  const next = await runWith(h, sweepScratch(dir, false));
+  expect(next.settled.map(({ row: name, verdict }) => [name, verdict.result])).toEqual([["second", "removed"]]);
+  expect(next.stopped).toBe(false);
+}, 30_000);
+
 it("two removals of one row leave one removal on its record", async () => {
   const { h, launch, close, row } = await setup();
   const path = ownedScratch((await launch()).row)!;
