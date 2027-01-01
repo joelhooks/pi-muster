@@ -330,7 +330,7 @@ const remoteLaunch = (dir: string, catalog: Project, params: Omit<AgentLaunchInp
     const inspected = yield* inspectWakeRestore(project, existing);
     existing = inspected.row;
     wakeShell = inspected.shell;
-  } else if (params.action === "restore" && existing) existing = yield* recoverRestoreOnMachine(existing);
+  } else if (params.action === "restore" && existing) existing = yield* recoverRestoreOnMachine(existing, project.dir);
   const parent = params.action === "fork" ? yield* findRow(project, params.from ?? "") : null;
   const role = params.role ?? parent?.role ?? existing?.role;
   const lane = yield* findLane(project, params.lane ?? parent?.lane ?? existing?.lane ?? "");
@@ -1630,17 +1630,31 @@ const paneProvesSession = (pane: PaneInfo, row: AgentRow) => pane.agent === "pi"
 const restoreSessionHolder = (row: AgentRow, panes: readonly PaneInfo[]) => panes.find(pane => paneProvesSession(pane, row));
 
 /** Catalog-only recovery. A live session anywhere on this machine vetoes interruption. */
-const recoverGoneRestore = (row: AgentRow, snapshot?: readonly PaneInfo[], shell?: PaneInfo | null) => Effect.gen(function* () {
-  if (!row.pane || row.state === "asleep" || !PANE_GONE_STATES.includes(row.state)) return row;
-  if (snapshot ? snapshot.some(pane => pane.terminal_id === row.pane!.terminalId && pane !== shell) : yield* locatePane(row.pane)) return row;
-  if (restoreSessionHolder(row, snapshot ?? (yield* paneList()))) return row;
+const recoverGoneRestore = (row: AgentRow, dir: string, snapshot?: readonly PaneInfo[], shell?: PaneInfo | null) => Effect.gen(function* () {
+  if (row.state === "asleep" || !PANE_GONE_STATES.includes(row.state)) return row;
+  // A reported, verified or landed row keeps its state when its Pi stops, so a manual restore settles it here. After a
+  // whole-machine stop the pane is back as a bare shell; an owner pass may already have dropped the binding. A process
+  // state without a pane is a launch in flight, never a stopped row.
+  const manual = !snapshot && !PROCESS_STATES.includes(row.state);
+  if (!row.pane && !manual) return row;
+  const bound = snapshot ? snapshot.find(pane => pane.terminal_id === row.pane!.terminalId && pane !== shell) : row.pane ? yield* locatePane(row.pane) : null;
+  const emptied = manual && bound && row.pane?.openedByMuster && idleRestoreShell(bound, row) ? row.pane : null;
+  if (bound && !emptied) return row;
+  if (restoreSessionHolder(row, (snapshot ?? (yield* paneList())).filter(pane => !emptied || pane.terminal_id !== emptied.terminalId))) return row;
+  // Harm: two Pis appending to one session file. Herdr can miss a Pi, so the process table must agree before a finished row moves.
+  if (manual && (emptied || !row.pane)) {
+    const probe = row.machine === "local" ? [PI_ROW_SCRIPT, dir, row.name] : [PI_PROCESS_SCRIPT, row.sessionId, ...(bound ? [bound.pane_id, `${bound.workspace_id}:${bound.pane_id}`] : [])];
+    const verdict = yield* must("node", ["-e", ...probe], { cwd: "/", timeoutMs: 5_000 }).pipe(
+      Effect.flatMap(text => decodeJsonWith(decodePiProcessVerdict, text)), Effect.orElseSucceed(() => "unverified" as const));
+    if (verdict !== "absent") return yield* input(`row ${row.name} is ${row.state} and its Pi is ${verdict === "live" ? "still running; quit it before restoring" : "not proven gone (another Pi may be starting); call restore again in a few seconds"}`);
+  }
   const env = yield* MusterEnv;
-  const detail = `restore: pane ${row.pane.paneId} ${shell ? "no longer hosts Pi" : "gone"}; interrupted before restore`;
-  return { ...restoreSleepMode(row), pane: null, state: yield* stepAgent(row.name, row.state, { type: "PANE_GONE" }),
+  const detail = `restore: ${row.pane ? `pane ${row.pane.paneId} ${shell || emptied ? "no longer hosts Pi" : "gone"}` : "no pane bound and no live session"}; interrupted before restore`;
+  return { ...restoreSleepMode(row), pane: emptied, state: yield* stepAgent(row.name, row.state, { type: "PANE_GONE" }),
     events: [...(row.events ?? []), { type: "PANE_GONE", at: iso(env), detail }], updatedAt: iso(env) };
 });
-const recoverRestoreOnMachine = (row: AgentRow) => Effect.gen(function* () {
-  const recovery = recoverGoneRestore(row);
+const recoverRestoreOnMachine = (row: AgentRow, dir: string) => Effect.gen(function* () {
+  const recovery = recoverGoneRestore(row, dir);
   return row.machine === "local" ? yield* recovery : yield* onRemote(row.machine, yield* machineConfig(row.machine), recovery);
 });
 
@@ -1729,7 +1743,7 @@ export const inspectWakeRestore = (project: Project, row: AgentRow, reconcile?: 
       }, catch: boundWakeUncertain });
     if (journal !== "stale") return yield* boundWakeUncertain();
   }
-  const recovered = yield* recoverGoneRestore(eligible, panes, bound);
+  const recovered = yield* recoverGoneRestore(eligible, project.dir, panes, bound);
   yield* stepAgent(row.name, recovered.state, { type: "RESTORE" }).pipe(Effect.mapError(() => refuse(`row is ${recovered.state}`, false)));
   return { row: recovered, shell: bound ?? null };
 });
@@ -4575,7 +4589,7 @@ export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowM
     if (params.at !== undefined && params.action !== "fork") return yield* input("at is only valid with action fork");
     if (params.side && params.action !== "fork") return yield* input("side: true requires action: fork or adopt");
     let existing = project.agents.find(row => row.name === params.name);
-    if (params.action === "restore" && existing) existing = yield* recoverRestoreOnMachine(existing);
+    if (params.action === "restore" && existing) existing = yield* recoverRestoreOnMachine(existing, project.dir);
     if (params.action !== "restore" && existing) existing = yield* recoverRemovedClone(project, existing);
     const parent = params.action === "fork" ? yield* forkParent(project, params) : null;
     const previous = parent ?? existing;
@@ -4980,9 +4994,9 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
       return (yield* inspectWakeRestore(project, wakeSnapshot)).shell;
     }) : null;
     if (!wake && params.action === "restore" && existing) {
-      const recovered = yield* recoverGoneRestore(existing);
+      const recovered = yield* recoverGoneRestore(existing, project.dir);
       existing = recovered !== existing
-        ? yield* patchRow(dir, name, existing.state, [{ type: "PANE_GONE" }], { pane: null, events: recovered.events ?? [] })
+        ? yield* patchRow(dir, name, existing.state, [{ type: "PANE_GONE" }], { pane: recovered.pane, events: recovered.events ?? [] })
         : existing;
     }
 

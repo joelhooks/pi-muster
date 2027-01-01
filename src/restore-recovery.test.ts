@@ -5,6 +5,7 @@ import { Effect } from "effect";
 import { HerdrApiError } from "@joelhooks/pi-bellwether/herdr-client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { agentClose, agentLaunch, agentLaunchForeground, laneOpen, projectOpen, projectStatus } from "./ops.ts";
+import { PI_ROW_SCRIPT } from "./pane-crash.ts";
 import { liveProc } from "./runtime.ts";
 import { load, mutate } from "./store.ts";
 import { failWith, harness, makeRepo, runWith } from "./test-support.ts";
@@ -181,6 +182,80 @@ it.each(["reported", "verified", "landed"] as const)("restore of a %s row whose 
   const result = await runWith(h, agentLaunchForeground(dir, { action: "restore", name: "worker" }));
   expect(result.row.state).toBe("running"); expect(result.row.owner).toBe(row.owner);
   expect(result.notes.join("\n")).toContain("gone; interrupted before restore");
+});
+
+// Rats Nest, 2027-01-01: after a whole-machine stop finished rows kept their state, their panes came back as bare
+// shells, and an owner pass dropped the binding of some. Both shapes refused every restore.
+const finished = ["reported", "verified", "landed"] as const;
+const settle = (h: ReturnType<typeof harness>, dir: string, patch: Record<string, unknown>) =>
+  runWith(h, mutate(dir, project => Effect.succeed([{ ...project, agents: project.agents.map(agent => ({ ...agent, ...patch })) }, undefined] as const)));
+
+it.each(finished)("restore of a stopped %s row reuses the bare shell its pane came back as", async state => {
+  const { h, dir, row } = await setup();
+  await settle(h, dir, { state });
+  const pane = h.herdr.panes.get(row.pane!.paneId)!;
+  delete pane.agent; delete pane.agent_session;
+  const result = await runWith(h, agentLaunchForeground(dir, { action: "restore", name: "worker" }));
+  expect(result.row.state).toBe("running"); expect(result.row.owner).toBe(row.owner);
+  expect(result.row.pane?.paneId).toBe(row.pane!.paneId);
+  expect(result.notes.join("\n")).toContain("no longer hosts Pi; interrupted before restore");
+});
+
+it.each(finished)("restore of a stopped %s row works after an owner pass dropped its pane", async state => {
+  const { h, dir, row } = await setup();
+  await settle(h, dir, { state, pane: null });
+  h.herdr.panes.delete(row.pane!.paneId);
+  const result = await runWith(h, agentLaunchForeground(dir, { action: "restore", name: "worker" }));
+  expect(result.row.state).toBe("running"); expect(result.row.pane).not.toBeNull();
+  expect(result.notes.join("\n")).toContain("no pane bound and no live session; interrupted before restore");
+});
+
+it("async restore of a stopped verified row reserves it instead of refusing", async () => {
+  const { h, dir, row } = await setup();
+  await settle(h, dir, { state: "verified" });
+  const pane = h.herdr.panes.get(row.pane!.paneId)!;
+  delete pane.agent; delete pane.agent_session;
+  expect((await runWith(h, agentLaunch(dir, { action: "restore", name: "worker" }))).row.state).toBe("launching");
+});
+
+it("a verified row whose Pi still runs is never restored, bound or not", async () => {
+  const { h, dir } = await setup();
+  await settle(h, dir, { state: "verified" });
+  expect((await failWith(h, agentLaunchForeground(dir, { action: "restore", name: "worker" }))).message).toBeTruthy();
+  await settle(h, dir, { state: "verified", pane: null });
+  const boundary = h.herdr.calls.length;
+  expect((await failWith(h, agentLaunchForeground(dir, { action: "restore", name: "worker" }))).message).toBeTruthy();
+  expect(h.herdr.calls.slice(boundary).some(call => call.method === "pane.send_input")).toBe(false);
+});
+
+it.each(["live", "unverified"] as const)("a process table that says %s keeps a finished row without a pane from a second Pi", async verdict => {
+  const { h, dir, row } = await setup();
+  await settle(h, dir, { state: "verified", pane: null });
+  h.herdr.panes.delete(row.pane!.paneId);
+  const run = h.proc.run;
+  h.proc = { run: (command, args, options) => args[1] === PI_ROW_SCRIPT && args[2] === dir && args[3] === "worker"
+    ? Effect.succeed({ code: 0, stdout: JSON.stringify(verdict), stderr: "" }) : run(command, args, options) };
+  const boundary = h.herdr.calls.length;
+  expect((await failWith(h, agentLaunchForeground(dir, { action: "restore", name: "worker" }))).message).toContain(verdict === "live" ? "still running; quit it" : "call restore again");
+  expect(h.herdr.calls.slice(boundary).some(call => call.method === "pane.send_input")).toBe(false);
+  expect((await runWith(h, load(dir))).agents[0]?.state).toBe("verified");
+});
+
+it("a shell Muster did not open is left alone", async () => {
+  const { h, dir, row } = await setup();
+  await settle(h, dir, { state: "verified", pane: { ...row.pane!, openedByMuster: false } });
+  const pane = h.herdr.panes.get(row.pane!.paneId)!;
+  delete pane.agent; delete pane.agent_session;
+  const boundary = h.herdr.calls.length;
+  expect((await failWith(h, agentLaunchForeground(dir, { action: "restore", name: "worker" }))).message).toBeTruthy();
+  expect(h.herdr.calls.slice(boundary).some(call => call.method === "pane.send_input")).toBe(false);
+});
+
+it("a launch in flight has no pane yet and is never taken for a stopped row", async () => {
+  const { h, dir } = await setup();
+  await settle(h, dir, { state: "launching", pane: null });
+  expect((await failWith(h, agentLaunchForeground(dir, { action: "restore", name: "worker" }))).message).toBeTruthy();
+  expect((await runWith(h, load(dir))).agents[0]?.state).toBe("launching");
 });
 
 // Bastion, 2026-10-28: close left a Pi in a pane Muster did not open running on the session, a restore would have put
