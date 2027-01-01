@@ -1,9 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import type { Role } from "./domain.ts";
-import { agentClose, agentLaunchForeground, laneClose, laneOpen, projectOpen, projectReview } from "./ops.ts";
-import { harness, makeRepo, runWith } from "./test-support.ts";
+import { agentClose, agentLaunch, agentLaunchForeground, laneClose, laneOpen, projectOpen, projectReview } from "./ops.ts";
+import { mutate } from "./store.ts";
+import { failWith, harness, makeRepo, runWith } from "./test-support.ts";
 
 async function setup(refuse = false) {
   const h = harness();
@@ -86,6 +88,21 @@ describe("standing Rat King names on close", () => {
     const archived = await runWith(s.h, projectReview(s.dir, { note: "finished", decision: "archive" }));
     expect(archived.project.state).toBe("archived");
     expect(archived.notes.some(note => note.includes("not retired (exit 1: CliError: LeaseLive"))).toBe(true);
+  });
+
+  it("never starts or retires a desk that was moved to another machine", async () => {
+    const s = await setup();
+    await s.launch("desk", "desk");
+    await s.close("desk");
+    await runWith(s.h, mutate(s.dir, project => Effect.succeed([{ ...project, agents: project.agents.map(row => ({ ...row, movedTo: "elsewhere" })) }, undefined] as const)));
+    const started = s.h.herdr.calls.length;
+    for (const launch of [agentLaunch, agentLaunchForeground]) for (const action of ["restore", "launch"] as const)
+      expect((await failWith(s.h, launch(s.dir, { action, name: "desk", role: "desk", lane: "desk", cwd: s.dir }))).message).toContain("probe/desk was moved to elsewhere and runs there");
+    expect(s.h.herdr.calls.slice(started).filter(call => call.method === "pane.send_input" || call.method === "pane.split")).toEqual([]);
+    const closed = await runWith(s.h, laneClose(s.dir, "desk"));
+    expect(closed.closed).toBe(true);
+    expect(closed.paneNote).toContain("Rat King name probe/desk kept: its agent runs on elsewhere now");
+    expect(s.retires()).toEqual([]);
   });
 
   it("still unretires the standing name on restore", async () => {

@@ -406,6 +406,8 @@ export const AgentRow = Schema.Struct({
    * by about five minutes). project_status retries the retire once `after` passes; restore drops it.
    */
   retirePending: Schema.optionalKey(Schema.Struct({ after: Iso, tries: Schema.Number })),
+  /** The machine this agent was moved to. Its Pi and its mailbox live there, so nothing here may start it or retire its name. */
+  movedTo: Schema.optionalKey(Schema.String),
   createdAt: Iso,
   updatedAt: Iso,
 });

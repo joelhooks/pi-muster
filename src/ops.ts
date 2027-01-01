@@ -4531,12 +4531,19 @@ const muteNameRefusal = (project: Project, name: string, machine: string, retry:
   return held && status === "unknown" && !retry ? `Rat King name ${mailName} belongs to an earlier agent and may be retired: Rat King can't say, and mail to a retired name fails. ${next}` : null;
 });
 
+/** A row whose agent was moved to another machine. Started here as well, one desk would do the same work twice (2027-01-01). */
+const refuseMoved = (project: Project, name: string) => {
+  const row = project.agents.find(agent => agent.name === name);
+  return row?.movedTo === undefined ? Effect.void : input(`${project.slug}/${name} was moved to ${row.movedTo} and runs there; starting it here too would run one agent twice. Talk to it over Rat King, or move it back with the command that moved it`);
+};
+
 /** Admit and check helper startup only. Model and pane work stays in the background. */
 export const agentLaunch = (dir: string, raw: AgentLaunchInput, { startupWindowMs = 3_000 } = {}) => Effect.gen(function* () {
   const params = yield* decodeWith(decodeAgentLaunchRequest, raw);
   if (params.sleepMinutes !== undefined && params.action !== "restart") return yield* input("sleepMinutes requires action: restart");
   // Also for a launch: an archived name is taken, and the answer names the restore.
   yield* recall(dir, { rows: [params.name, params.from] });
+  yield* refuseMoved(yield* load(dir), params.name);
   if (params.action === "adopt" || params.action === "restart") {
     if (hasStandingMetadata(params)) return yield* input("risk and until require action: launch, fork, or restore");
     return yield* agentLaunchForeground(dir, params);
@@ -4844,6 +4851,7 @@ const launchForeground = (dir: string, params: AgentLaunchInput, jobId?: string,
     if (params.at !== undefined && params.action !== "fork") return yield* input("at is only valid with action fork");
     const name = yield* decodeWith(decodeAgentName, params.name);
     let catalog = yield* load(dir);
+    yield* refuseMoved(catalog, name);
     if (!jobId && (params.action === "launch" || params.action === "fork") && catalog.agents.some(row => row.name === name && incompleteClone(row))) {
       yield* guardSideDesk(catalog, env.sessionId, "agent_launch");
       catalog = yield* mutate(dir, current => Effect.gen(function* () {
@@ -5548,6 +5556,7 @@ const retireNameOutcome = (project: Project, row: AgentRow, verb: "retire" | "un
   const retrySoon = (note: string) => ({ note, retryAt: verb === "retire" ? new Date(env.now().getTime() + RETRY_SOON_MS).toISOString() : null, leaseLive: false });
   if (project.policy?.comms && project.policy.comms !== "ratking") return plainNote(null);
   const name = row.restore?.env.RATKING_NAME ?? `${project.slug}/${row.name}`;
+  if (verb === "retire" && row.movedTo !== undefined) return plainNote(`Rat King name ${name} kept: its agent runs on ${row.movedTo} now`);
   // Joel, 2026-10-30 ("fix", projects not rows): once the project is a role name, mail to a closed row forwards to it.
   // Tin-Tin, #60 review: a role still aimed at the closing row would forward its mail back to itself, so use the owner.
   const current = verb === "retire" && name !== project.slug ? (yield* mailboxRoles)?.find(entry => entry.name === project.slug) : undefined;
