@@ -8022,7 +8022,9 @@ export const projectStatus = (dir: string, params: StatusInput = {}, judge?: Wat
         const remoteText = remoteTails.get(`${row.machine}:${row.name}`);
         line = cached ?? (row.machine !== "local" && (!remoteText || remoteText.unavailable) ? `judge unavailable: ${remoteText?.unavailable ?? "remote session evidence unavailable"}; owner: inspect the row` :
           yield* judgeProgress(judge, progressLimits.model, remoteText?.brief ?? (row.brief ? watchdogHead(row.brief, 16_384) : project.nextAction), remoteText?.tail ?? tail, 15_000, { ...process.env, ...row.profile.policy?.env, ...row.restore?.env }));
-        if (!cached && reusableJudgment(line)) yield* mutate(dir, current => Effect.gen(function* () {
+        // Without a verdict the reasons still stand: for four days a retired judge model left only "judge unavailable" (2027-01-01).
+        if (!reusableJudgment(line)) line = `${flags.join(", ")}; ${line}`;
+        else if (!cached) yield* mutate(dir, current => Effect.gen(function* () {
           const latest = yield* findRow(current, row.name);
           if (latest.owner !== env.sessionId || latest.sessionId !== row.sessionId || !workingRow(latest)) return [current, undefined] as const;
           return [withRow(current, { ...latest, events: [...(latest.events ?? []).filter(event => event.type !== "WATCHDOG"), { type: "WATCHDOG", at: iso(env), detail: JSON.stringify({ fingerprint, line }) }] }), undefined] as const;

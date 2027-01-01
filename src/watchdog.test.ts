@@ -117,14 +117,14 @@ it("never falls back when the named registry model is absent", async () => {
 it("uses the real model registry lookup and auth shape with low thinking and bounded output", async () => {
   const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
   registry.registerProvider("cliproxy-codex", { baseUrl: "https://example.invalid", api: "openai-responses", apiKey: "test-placeholder", models: [{
-    id: "gpt-5.6-terra", name: "Terra", reasoning: true, input: ["text"], contextWindow: 10000, maxTokens: 300,
+    id: "gpt-6.1-terra", name: "Terra", reasoning: true, input: ["text"], contextWindow: 10000, maxTokens: 300,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   }] });
   const completion = vi.fn<typeof ai.completeSimple>().mockResolvedValue({ content: [{ type: "text", text: verdict }], stopReason: "stop" } as Awaited<ReturnType<typeof ai.completeSimple>>);
-  expect(registry.getAll().some(model => model.provider === "cliproxy-codex" && model.id === "gpt-5.6-terra")).toBe(true);
+  expect(registry.getAll().some(model => model.provider === "cliproxy-codex" && model.id === "gpt-6.1-terra")).toBe(true);
   const line = await Effect.runPromise(judgeProgress(registryJudge(registry, completion), limits.model, "brief", "tail"));
   expect(line).toContain("stuck — same failing check");
-  expect(completion).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: "cliproxy-codex", id: "gpt-5.6-terra" }), expect.any(Object), expect.objectContaining({ reasoning: "low", maxTokens: 300, apiKey: "test-placeholder" }));
+  expect(completion).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: "cliproxy-codex", id: "gpt-6.1-terra" }), expect.any(Object), expect.objectContaining({ reasoning: "low", maxTokens: 300, apiKey: "test-placeholder" }));
 });
 it.each(["claude-bridge/claude-haiku-5-5", "another-provider/alias"])("refuses session-bound APIs regardless of provider name: %s (plant: API)", async model => {
   const find = vi.fn(() => ({ api: "claude-bridge" }));
@@ -135,7 +135,7 @@ it.each(["claude-bridge/claude-haiku-5-5", "another-provider/alias"])("refuses s
   expect(find).toHaveBeenCalledTimes(1);
   expect(auth).not.toHaveBeenCalled();
   expect(complete).not.toHaveBeenCalled();
-  expect(watchdogLimits().model).toBe("cliproxy-codex/gpt-5.6-terra");
+  expect(watchdogLimits().model).toBe("cliproxy-codex/gpt-6.1-terra");
 });
 it.each([0, -1])("empty phone budget %s yields no marker (plant: phone zero)", limit => {
   expect(phoneSummary("detail", limit)).toBe("");
@@ -180,7 +180,7 @@ it("project_update persists watchdog policy while old project files still load",
   await runWith(s.h, projectUpdate(s.dir, { policy: { watchdog: { progressStallMin: 30 } } }));
   const saved = await runWith(s.h, load(s.dir));
   expect(saved.policy?.watchdog).toEqual({ progressStallMin: 30 });
-  expect(watchdogLimits(saved.policy)).toMatchObject({ progressStallMin: 30, repeatedErrors: 3, model: "cliproxy-codex/gpt-5.6-terra" });
+  expect(watchdogLimits(saved.policy)).toMatchObject({ progressStallMin: 30, repeatedErrors: 3, model: "cliproxy-codex/gpt-6.1-terra" });
 });
 it("status preview uses fast flags only, no model call or event", async () => {
   const s = await setup(); const judge = vi.fn(async () => verdict);
@@ -199,7 +199,7 @@ it.each(["bad JSON", "failure", "timeout"])("status finishes after judge %s", as
   const resultPromise = runWith(s.h, projectStatus(s.dir, {}, judge));
   if (kind === "timeout") { await vi.waitFor(() => expect(judge).toHaveBeenCalled()); await vi.advanceTimersByTimeAsync(16_000); }
   const result = await resultPromise;
-  expect(result.board).toContain("watchdog: worker judge unavailable");
+  expect(result.board).toContain("watchdog: worker no artifact; judge unavailable");
   expect(result.project.agents.find(r => r.name === "worker")?.state).toBe("running");
 });
 it("retries a failed judgment next pass instead of caching unavailable (plant: failure cache)", async () => {

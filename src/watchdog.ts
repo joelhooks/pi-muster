@@ -6,7 +6,7 @@ import { completeSimple } from "@earendil-works/pi-ai";
 import { decodeWatchdogEntry, decodeWatchdogMemo, decodeWatchdogText, decodeWatchdogVerdict, type AgentRow, type Policy } from "./domain.ts";
 
 export const watchdogLimits = (policy?: Policy) => ({ progressStallMin: 120, repeatedErrors: 3, errorWindow: 50,
-  turnsWithoutArtifact: 30, model: "cliproxy-codex/gpt-5.6-terra", ...policy?.watchdog });
+  turnsWithoutArtifact: 30, model: "cliproxy-codex/gpt-6.1-terra", ...policy?.watchdog });
 export type ProgressLimits = ReturnType<typeof watchdogLimits>;
 export interface ProgressSignals {
   now: number;
