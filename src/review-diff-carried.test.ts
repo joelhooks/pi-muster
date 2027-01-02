@@ -66,9 +66,31 @@ describe("blind review brief where origin lags behind local landings", () => {
   it("diffs from the worker's start when that already landed locally", async () => {
     const s = await lagging(true);
     const verified = await runWith(s.h, packetVerify(s.dir, s.id));
-    expect(readFileSync(verified.reviewFile!, "utf8")).toContain(`Diff base: ${s.row.clone!.base!.sha.slice(0, 12)} (clone base, landed on local main; origin/main is older)`);
+    expect(readFileSync(verified.reviewFile!, "utf8")).toContain(`Diff base: ${s.row.clone!.base!.sha.slice(0, 12)} (merge-base with local main; origin/main is older)`);
     expect(brief(verified.reviewFile!)).toContain("b/mine");
     expect(brief(verified.reviewFile!)).not.toContain("b/landed");
+  }, 20_000);
+
+  it("keeps the earlier-packet rule for packets that only landed locally", async () => {
+    const s = await lagging(true);
+    writeFileSync(join(s.row.cwd, "second"), "two\n"); sh(s.row.cwd, "add", "second"); sh(s.row.cwd, "commit", "-qm", "second");
+    const second = sh(s.row.cwd, "rev-parse", "HEAD").trim();
+    await runWith(s.h, packetReport({ dir: s.dir, agent: s.row.name, owner: s.row.owner, cwd: s.row.cwd, commit: second, summary: "second", checks: [] }));
+    sh(s.dir, "fetch", "-q", s.row.cwd, "HEAD"); sh(s.dir, "merge", "-q", "--no-ff", "-m", "carried", "FETCH_HEAD");
+    const verified = await runWith(s.h, packetVerify(s.dir, second));
+    expect(readFileSync(verified.reviewFile!, "utf8")).toContain(`previous packet ${s.id.slice(0, 12)}; the packet is already on local main`);
+    expect(brief(verified.reviewFile!)).toContain("b/second");
+    expect(brief(verified.reviewFile!)).not.toContain("b/mine");
+  }, 20_000);
+
+  it("still has a diff for a worker that commits straight on local main", async () => {
+    const s = await lagging(false);
+    const { row } = await runWith(s.h, agentLaunch(s.dir, { action: "launch", name: "inplace", role: "worker", lane: "probe", label: "inplace", cwd: s.dir, prompt: "test" }));
+    writeFileSync(join(s.dir, "direct"), "here\n"); sh(s.dir, "add", "direct"); sh(s.dir, "commit", "-qm", "direct");
+    const id = sh(s.dir, "rev-parse", "HEAD").trim();
+    await runWith(s.h, packetReport({ dir: s.dir, agent: row.name, owner: row.owner, cwd: s.dir, commit: id, summary: "direct", checks: [] }));
+    const verified = await runWith(s.h, packetVerify(s.dir, id));
+    expect(brief(verified.reviewFile!)).toContain("b/direct");
   }, 20_000);
 
   it("still shows the work it started from when that never landed", async () => {

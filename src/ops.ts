@@ -6198,17 +6198,18 @@ const packetEvidenceRepo = (project: Project, lane: Lane | undefined, row: Agent
   const git = (...args: string[]) => must("git", args, { cwd: source }).pipe(Effect.provideService(Proc, run));
   const laneBranch = branchBase(laneBase);
   let baseRef: string;
-  let localBase: string | undefined; // Where landings go before anybody pushes them.
+  let localSha: string | undefined; // Where landings go before anybody pushes them.
   if (laneBranch === null && laneBase) {
     baseRef = laneBase; // A pinned SHA has no changing remote tip.
   } else {
     const landing = yield* landingBase(source, laneBranch).pipe(Effect.provideService(Proc, run));
     baseRef = landing.hasRemote ? `refs/remotes/${landing.remote}/${landing.branch}` : `refs/heads/${landing.branch}`;
-    if (landing.hasRemote) localBase = `refs/heads/${landing.branch}`;
+    const local = landing.hasRemote ? yield* run.run("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${landing.branch}^{commit}`], { cwd: source }) : null;
+    if (local?.code === 0) localSha = local.stdout.trim();
     if (landing.hasRemote) yield* git("fetch", "--no-tags", "--", landing.remote, `+refs/heads/${landing.branch}:${baseRef}`);
   }
   const baseSha = (yield* git("rev-parse", "--verify", `${baseRef}^{commit}`)).trim();
-  return { source, run, baseRef, baseSha, localBase };
+  return { source, run, baseRef, baseSha, localSha };
 });
 
 const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: AgentRow, packet: Packet) => Effect.gen(function* () {
@@ -6222,9 +6223,10 @@ const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: Agent
   const cwd = inSource ? repo.source : row.cwd;
   const git = (...args: string[]) => must("git", args, { cwd }).pipe(Effect.provideService(Proc, run));
   const comparisonBase = repo.baseSha;
-  if ((yield* run.run("git", ["cat-file", "-e", `${comparisonBase}^{commit}`], { cwd })).code !== 0) {
+  for (const sha of new Set([comparisonBase, ...(repo.localSha ? [repo.localSha] : [])])) {
+    if ((yield* run.run("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd })).code === 0) continue;
     const source = machine ? mapPath(sourceOf(project, lane, row), machine) : repo.source;
-    yield* git("fetch", "-q", "--", source, comparisonBase);
+    yield* git("fetch", "-q", "--", source, sha);
   }
   const cloneBase = row.clone?.base?.sha;
   const { sha: diffBaseSha, reason } = yield* git("merge-base", comparisonBase, packet.id).pipe(
@@ -6235,17 +6237,21 @@ const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: Agent
   );
   const baseName = repo.baseRef.replace(/^refs\/remotes\//, "");
   // A project that lands on its local base and seldom pushes leaves origin far behind: one brief carried two months of landed
-  // work (calendar desk, 2027-01-01). The clone base is nearer then. It counts only once it landed: work that started on
-  // another worker's unlanded branch stays in the diff.
-  let start = { sha: diffBaseSha, label: `${reason} ${baseName}` };
-  if (cloneBase && repo.localBase && cloneBase !== diffBaseSha && (yield* nearestBase(run, cwd, diffBaseSha, cloneBase, packet.id)) === cloneBase &&
-    (yield* repo.run.run("git", ["merge-base", "--is-ancestor", cloneBase, repo.localBase], { cwd: repo.source })).code === 0)
-    start = { sha: cloneBase, label: `clone base, landed on local ${repo.localBase.replace("refs/heads/", "")}; ${baseName} is older` };
+  // work (calendar desk, 2027-01-01). What is on the local base has landed too, so the nearer of the two merge-bases counts.
+  let start = { sha: diffBaseSha, label: `${reason} ${baseName}`, on: baseName };
+  if (repo.localSha) {
+    const local = yield* run.run("git", ["merge-base", repo.localSha, packet.id], { cwd });
+    const sha = local.stdout.trim();
+    if (local.code === 0 && sha !== diffBaseSha && (yield* run.run("git", ["merge-base", "--is-ancestor", diffBaseSha, sha], { cwd })).code === 0) {
+      const on = `local ${baseName.replace(/^[^/]+\//, "")}`;
+      start = { sha, label: `merge-base with ${on}; ${baseName} is older`, on };
+    }
+  }
   // Fleet issue #126: a packet already on the base (an earlier landing carried it) has itself as merge-base, and the
   // judge got an empty diff. Diff from the nearest earlier packet of the same row instead, then the clone base.
   const packetSha = (yield* git("rev-parse", `${packet.id}^{commit}`)).trim();
-  let picked = start;
-  if (diffBaseSha.trim() === packetSha) {
+  let picked = { sha: start.sha, label: start.label };
+  if (start.sha === packetSha) {
     const isAncestor = (a: string) => run.run("git", ["merge-base", "--is-ancestor", a, packetSha], { cwd }).pipe(Effect.map(result => result.code === 0));
     let nearest: { sha: string; distance: number } | null = null;
     for (const earlier of project.packets.filter(other => other.agent === packet.agent && other.id !== packet.id && other.kind === "commit")) {
@@ -6254,8 +6260,9 @@ const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: Agent
       const distance = Number((yield* git("rev-list", "--count", `${earlier.id}..${packetSha}`)).trim());
       if (distance > 0 && (!nearest || distance < nearest.distance)) nearest = { sha: earlier.id, distance };
     }
-    if (nearest) picked = { sha: nearest.sha, label: `previous packet ${nearest.sha.slice(0, 12)}; the packet is already on ${baseName}` };
-    else if (cloneBase && cloneBase !== packetSha && (yield* isAncestor(cloneBase))) picked = { sha: cloneBase, label: `clone base; the packet is already on ${baseName}` };
+    if (nearest) picked = { sha: nearest.sha, label: `previous packet ${nearest.sha.slice(0, 12)}; the packet is already on ${start.on}` };
+    else if (cloneBase && cloneBase !== packetSha && (yield* isAncestor(cloneBase))) picked = { sha: cloneBase, label: `clone base; the packet is already on ${start.on}` };
+    else if (diffBaseSha !== packetSha) picked = { sha: diffBaseSha, label: `${reason} ${baseName}` }; // Committed straight on the local base.
   }
   const diffBase = `${picked.sha.slice(0, 12)} (${picked.label})`;
   const paths = (yield* git("diff", "--no-renames", "--name-only", "-z", picked.sha, packet.id, "--")).split("\0").filter(Boolean);
