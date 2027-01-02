@@ -83,6 +83,26 @@ describe("blind review brief where origin lags behind local landings", () => {
     expect(brief(verified.reviewFile!)).not.toContain("b/mine");
   }, 20_000);
 
+  it("shows what a rebased worker undid, even after the packet landed locally", async () => {
+    const s = await lagging(false);
+    writeFileSync(join(s.dir, "important"), "keep\n"); sh(s.dir, "add", "important"); sh(s.dir, "commit", "-qm", "important"); sh(s.dir, "push", "-q", "origin", "main");
+    sh(s.row.cwd, "fetch", "-q", s.dir, "main"); sh(s.row.cwd, "reset", "-q", "--hard", "FETCH_HEAD");
+    sh(s.row.cwd, "rm", "-q", "important"); sh(s.row.cwd, "commit", "-qm", "undo");
+    const id = sh(s.row.cwd, "rev-parse", "HEAD").trim();
+    await runWith(s.h, packetReport({ dir: s.dir, agent: s.row.name, owner: s.row.owner, cwd: s.row.cwd, commit: id, summary: "undo", checks: [] }));
+    sh(s.dir, "fetch", "-q", s.row.cwd, "HEAD"); sh(s.dir, "merge", "-q", "--no-ff", "-m", "carried", "FETCH_HEAD");
+    const verified = await runWith(s.h, packetVerify(s.dir, id));
+    expect(brief(verified.reviewFile!)).toContain("a/important");
+  }, 20_000);
+
+  it("still verifies when the local tip can't be fetched", async () => {
+    const s = await lagging(false);
+    writeFileSync(join(s.dir, "local"), "only here\n"); sh(s.dir, "add", "local"); sh(s.dir, "commit", "-qm", "local only");
+    sh(s.row.cwd, "config", "protocol.file.allow", "never");
+    const verified = await runWith(s.h, packetVerify(s.dir, s.id));
+    expect(brief(verified.reviewFile!)).toContain("b/mine");
+  }, 20_000);
+
   it("still has a diff for a worker that commits straight on local main", async () => {
     const s = await lagging(false);
     const { row } = await runWith(s.h, agentLaunch(s.dir, { action: "launch", name: "inplace", role: "worker", lane: "probe", label: "inplace", cwd: s.dir, prompt: "test" }));

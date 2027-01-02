@@ -6223,11 +6223,11 @@ const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: Agent
   const cwd = inSource ? repo.source : row.cwd;
   const git = (...args: string[]) => must("git", args, { cwd }).pipe(Effect.provideService(Proc, run));
   const comparisonBase = repo.baseSha;
-  for (const sha of new Set([comparisonBase, ...(repo.localSha ? [repo.localSha] : [])])) {
-    if ((yield* run.run("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd })).code === 0) continue;
-    const source = machine ? mapPath(sourceOf(project, lane, row), machine) : repo.source;
-    yield* git("fetch", "-q", "--", source, sha);
-  }
+  const sourcePath = machine ? mapPath(sourceOf(project, lane, row), machine) : repo.source;
+  const has = (sha: string) => run.run("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd }).pipe(Effect.map(result => result.code === 0));
+  if (!(yield* has(comparisonBase))) yield* git("fetch", "-q", "--", sourcePath, comparisonBase);
+  // The local tip only improves the choice below; a failed fetch leaves the base from origin.
+  if (repo.localSha && !(yield* has(repo.localSha))) yield* run.run("git", ["fetch", "-q", "--", sourcePath, repo.localSha], { cwd }).pipe(Effect.ignore);
   const cloneBase = row.clone?.base?.sha;
   const { sha: diffBaseSha, reason } = yield* git("merge-base", comparisonBase, packet.id).pipe(
     Effect.map(output => ({ sha: output.trim(), reason: "merge-base with" })),
@@ -6262,7 +6262,10 @@ const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: Agent
     }
     if (nearest) picked = { sha: nearest.sha, label: `previous packet ${nearest.sha.slice(0, 12)}; the packet is already on ${start.on}` };
     else if (cloneBase && cloneBase !== packetSha && (yield* isAncestor(cloneBase))) picked = { sha: cloneBase, label: `clone base; the packet is already on ${start.on}` };
-    else if (diffBaseSha !== packetSha) picked = { sha: diffBaseSha, label: `${reason} ${baseName}` }; // Committed straight on the local base.
+    // Never start behind origin's merge-base: a rebased worker's undoing of landed work would vanish from the diff. Nor at the
+    // packet itself, where a worker without a clone that commits straight on the local base would get an empty one.
+    if (diffBaseSha !== packetSha && (picked.sha === packetSha || (yield* run.run("git", ["merge-base", "--is-ancestor", picked.sha, diffBaseSha], { cwd })).code === 0))
+      picked = { sha: diffBaseSha, label: `${reason} ${baseName}` };
   }
   const diffBase = `${picked.sha.slice(0, 12)} (${picked.label})`;
   const paths = (yield* git("diff", "--no-renames", "--name-only", "-z", picked.sha, packet.id, "--")).split("\0").filter(Boolean);
