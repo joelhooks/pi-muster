@@ -42,3 +42,40 @@ describe("blind review brief for a packet already on the base", () => {
     expect(existsSync(join(s.h.home, ".local", "state", "muster", "reviews", "probe", `${s.second}.md`))).toBe(false);
   }, 20_000);
 });
+
+// Calendar desk, 2027-01-01: the repo lands on local main and doesn't push, so the brief was 14,875 lines of landed work.
+describe("blind review brief where origin lags behind local landings", () => {
+  async function lagging(landed: boolean) {
+    const h = harness();
+    const dir = makeRepo(join(h.root, "repo"));
+    const remote = join(h.root, "remote.git");
+    sh(h.root, "clone", "-q", "--bare", dir, remote);
+    sh(dir, "remote", "add", "origin", remote); sh(dir, "fetch", "-q", "origin");
+    sh(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    await runWith(h, projectOpen({ dir, slug: "probe", outcome: "test", reviewTrigger: "weekly", nextAction: "test", space: "w1", ephemeral: true, mode: "rift-merge" }));
+    if (landed) { writeFileSync(join(dir, "landed"), "old work\n"); sh(dir, "add", "landed"); sh(dir, "commit", "-qm", "landed here, never pushed"); }
+    await runWith(h, laneOpen(dir, { slug: "probe", label: "probe", goal: "test" }));
+    const { row } = await runWith(h, agentLaunch(dir, { action: "launch", name: "worker", role: "worker", lane: "probe", label: "worker", clone: true, prompt: "test" }));
+    writeFileSync(join(row.cwd, "mine"), "new\n"); sh(row.cwd, "add", "mine"); sh(row.cwd, "commit", "-qm", "mine");
+    const id = sh(row.cwd, "rev-parse", "HEAD").trim();
+    await runWith(h, packetReport({ dir, agent: row.name, owner: row.owner, cwd: row.cwd, commit: id, summary: "mine", checks: [] }));
+    return { h, dir, row, id };
+  }
+  const brief = (file: string) => readFileSync(file, "utf8").split("## Packet diff")[1] ?? "";
+
+  it("diffs from the worker's start when that already landed locally", async () => {
+    const s = await lagging(true);
+    const verified = await runWith(s.h, packetVerify(s.dir, s.id));
+    expect(readFileSync(verified.reviewFile!, "utf8")).toContain(`Diff base: ${s.row.clone!.base!.sha.slice(0, 12)} (clone base, landed on local main; origin/main is older)`);
+    expect(brief(verified.reviewFile!)).toContain("b/mine");
+    expect(brief(verified.reviewFile!)).not.toContain("b/landed");
+  }, 20_000);
+
+  it("still shows the work it started from when that never landed", async () => {
+    const s = await lagging(true);
+    sh(s.dir, "update-ref", "refs/heads/main", "refs/remotes/origin/main");
+    const verified = await runWith(s.h, packetVerify(s.dir, s.id));
+    expect(brief(verified.reviewFile!)).toContain("b/mine");
+    expect(brief(verified.reviewFile!)).toContain("b/landed");
+  }, 20_000);
+});

@@ -6198,15 +6198,17 @@ const packetEvidenceRepo = (project: Project, lane: Lane | undefined, row: Agent
   const git = (...args: string[]) => must("git", args, { cwd: source }).pipe(Effect.provideService(Proc, run));
   const laneBranch = branchBase(laneBase);
   let baseRef: string;
+  let localBase: string | undefined; // Where landings go before anybody pushes them.
   if (laneBranch === null && laneBase) {
     baseRef = laneBase; // A pinned SHA has no changing remote tip.
   } else {
     const landing = yield* landingBase(source, laneBranch).pipe(Effect.provideService(Proc, run));
     baseRef = landing.hasRemote ? `refs/remotes/${landing.remote}/${landing.branch}` : `refs/heads/${landing.branch}`;
+    if (landing.hasRemote) localBase = `refs/heads/${landing.branch}`;
     if (landing.hasRemote) yield* git("fetch", "--no-tags", "--", landing.remote, `+refs/heads/${landing.branch}:${baseRef}`);
   }
   const baseSha = (yield* git("rev-parse", "--verify", `${baseRef}^{commit}`)).trim();
-  return { source, run, baseRef, baseSha };
+  return { source, run, baseRef, baseSha, localBase };
 });
 
 const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: AgentRow, packet: Packet) => Effect.gen(function* () {
@@ -6232,10 +6234,17 @@ const packetEvidenceDiff = (project: Project, lane: Lane | undefined, row: Agent
       : Effect.fail(error)),
   );
   const baseName = repo.baseRef.replace(/^refs\/remotes\//, "");
+  // A project that lands on its local base and seldom pushes leaves origin far behind: one brief carried two months of landed
+  // work (calendar desk, 2027-01-01). The clone base is nearer then. It counts only once it landed: work that started on
+  // another worker's unlanded branch stays in the diff.
+  let start = { sha: diffBaseSha, label: `${reason} ${baseName}` };
+  if (cloneBase && repo.localBase && cloneBase !== diffBaseSha && (yield* nearestBase(run, cwd, diffBaseSha, cloneBase, packet.id)) === cloneBase &&
+    (yield* repo.run.run("git", ["merge-base", "--is-ancestor", cloneBase, repo.localBase], { cwd: repo.source })).code === 0)
+    start = { sha: cloneBase, label: `clone base, landed on local ${repo.localBase.replace("refs/heads/", "")}; ${baseName} is older` };
   // Fleet issue #126: a packet already on the base (an earlier landing carried it) has itself as merge-base, and the
   // judge got an empty diff. Diff from the nearest earlier packet of the same row instead, then the clone base.
   const packetSha = (yield* git("rev-parse", `${packet.id}^{commit}`)).trim();
-  let picked = { sha: diffBaseSha, label: `${reason} ${baseName}` };
+  let picked = start;
   if (diffBaseSha.trim() === packetSha) {
     const isAncestor = (a: string) => run.run("git", ["merge-base", "--is-ancestor", a, packetSha], { cwd }).pipe(Effect.map(result => result.code === 0));
     let nearest: { sha: string; distance: number } | null = null;
